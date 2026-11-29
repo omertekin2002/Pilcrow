@@ -2311,6 +2311,13 @@ class CLITests(unittest.TestCase):
         write(("90904435", "24668023"), value="99")
         self.assertIn("STALE", self.cli("check", "essay.docx", code=1).stdout)
 
+    def test_editing_only_a_ruby_guide_makes_check_stale(self) -> None:
+        make_docx(self.root / "essay.docx", f"<w:p>{ruby('漢字', 'かんじ')}</w:p>")
+        self.cli("export", "essay.docx")
+        self.assertEqual(self.exported()[0], "漢字(かんじ)\n".encode())
+        make_docx(self.root / "essay.docx", f"<w:p>{ruby('漢字', 'かんし')}</w:p>")
+        self.assertIn("STALE", self.cli("check", "essay.docx", code=1).stdout)
+
     def test_linked_and_missing_object_parts(self) -> None:
         missing_note = ("Some chart, diagram, embedded object or imported chunk relationships are missing "
                         "or point to missing parts; those objects are recorded without a hash.")
@@ -3828,6 +3835,193 @@ class RecognisedConstructTests(unittest.TestCase):
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             ".prose.md": "09ca1f86589040ce639592969e7e91a83528a9ce542d4865632fafe6118c4a36",
             ".meta.json": "ef18ab06c57777b24914f755ec89c39ec6faa1909c0400d1f5689ee475c84a59",
+        })
+
+
+def ruby(base: str, guide: str) -> str:
+    """A w:ruby run as LibreOffice and Word write it: properties, then the guide, then the base."""
+    return ('<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="12"/><w:hpsRaise w:val="22"/>'
+            '<w:hpsBaseText w:val="24"/><w:lid w:val="ja-JP"/></w:rubyPr>'
+            f'<w:rt>{run(guide) if guide else ""}</w:rt><w:rubyBase>{run(base)}</w:rubyBase></w:ruby></w:r>')
+
+
+PTAB_MARK = '<w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/>'
+PTAB = f"<w:r>{PTAB_MARK}</w:r>"
+
+
+class PositionalTabAndRubyTests(unittest.TestCase):
+    """Positional tabs and ruby render as their text; row exceptions and bidi runs do not warn (#79)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-ptab-ruby-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def commented(self, content: str) -> dict[str, Any]:
+        """The metadata of one paragraph holding ``content`` inside a tracked insertion inside comment 1."""
+        body = (f'<w:p>{run("Read ")}{start("1")}<w:ins w:id="5" w:author="Ada">{content}</w:ins>{end("1")}'
+                f'{run(" here.")}</w:p>')
+        _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                               relationships=COMMENTS_REL)
+        return meta
+
+    def test_a_positional_tab_renders_as_a_space(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Left")}{PTAB}{run("Right")}</w:p>')
+        self.assertEqual(prose, "Left Right\n")
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_positional_tab_is_a_space_in_anchors_and_tracked_text(self) -> None:
+        meta = self.commented(run("Left") + PTAB + run("Right"))
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["Left Right"])
+        self.assertEqual([e["text"] for e in meta["review"] if e["kind"] == "ins"], ["Left Right"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_positional_tab_in_an_equation_is_a_space(self) -> None:
+        prose, _ = self.extract(f'<w:p>{equation(math_run("a") + f"<m:r>{PTAB_MARK}</m:r>" + math_run("b"))}</w:p>')
+        self.assertIn("[Math: a b]", prose)
+
+    def test_ruby_renders_its_base_then_the_guide_in_parentheses(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Read ")}{ruby("漢字", "かんじ")}{run(" here.")}</w:p>')
+        self.assertEqual(prose, "Read 漢字(かんじ) here.\n")
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_ruby_with_an_empty_guide_renders_its_base(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Read ")}{ruby("漢字", "")}{run(" here.")}</w:p>')
+        self.assertEqual(prose, "Read 漢字 here.\n")
+        self.assertEqual(generic_warnings(meta), [])
+        # A guide of only a space or a line break shows nothing either.
+        for guide in (run(" "), "<w:r><w:br/></w:r>"):
+            with self.subTest(guide=guide):
+                body = f'<w:p><w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{run("B")}</w:rubyBase></w:ruby></w:r>{run("x")}</w:p>'
+                self.assertEqual(self.extract(body)[0], "Bx\n")
+
+    def test_ruby_and_positional_tabs_in_deletions_and_comment_text(self) -> None:
+        body = (f'<w:p>{run("Kept.")}{start("1")}<w:del w:id="5" w:author="Ada"><w:r><w:ruby><w:rt><w:r><w:delText>g</w:delText>'
+                '</w:r></w:rt><w:rubyBase><w:r><w:delText>B</w:delText></w:r></w:rubyBase></w:ruby></w:r></w:del>'
+                f'{end("1")}</w:p>')
+        comment = comments_part({"1": "a"}).replace("</w:t></w:r>", f"</w:t></w:r>{PTAB}{ruby('B', 'g')}", 1)
+        prose, meta = self.extract(body, extra={"word/comments.xml": comment}, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "Kept.\n")
+        self.assertEqual([(e["kind"], e["text"]) for e in meta["review"]], [("del", "B(g)"), ("comment", "a B(g)")])
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], [""])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_ruby_renders_the_same_in_anchors_and_tracked_text(self) -> None:
+        meta = self.commented(ruby("漢字", "かんじ"))
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["漢字(かんじ)"])
+        self.assertEqual([e["text"] for e in meta["review"] if e["kind"] == "ins"], ["漢字(かんじ)"])
+        meta = self.commented(ruby("漢字", ""))
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["漢字"])
+        self.assertEqual([e["text"] for e in meta["review"] if e["kind"] == "ins"], ["漢字"])
+
+    def test_a_comment_marker_inside_ruby_counts_as_at_its_edge(self) -> None:
+        def anchors(guide: str, base: str, after: str = "", before: str = "") -> tuple[list[str], list[str]]:
+            body = (f'<w:p>{before}{run("Before ")}<w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{base}</w:rubyBase>'
+                    f'</w:ruby></w:r>{after}</w:p>')
+            _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+            return ([e["anchor"] for e in meta["review"] if e["kind"] == "comment"],
+                    [wn for wn in meta["warnings"] if wn == UNCLOSED_COMMENT_NOTE])
+
+        # Started in the guide and ended in the base, as stored: the whole ruby, no unclosed range.
+        across = (f'{start("1")}{run("かんじ")}', f'{run("漢字")}{end("1")}')
+        self.assertEqual(anchors(*across), (["漢字(かんじ)"], []))
+        self.assertEqual(anchors(f'{start("1")}{run("かんし")}', across[1]), (["漢字(かんし)"], []))
+        after = f'{run(" here.")}{end("1")}'
+        for guide, base in ((run("かんじ"), f'{start("1")}{run("漢字")}'), (f'{start("1")}{run("かんじ")}', run("漢字")),
+                            (f'{run("かん")}{start("1")}{run("じ")}', run("漢字")), (run("かんじ"), f'{run("漢字")}{start("1")}')):
+            with self.subTest(guide=guide, base=base):  # started inside, ended after
+                self.assertEqual(anchors(guide, base, after), (["漢字(かんじ) here."], []))
+        # Started before and ended inside the base, or right after the ruby: the same text.
+        for base in (f'{run("漢字")}{end("1")}', f'{run("漢")}{end("1")}{run("字")}'):
+            with self.subTest(base=base):
+                self.assertEqual(anchors(run("かんじ"), base, before=start("1")), (["Before 漢字(かんじ)"], []))
+        self.assertEqual(anchors(run("かんじ"), run("漢字"), end("1"), before=start("1")), (["Before 漢字(かんじ)"], []))
+        # An end without a start inside the ruby runs from the part's start through the whole ruby.
+        self.assertEqual(anchors(run("かんじ"), f'{run("漢")}{end("1")}{run("字")}'),
+                         (["Before 漢字(かんじ)"], [UNCLOSED_COMMENT_NOTE]))
+
+    def test_ruby_in_an_unselected_copy_adds_nothing_to_anchors(self) -> None:
+        copies = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">{paragraph("B")}</mc:Choice>'
+                  f'<mc:Fallback><w:p>{ruby("漢字", "かんじ")}</w:p></mc:Fallback></mc:AlternateContent>')
+        body = f'<w:p>{start("1")}{run("A")}</w:p>{copies}<w:p>{end("1")}</w:p>'
+        _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                               relationships=COMMENTS_REL)
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["A B"])
+
+    def test_a_tracked_deletion_inside_a_ruby_guide_is_left_out(self) -> None:
+        guide = (f'<w:rt>{run("かん")}<w:del w:id="7" w:author="Ada"><w:r><w:delText>ぢ</w:delText></w:r></w:del>'
+                 f'<w:ins w:id="8" w:author="Ada">{run("じ")}</w:ins></w:rt>')
+        body = f'<w:p><w:r><w:ruby>{guide}<w:rubyBase>{run("漢字")}</w:rubyBase></w:ruby></w:r></w:p>'
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "漢字(かんじ)\n")
+        self.assertEqual([(e["kind"], e["text"]) for e in meta["review"]], [("del", "ぢ"), ("ins", "じ")])
+
+    def test_row_property_exceptions_do_not_warn(self) -> None:
+        exceptions = ('<w:tblPrEx><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+                      '</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="10" w:type="dxa"/>'
+                      '</w:tblCellMar></w:tblPrEx>')
+        body = f'<w:tbl><w:tr>{exceptions}<w:tc>{paragraph("Cell text.")}</w:tc></w:tr></w:tbl>'
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_hidden_text_and_tracked_formatting_inside_exceptions_and_ruby_properties_still_note(self) -> None:
+        hidden = "Hidden text is included; visibility formatting is not applied."
+        tracked = "Tracked formatting or structure changes are not fully represented; inspect the DOCX."
+        change = ('<w:tblPrEx><w:tblLayout w:type="fixed"/><w:tblPrExChange w:id="3" w:author="Ada">'
+                  '<w:tblPrEx/></w:tblPrExChange></w:tblPrEx>')
+        _, meta = self.extract(f'<w:tbl><w:tr>{change}<w:tc>{paragraph("Cell.")}</w:tc></w:tr></w:tbl>')
+        self.assertIn(tracked, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+        # w:rubyPr holds no run properties in the schema; a stray w:vanish there still notes.
+        vanished = ruby("漢字", "かんじ").replace("<w:rubyPr>", "<w:rubyPr><w:vanish/>")
+        _, meta = self.extract(f"<w:p>{vanished}</w:p>")
+        self.assertIn(hidden, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_bidirectional_embedding_and_override_do_not_warn(self) -> None:
+        body = (f'<w:p><w:dir w:val="rtl">{run("שלום")}</w:dir>{run(" and ")}'
+                f'<w:bdo w:val="ltr">{run("abc")}</w:bdo></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "שלום and abc\n")
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_documents_without_these_constructs_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #79: tabs, line breaks, a tracked insertion
+        # and deletion, a comment over tabbed text, a table with table, row and cell properties,
+        # a header and a footnote.
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Head")}</w:hdr>'
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+                     f'{run(" A note.")}</w:p></w:footnote></w:footnotes>')
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + f'<w:p>{run("Left")}<w:r><w:tab/></w:r>{run("Right")}<w:r><w:br/></w:r>{run("Next.")}</w:p>'
+                + f'<w:p>{start("1")}{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("in")}<w:r><w:tab/></w:r>'
+                + f'{run("serted")}</w:ins>{end("1")}'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+                + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + '<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid>'
+                + '<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/></w:tcPr>'
+                + paragraph("Cell text.") + "</w:tc></w:tr></w:tbl>"
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        relationships = (COMMENTS_REL + rel("headerRef", "header", "header1.xml")
+                         + rel("footnotes", "footnotes", "footnotes.xml"))
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/header1.xml": header,
+                 "word/footnotes.xml": footnotes}
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        outputs = extract(self.path).outputs()
+        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
+            ".prose.md": "97f0e09dac15af2832ba798aee32cc8b9894fe19d4973c585c26da0a35fcdb3b",
+            ".meta.json": "004d3e6fee5bb5c3f6fe83fbd8cbfea9e2078ce4557dcef92711199ae1a76139",
         })
 
 

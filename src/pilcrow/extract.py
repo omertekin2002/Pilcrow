@@ -129,6 +129,9 @@ def w(name: str) -> str:
 
 
 COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("commentReference")})
+# Marks rendered as one space: tabs (w:ptab is the positional tab of Word's header and footer
+# layouts) and line breaks.
+SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
 # its children, keeps the unsupported construct warning.
@@ -171,6 +174,18 @@ MATH_STRUCTURES = frozenset(map(om, "f sSup sSub sSubSup sPre rad d nary func li
                                     "box borderBox phant eqArr".split()))
 # A single atom needs no parentheses as an argument: only letters, a number, or one character.
 MATH_ATOM = re.compile(r"[^\W\d_]+|[0-9]+(?:\.[0-9]+)?|.", re.DOTALL)
+
+
+def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
+    """The content of a w:ruby's base text (w:rubyBase) and of its phonetic guide (w:rt)."""
+    return ([child for part in node.findall("w:rubyBase", NS) for child in part],
+            [child for part in node.findall("w:rt", NS) for child in part])
+
+
+def with_guide(base: str, guide: str) -> str:
+    """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
+    (empty, or only spaces or breaks) shows nothing."""
+    return f"{base}({guide})" if guide.strip() else base
 
 
 def plain(text: str) -> str:
@@ -510,6 +525,9 @@ class Reader:
         self.story: list[str] = []
         # Open comment range ID -> fragment offset of its start, for the current part.
         self.open_ranges: dict[str, int] = {}
+        # While a ruby is read: the ranges that ended inside it, (ID, start offset), closed once
+        # its story text is in reading order.
+        self.ruby_closes: list[tuple[str, int]] | None = None
         # Comment ID -> (anchored text, part holding the range start); the first range wins.
         self.comment_ranges: dict[str, tuple[str, str]] = {}
         # Comment ID -> part of its first w:commentReference, for comments without a range.
@@ -583,17 +601,20 @@ class Reader:
         self.warnings.add(message)
 
     def raw_text(self, node: Element) -> str:
-        return normalize("".join(
-            (n.text or "") if n.tag in {w("t"), w("delText")} else " "
-            for n in self.walk(node) if n.tag in {w("t"), w("delText"), w("tab"), w("br"), w("cr")}
-        ))
+        return normalize(self.raw_pieces(node))
 
-    def walk(self, node: Element) -> Iterator[Element]:
-        """Like ``node.iter()``, but read only the rendered copy of a text box."""
-        yield node
+    def raw_pieces(self, node: Element) -> str:
+        """The text and deleted text in ``node``, tabs and line breaks as spaces and ruby as in
+        prose, reading only the rendered copy of a text box."""
+        if node.tag in {w("t"), w("delText")}:
+            return node.text or ""
+        if node.tag in SPACES:
+            return " "
+        if node.tag == w("ruby"):
+            base, guide = ruby_parts(node)
+            return with_guide("".join(map(self.raw_pieces, base)), "".join(map(self.raw_pieces, guide)))
         branch = self.branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
-        for child in (branch if branch is not None else node):
-            yield from self.walk(child)
+        return "".join(self.raw_pieces(child) for child in (branch if branch is not None else node))
 
     def branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent text box or equation to render, or None.
@@ -794,7 +815,7 @@ class Reader:
         tag = node.tag
         if tag in {om("t"), w("t")}:
             return re.sub(r"\s", " ", node.text or "")
-        if tag in {w("tab"), w("br"), w("cr")}:
+        if tag in SPACES:
             return " "
         if tag == w("sym"):
             self.warn(SYMBOL_WARNING)
@@ -870,6 +891,9 @@ class Reader:
             self.close_range(comment, start or 0)
 
     def close_range(self, comment: str, start: int) -> None:
+        if self.ruby_closes is not None:
+            self.ruby_closes.append((comment, start))
+            return
         self.comment_ranges.setdefault(comment, (normalize("".join(self.story[start:])), self.part))
 
     def close_open_ranges(self) -> None:
@@ -1041,13 +1065,13 @@ class Reader:
         self.warn(TEXT_BOX_NOTE)
         # A text box is its own story: a range open around its anchor does not cover its
         # text, and a range inside it runs at most to the box's edges.
-        outer = self.story, self.open_ranges
-        self.story, self.open_ranges = [], {}
+        outer = self.story, self.open_ranges, self.ruby_closes
+        self.story, self.open_ranges, self.ruby_closes = [], {}, None
         try:
             value = self.blocks(box)
             self.close_open_ranges()
         finally:
-            self.story, self.open_ranges = outer
+            self.story, self.open_ranges, self.ruby_closes = outer
         return "\n\n".join(("[Text box]", value or "(empty)", "[/Text box]"))
 
     def inline(self, node: Element) -> str:
@@ -1069,8 +1093,10 @@ class Reader:
             return ""
         if tag in {w("br"), w("cr")}:
             return self.emit("\n", " ")
-        if tag == w("tab"):
+        if tag in {w("tab"), w("ptab")}:
             return self.emit(" ")
+        if tag == w("ruby"):
+            return self.ruby(node)
         if tag == w("noBreakHyphen"):
             return self.emit("\u2011")
         if tag == w("softHyphen"):
@@ -1134,6 +1160,33 @@ class Reader:
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
+
+    def ruby(self, node: Element) -> str:
+        """Ruby as read: the base text, then its phonetic guide in parentheses (see with_guide);
+        w:rubyPr is formatting.
+
+        The guide (w:rt) is stored first and read first, so comment markers inside the ruby keep
+        their order; its story text is then moved behind the base's. A comment marker inside the
+        ruby counts as at the ruby's edge: a range starting or ending inside it covers all of it.
+        """
+        base_children, guide_children = ruby_parts(node)
+        start = len(self.story)
+        outer, self.ruby_closes = self.ruby_closes, []
+        try:
+            guide = "".join(self.inline(child) for child in guide_children)
+            middle = len(self.story)
+            base = "".join(self.inline(child) for child in base_children)
+        finally:
+            closes, self.ruby_closes = self.ruby_closes, outer
+        if not self.unselected:
+            guide_story, base_story = self.story[start:middle], self.story[middle:]
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+        for comment, at in self.open_ranges.items():
+            if at > start:  # opened inside the ruby
+                self.open_ranges[comment] = start
+        for comment, at in closes or ():
+            self.close_range(comment, min(at, start))
+        return with_guide(base, guide)
 
     def anchor_objects(self, node: Element) -> frozenset[Element]:
         """Render the charts and SmartArt diagrams in a drawing as anchored blocks, in document
@@ -1446,7 +1499,7 @@ class Reader:
 
     def audit(self, tree: Element) -> None:
         # This small allowlist is intentionally conservative: unknown constructs warn.
-        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd".split())
+        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx".split())
         def visit_form(node: Element) -> None:
             for child in node:
                 if child.tag not in FORM_DATA[node.tag]:
@@ -1482,7 +1535,8 @@ class Reader:
                     return
             if node.tag.startswith("{" + W + "}") and local not in known:
                 self.warn(f"Unsupported Word construct {local}; its semantics are not fully compared.")
-            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr"}:
+            # Properties only (w:tblPrEx: a row's table property exceptions); their notes, not their markup.
+            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr", "tblPrEx"}:
                 for descendant in node.iter():
                     name = descendant.tag.rsplit("}", 1)[-1]
                     if name in {"vanish", "webHidden", "specVanish"}:

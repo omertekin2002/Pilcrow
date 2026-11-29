@@ -52,6 +52,7 @@ try:
         picture,
         quarterly,
         rel,
+        ruby,
         run,
         smartart,
         start,
@@ -95,6 +96,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         picture,
         quarterly,
         rel,
+        ruby,
         run,
         smartart,
         start,
@@ -741,6 +743,12 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("\n-Series: 2026\n+Series: 2026 forecast\n", self.markdown())
         marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
         self.assertIn("\n~ Series: 2026{+ forecast+}\n", marked)
+
+    def test_a_ruby_guide_edit_shows_in_the_prose_diff(self) -> None:
+        make_docx(self.old, f"<w:p>{run('Read ')}{ruby('漢字', 'かんじ')}{run(' here.')}</w:p>")
+        make_docx(self.new, f"<w:p>{run('Read ')}{ruby('漢字', 'かんし')}{run(' here.')}</w:p>")
+        report = self.review()
+        self.assertIn("\n-Read 漢字(かんじ) here.\n+Read 漢字(かんし) here.\n", report)
 
     def test_a_save_that_renumbers_chart_axes_is_no_change(self) -> None:
         # LibreOffice gives every c:axId and c:crossAx a new random value on each save (#77).

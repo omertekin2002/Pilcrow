@@ -607,6 +607,9 @@ insertions/move destinations are included and deletions/move sources omitted.
 List bullet/number formats are recorded in metadata, so changing them makes
 companions stale; the counters themselves are not shown in prose, and numbered
 headings are not compared.
+Ruby (a phonetic guide over East Asian text) shows as its base text followed by
+the guide in parentheses, `漢字(かんじ)`, so editing only the guide makes
+companions stale; its alignment and size are not compared.
 Complex tracked structure/layout is limited and reported. Text box text is shown
 between `[Text box]` and `[/Text box]` markers after its anchoring paragraph; the
 box's position, wrapping, and shape formatting are not compared. Images and
@@ -795,6 +798,17 @@ SmartArt diagram or a comment report stale companions once, because a chart's
 (the specific chart, diagram, image and placeholder notes stay). Their prose is
 unchanged. Run `pilcrow export` and commit the refreshed companions. Documents
 without any of these are unaffected.
+
+Upgrading from a version that glued text around a positional tab (`w:ptab`, used
+by Word's built-in header and footer layouts) and showed ruby's phonetic guide
+before its base (`かんじ漢字`): documents containing a positional tab or ruby
+report stale companions once, because their prose now shows a space for the tab
+and `漢字(かんじ)` for the ruby, in comment anchors, comment text and
+tracked-change text too. Documents containing ruby, a positional tab, bidirectional runs (`w:dir`,
+`w:bdo`) or row property exceptions (`w:tblPrEx`) also report stale companions
+once because those `Unsupported Word construct …` warnings are gone. Run
+`pilcrow export` and commit the refreshed companions. Documents without any of
+these are unaffected.
 
 Run the generated-fixture suite:
 
