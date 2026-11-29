@@ -3838,7 +3838,6 @@ class RecognisedConstructTests(unittest.TestCase):
         })
 
 
-
 def ruby(base: str, guide: str) -> str:
     """A w:ruby run as LibreOffice and Word write it: properties, then the guide, then the base."""
     return ('<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="12"/><w:hpsRaise w:val="22"/>'
@@ -3897,6 +3896,22 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         prose, meta = self.extract(f'<w:p>{run("Read ")}{ruby("漢字", "")}{run(" here.")}</w:p>')
         self.assertEqual(prose, "Read 漢字 here.\n")
         self.assertEqual(generic_warnings(meta), [])
+        # A guide of only a space or a line break shows nothing either.
+        for guide in (run(" "), "<w:r><w:br/></w:r>"):
+            with self.subTest(guide=guide):
+                body = f'<w:p><w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{run("B")}</w:rubyBase></w:ruby></w:r>{run("x")}</w:p>'
+                self.assertEqual(self.extract(body)[0], "Bx\n")
+
+    def test_ruby_and_positional_tabs_in_deletions_and_comment_text(self) -> None:
+        body = (f'<w:p>{run("Kept.")}{start("1")}<w:del w:id="5" w:author="Ada"><w:r><w:ruby><w:rt><w:r><w:delText>g</w:delText>'
+                '</w:r></w:rt><w:rubyBase><w:r><w:delText>B</w:delText></w:r></w:rubyBase></w:ruby></w:r></w:del>'
+                f'{end("1")}</w:p>')
+        comment = comments_part({"1": "a"}).replace("</w:t></w:r>", f"</w:t></w:r>{PTAB}{ruby('B', 'g')}", 1)
+        prose, meta = self.extract(body, extra={"word/comments.xml": comment}, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "Kept.\n")
+        self.assertEqual([(e["kind"], e["text"]) for e in meta["review"]], [("del", "B(g)"), ("comment", "a B(g)")])
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], [""])
+        self.assertEqual(generic_warnings(meta), [])
 
     def test_ruby_renders_the_same_in_anchors_and_tracked_text(self) -> None:
         meta = self.commented(ruby("漢字", "かんじ"))
@@ -3929,6 +3944,9 @@ class PositionalTabAndRubyTests(unittest.TestCase):
             with self.subTest(base=base):
                 self.assertEqual(anchors(run("かんじ"), base, before=start("1")), (["Before 漢字(かんじ)"], []))
         self.assertEqual(anchors(run("かんじ"), run("漢字"), end("1"), before=start("1")), (["Before 漢字(かんじ)"], []))
+        # An end without a start inside the ruby runs from the part's start through the whole ruby.
+        self.assertEqual(anchors(run("かんじ"), f'{run("漢")}{end("1")}{run("字")}'),
+                         (["Before 漢字(かんじ)"], [UNCLOSED_COMMENT_NOTE]))
 
     def test_ruby_in_an_unselected_copy_adds_nothing_to_anchors(self) -> None:
         copies = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">{paragraph("B")}</mc:Choice>'

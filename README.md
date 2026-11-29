@@ -803,8 +803,8 @@ Upgrading from a version that glued text around a positional tab (`w:ptab`, used
 by Word's built-in header and footer layouts) and showed ruby's phonetic guide
 before its base (`かんじ漢字`): documents containing a positional tab or ruby
 report stale companions once, because their prose now shows a space for the tab
-and `漢字(かんじ)` for the ruby, in comment anchors and tracked-change text too.
-Documents containing ruby, a positional tab, bidirectional runs (`w:dir`,
+and `漢字(かんじ)` for the ruby, in comment anchors, comment text and
+tracked-change text too. Documents containing ruby, a positional tab, bidirectional runs (`w:dir`,
 `w:bdo`) or row property exceptions (`w:tblPrEx`) also report stale companions
 once because those `Unsupported Word construct …` warnings are gone. Run
 `pilcrow export` and commit the refreshed companions. Documents without any of

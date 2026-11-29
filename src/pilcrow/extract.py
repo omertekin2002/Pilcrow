@@ -183,8 +183,9 @@ def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
 
 
 def with_guide(base: str, guide: str) -> str:
-    """Ruby text as read: the base, then its guide in parentheses unless the guide is empty."""
-    return f"{base}({guide})" if guide.strip() else base + guide
+    """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
+    (empty, or only spaces or breaks) shows nothing."""
+    return f"{base}({guide})" if guide.strip() else base
 
 
 def plain(text: str) -> str:
@@ -1179,7 +1180,7 @@ class Reader:
             closes, self.ruby_closes = self.ruby_closes, outer
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
-            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else guide_story)
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start
