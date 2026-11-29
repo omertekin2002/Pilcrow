@@ -524,6 +524,9 @@ class Reader:
         self.story: list[str] = []
         # Open comment range ID -> fragment offset of its start, for the current part.
         self.open_ranges: dict[str, int] = {}
+        # While a ruby is read: the ranges that ended inside it, (ID, start offset), closed once
+        # its story text is in reading order.
+        self.ruby_closes: list[tuple[str, int]] | None = None
         # Comment ID -> (anchored text, part holding the range start); the first range wins.
         self.comment_ranges: dict[str, tuple[str, str]] = {}
         # Comment ID -> part of its first w:commentReference, for comments without a range.
@@ -887,6 +890,9 @@ class Reader:
             self.close_range(comment, start or 0)
 
     def close_range(self, comment: str, start: int) -> None:
+        if self.ruby_closes is not None:
+            self.ruby_closes.append((comment, start))
+            return
         self.comment_ranges.setdefault(comment, (normalize("".join(self.story[start:])), self.part))
 
     def close_open_ranges(self) -> None:
@@ -1058,13 +1064,13 @@ class Reader:
         self.warn(TEXT_BOX_NOTE)
         # A text box is its own story: a range open around its anchor does not cover its
         # text, and a range inside it runs at most to the box's edges.
-        outer = self.story, self.open_ranges
-        self.story, self.open_ranges = [], {}
+        outer = self.story, self.open_ranges, self.ruby_closes
+        self.story, self.open_ranges, self.ruby_closes = [], {}, None
         try:
             value = self.blocks(box)
             self.close_open_ranges()
         finally:
-            self.story, self.open_ranges = outer
+            self.story, self.open_ranges, self.ruby_closes = outer
         return "\n\n".join(("[Text box]", value or "(empty)", "[/Text box]"))
 
     def inline(self, node: Element) -> str:
@@ -1159,27 +1165,26 @@ class Reader:
         w:rubyPr is formatting.
 
         The guide (w:rt) is stored first and read first, so comment markers inside the ruby keep
-        their order; its story text is then moved behind the base's, and ranges that start inside
-        the ruby and are still open move with the text they start at.
+        their order; its story text is then moved behind the base's. A comment marker inside the
+        ruby counts as at the ruby's edge: a range starting or ending inside it covers all of it.
         """
         base_children, guide_children = ruby_parts(node)
-        start, opened_before = len(self.story), set(self.open_ranges)
-        guide = "".join(self.inline(child) for child in guide_children)
-        middle = len(self.story)
-        base = "".join(self.inline(child) for child in base_children)
-        end = len(self.story)
-        shown = guide.strip() != ""
-        guide_story, base_story = self.story[start:middle], self.story[middle:end]
-        self.story[start:end] = base_story + (["(", *guide_story, ")"] if shown else guide_story)
+        start = len(self.story)
+        outer, self.ruby_closes = self.ruby_closes, []
+        try:
+            guide = "".join(self.inline(child) for child in guide_children)
+            middle = len(self.story)
+            base = "".join(self.inline(child) for child in base_children)
+        finally:
+            closes, self.ruby_closes = self.ruby_closes, outer
+        if not self.unselected:
+            guide_story, base_story = self.story[start:middle], self.story[middle:]
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else guide_story)
         for comment, at in self.open_ranges.items():
-            if comment in opened_before:
-                continue
-            if at < middle:  # in the guide, now after the base; from its start, with the parenthesis
-                self.open_ranges[comment] = start + len(base_story) + (1 if shown and at > start else 0) + at - start
-            elif at < end:  # in the base, now first
-                self.open_ranges[comment] = start + at - middle
-            else:  # after the base, the ruby's last text: now its end
-                self.open_ranges[comment] = len(self.story)
+            if at > start:  # opened inside the ruby
+                self.open_ranges[comment] = start
+        for comment, at in closes or ():
+            self.close_range(comment, min(at, start))
         return with_guide(base, guide)
 
     def anchor_objects(self, node: Element) -> frozenset[Element]:

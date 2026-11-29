@@ -3906,30 +3906,37 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["漢字"])
         self.assertEqual([e["text"] for e in meta["review"] if e["kind"] == "ins"], ["漢字"])
 
-    def test_comment_ranges_inside_ruby_keep_their_order(self) -> None:
-        def anchors(guide: str, base: str, after: str = "") -> tuple[list[str], list[str]]:
-            body = (f'<w:p>{run("Before ")}<w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{base}</w:rubyBase>'
+    def test_a_comment_marker_inside_ruby_counts_as_at_its_edge(self) -> None:
+        def anchors(guide: str, base: str, after: str = "", before: str = "") -> tuple[list[str], list[str]]:
+            body = (f'<w:p>{before}{run("Before ")}<w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{base}</w:rubyBase>'
                     f'</w:ruby></w:r>{after}</w:p>')
             _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
                                    relationships=COMMENTS_REL)
             return ([e["anchor"] for e in meta["review"] if e["kind"] == "comment"],
                     [wn for wn in meta["warnings"] if wn == UNCLOSED_COMMENT_NOTE])
 
-        # Started in the guide and ended in the base: read in stored order, guide then base.
+        # Started in the guide and ended in the base, as stored: the whole ruby, no unclosed range.
         across = (f'{start("1")}{run("かんじ")}', f'{run("漢字")}{end("1")}')
-        self.assertEqual(anchors(*across), (["かんじ漢字"], []))
-        self.assertEqual(anchors(f'{start("1")}{run("かんし")}', across[1]), (["かんし漢字"], []))
-        # Started in the base and still open after the ruby: the base, the guide, the text after.
-        self.assertEqual(anchors(run("かんじ"), f'{start("1")}{run("漢字")}', f'{run(" here.")}{end("1")}'),
-                         (["漢字(かんじ) here."], []))
-        # Started in the guide and still open after the ruby: the guide and what follows it.
-        self.assertEqual(anchors(f'{start("1")}{run("かんじ")}', run("漢字"), f'{run(" here.")}{end("1")}'),
-                         (["(かんじ) here."], []))
-        self.assertEqual(anchors(f'{run("かん")}{start("1")}{run("じ")}', run("漢字"), f'{run(" here.")}{end("1")}'),
-                         (["じ) here."], []))
-        # Started after the base's text: only what follows the ruby.
-        self.assertEqual(anchors(run("かんじ"), f'{run("漢字")}{start("1")}', f'{run(" here.")}{end("1")}'),
-                         (["here."], []))
+        self.assertEqual(anchors(*across), (["漢字(かんじ)"], []))
+        self.assertEqual(anchors(f'{start("1")}{run("かんし")}', across[1]), (["漢字(かんし)"], []))
+        after = f'{run(" here.")}{end("1")}'
+        for guide, base in ((run("かんじ"), f'{start("1")}{run("漢字")}'), (f'{start("1")}{run("かんじ")}', run("漢字")),
+                            (f'{run("かん")}{start("1")}{run("じ")}', run("漢字")), (run("かんじ"), f'{run("漢字")}{start("1")}')):
+            with self.subTest(guide=guide, base=base):  # started inside, ended after
+                self.assertEqual(anchors(guide, base, after), (["漢字(かんじ) here."], []))
+        # Started before and ended inside the base, or right after the ruby: the same text.
+        for base in (f'{run("漢字")}{end("1")}', f'{run("漢")}{end("1")}{run("字")}'):
+            with self.subTest(base=base):
+                self.assertEqual(anchors(run("かんじ"), base, before=start("1")), (["Before 漢字(かんじ)"], []))
+        self.assertEqual(anchors(run("かんじ"), run("漢字"), end("1"), before=start("1")), (["Before 漢字(かんじ)"], []))
+
+    def test_ruby_in_an_unselected_copy_adds_nothing_to_anchors(self) -> None:
+        copies = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">{paragraph("B")}</mc:Choice>'
+                  f'<mc:Fallback><w:p>{ruby("漢字", "かんじ")}</w:p></mc:Fallback></mc:AlternateContent>')
+        body = f'<w:p>{start("1")}{run("A")}</w:p>{copies}<w:p>{end("1")}</w:p>'
+        _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                               relationships=COMMENTS_REL)
+        self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["A B"])
 
     def test_a_tracked_deletion_inside_a_ruby_guide_is_left_out(self) -> None:
         guide = (f'<w:rt>{run("かん")}<w:del w:id="7" w:author="Ada"><w:r><w:delText>ぢ</w:delText></w:r></w:del>'
