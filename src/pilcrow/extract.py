@@ -129,6 +129,9 @@ def w(name: str) -> str:
 
 
 COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("commentReference")})
+# Marks rendered as one space: tabs (w:ptab is the positional tab of Word's header and footer
+# layouts) and line breaks.
+SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
 # its children, keeps the unsupported construct warning.
@@ -171,6 +174,17 @@ MATH_STRUCTURES = frozenset(map(om, "f sSup sSub sSubSup sPre rad d nary func li
                                     "box borderBox phant eqArr".split()))
 # A single atom needs no parentheses as an argument: only letters, a number, or one character.
 MATH_ATOM = re.compile(r"[^\W\d_]+|[0-9]+(?:\.[0-9]+)?|.", re.DOTALL)
+
+
+def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
+    """The content of a w:ruby's base text (w:rubyBase) and of its phonetic guide (w:rt)."""
+    return ([child for part in node.findall("w:rubyBase", NS) for child in part],
+            [child for part in node.findall("w:rt", NS) for child in part])
+
+
+def with_guide(base: str, guide: str) -> str:
+    """Ruby text as read: the base, then its guide in parentheses unless the guide is empty."""
+    return f"{base}({guide})" if guide.strip() else base + guide
 
 
 def plain(text: str) -> str:
@@ -583,17 +597,20 @@ class Reader:
         self.warnings.add(message)
 
     def raw_text(self, node: Element) -> str:
-        return normalize("".join(
-            (n.text or "") if n.tag in {w("t"), w("delText")} else " "
-            for n in self.walk(node) if n.tag in {w("t"), w("delText"), w("tab"), w("br"), w("cr")}
-        ))
+        return normalize(self.raw_pieces(node))
 
-    def walk(self, node: Element) -> Iterator[Element]:
-        """Like ``node.iter()``, but read only the rendered copy of a text box."""
-        yield node
+    def raw_pieces(self, node: Element) -> str:
+        """The text and deleted text in ``node``, tabs and line breaks as spaces and ruby as in
+        prose, reading only the rendered copy of a text box."""
+        if node.tag in {w("t"), w("delText")}:
+            return node.text or ""
+        if node.tag in SPACES:
+            return " "
+        if node.tag == w("ruby"):
+            base, guide = ruby_parts(node)
+            return with_guide("".join(map(self.raw_pieces, base)), "".join(map(self.raw_pieces, guide)))
         branch = self.branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
-        for child in (branch if branch is not None else node):
-            yield from self.walk(child)
+        return "".join(self.raw_pieces(child) for child in (branch if branch is not None else node))
 
     def branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent text box or equation to render, or None.
@@ -794,7 +811,7 @@ class Reader:
         tag = node.tag
         if tag in {om("t"), w("t")}:
             return re.sub(r"\s", " ", node.text or "")
-        if tag in {w("tab"), w("br"), w("cr")}:
+        if tag in SPACES:
             return " "
         if tag == w("sym"):
             self.warn(SYMBOL_WARNING)
@@ -1069,8 +1086,19 @@ class Reader:
             return ""
         if tag in {w("br"), w("cr")}:
             return self.emit("\n", " ")
-        if tag == w("tab"):
+        if tag in {w("tab"), w("ptab")}:
             return self.emit(" ")
+        if tag == w("ruby"):
+            # The base text, then its phonetic guide in parentheses; w:rubyPr is formatting.
+            base_children, guide_children = ruby_parts(node)
+            base = "".join(self.inline(child) for child in base_children)
+            opening, mark = self.emit("("), len(self.story) - 1
+            guide = "".join(self.inline(child) for child in guide_children)
+            if not guide.strip():
+                if not self.unselected:
+                    self.story[mark] = ""  # no guide, no parentheses; replaced to keep range starts
+                return base + guide
+            return base + opening + guide + self.emit(")")
         if tag == w("noBreakHyphen"):
             return self.emit("\u2011")
         if tag == w("softHyphen"):
@@ -1446,7 +1474,7 @@ class Reader:
 
     def audit(self, tree: Element) -> None:
         # This small allowlist is intentionally conservative: unknown constructs warn.
-        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd".split())
+        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx".split())
         def visit_form(node: Element) -> None:
             for child in node:
                 if child.tag not in FORM_DATA[node.tag]:
@@ -1482,7 +1510,8 @@ class Reader:
                     return
             if node.tag.startswith("{" + W + "}") and local not in known:
                 self.warn(f"Unsupported Word construct {local}; its semantics are not fully compared.")
-            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr"}:
+            # Properties only (w:tblPrEx: a row's table property exceptions); their notes, not their markup.
+            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr", "tblPrEx"}:
                 for descendant in node.iter():
                     name = descendant.tag.rsplit("}", 1)[-1]
                     if name in {"vanish", "webHidden", "specVanish"}:
