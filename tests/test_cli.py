@@ -3906,6 +3906,31 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         self.assertEqual([e["anchor"] for e in meta["review"] if e["kind"] == "comment"], ["漢字"])
         self.assertEqual([e["text"] for e in meta["review"] if e["kind"] == "ins"], ["漢字"])
 
+    def test_comment_ranges_inside_ruby_keep_their_order(self) -> None:
+        def anchors(guide: str, base: str, after: str = "") -> tuple[list[str], list[str]]:
+            body = (f'<w:p>{run("Before ")}<w:r><w:ruby><w:rt>{guide}</w:rt><w:rubyBase>{base}</w:rubyBase>'
+                    f'</w:ruby></w:r>{after}</w:p>')
+            _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+            return ([e["anchor"] for e in meta["review"] if e["kind"] == "comment"],
+                    [wn for wn in meta["warnings"] if wn == UNCLOSED_COMMENT_NOTE])
+
+        # Started in the guide and ended in the base: read in stored order, guide then base.
+        across = (f'{start("1")}{run("かんじ")}', f'{run("漢字")}{end("1")}')
+        self.assertEqual(anchors(*across), (["かんじ漢字"], []))
+        self.assertEqual(anchors(f'{start("1")}{run("かんし")}', across[1]), (["かんし漢字"], []))
+        # Started in the base and still open after the ruby: the base, the guide, the text after.
+        self.assertEqual(anchors(run("かんじ"), f'{start("1")}{run("漢字")}', f'{run(" here.")}{end("1")}'),
+                         (["漢字(かんじ) here."], []))
+        # Started in the guide and still open after the ruby: the guide and what follows it.
+        self.assertEqual(anchors(f'{start("1")}{run("かんじ")}', run("漢字"), f'{run(" here.")}{end("1")}'),
+                         (["(かんじ) here."], []))
+        self.assertEqual(anchors(f'{run("かん")}{start("1")}{run("じ")}', run("漢字"), f'{run(" here.")}{end("1")}'),
+                         (["じ) here."], []))
+        # Started after the base's text: only what follows the ruby.
+        self.assertEqual(anchors(run("かんじ"), f'{run("漢字")}{start("1")}', f'{run(" here.")}{end("1")}'),
+                         (["here."], []))
+
     def test_a_tracked_deletion_inside_a_ruby_guide_is_left_out(self) -> None:
         guide = (f'<w:rt>{run("かん")}<w:del w:id="7" w:author="Ada"><w:r><w:delText>ぢ</w:delText></w:r></w:del>'
                  f'<w:ins w:id="8" w:author="Ada">{run("じ")}</w:ins></w:rt>')

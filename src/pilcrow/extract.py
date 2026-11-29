@@ -1089,16 +1089,7 @@ class Reader:
         if tag in {w("tab"), w("ptab")}:
             return self.emit(" ")
         if tag == w("ruby"):
-            # The base text, then its phonetic guide in parentheses; w:rubyPr is formatting.
-            base_children, guide_children = ruby_parts(node)
-            base = "".join(self.inline(child) for child in base_children)
-            opening, mark = self.emit("("), len(self.story) - 1
-            guide = "".join(self.inline(child) for child in guide_children)
-            if not guide.strip():
-                if not self.unselected:
-                    self.story[mark] = ""  # no guide, no parentheses; replaced to keep range starts
-                return base + guide
-            return base + opening + guide + self.emit(")")
+            return self.ruby(node)
         if tag == w("noBreakHyphen"):
             return self.emit("\u2011")
         if tag == w("softHyphen"):
@@ -1162,6 +1153,34 @@ class Reader:
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
+
+    def ruby(self, node: Element) -> str:
+        """Ruby as read: the base text, then its phonetic guide in parentheses (see with_guide);
+        w:rubyPr is formatting.
+
+        The guide (w:rt) is stored first and read first, so comment markers inside the ruby keep
+        their order; its story text is then moved behind the base's, and ranges that start inside
+        the ruby and are still open move with the text they start at.
+        """
+        base_children, guide_children = ruby_parts(node)
+        start, opened_before = len(self.story), set(self.open_ranges)
+        guide = "".join(self.inline(child) for child in guide_children)
+        middle = len(self.story)
+        base = "".join(self.inline(child) for child in base_children)
+        end = len(self.story)
+        shown = guide.strip() != ""
+        guide_story, base_story = self.story[start:middle], self.story[middle:end]
+        self.story[start:end] = base_story + (["(", *guide_story, ")"] if shown else guide_story)
+        for comment, at in self.open_ranges.items():
+            if comment in opened_before:
+                continue
+            if at < middle:  # in the guide, now after the base; from its start, with the parenthesis
+                self.open_ranges[comment] = start + len(base_story) + (1 if shown and at > start else 0) + at - start
+            elif at < end:  # in the base, now first
+                self.open_ranges[comment] = start + at - middle
+            else:  # after the base, the ruby's last text: now its end
+                self.open_ranges[comment] = len(self.story)
+        return with_guide(base, guide)
 
     def anchor_objects(self, node: Element) -> frozenset[Element]:
         """Render the charts and SmartArt diagrams in a drawing as anchored blocks, in document
