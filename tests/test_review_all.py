@@ -392,7 +392,8 @@ class ReviewAllTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.pilcrow("review", *args, "--all", cwd=cwd, code=2)
                 self.assertEqual(result.stdout, b"")
-                self.assertTrue(result.stderr.startswith(message), result.stderr)
+                stderr = result.stderr.replace(b"\r\n", b"\n")  # stderr is a text stream: CRLF on Windows
+                self.assertTrue(stderr.startswith(message), stderr)
         self.assertEqual(self.state(), before)
 
     def test_help_shows_the_all_form(self) -> None:

@@ -1564,12 +1564,14 @@ class RevisionReviewTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.pilcrow("review", *args, cwd=cwd, code=2)
                 self.assertEqual(result.stdout, b"")
-                self.assertTrue(result.stderr.startswith(message), result.stderr)
+                stderr = result.stderr.replace(b"\r\n", b"\n")  # stderr is a text stream: CRLF on Windows
+                self.assertTrue(stderr.startswith(message), stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
         # A three-dot side with no such file names the merge base by its short ID.
         short = self.git("rev-parse", "--short", self.git("merge-base", branch, "feature").strip()).strip()
         result = self.pilcrow("review", "--rev", f"{branch}...feature", "added.docx", code=2)
-        self.assertEqual(result.stderr, f"error: {short}:added.docx: no such file at {short}\n".encode())
+        self.assertEqual(result.stderr.replace(b"\r\n", b"\n"),
+                         f"error: {short}:added.docx: no such file at {short}\n".encode())
         self.assertEqual(self.state(), before)
 
 
