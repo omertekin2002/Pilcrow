@@ -53,8 +53,19 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
 
     Only read-only plumbing runs: the index, work tree and temporary directory
     are never touched. The path resolves like ``git show REV:./path``, relative
-    to the current directory, and its size is checked before it is read. Git
-    runs from the nearest directory on the path that exists, so a document
+    to the current directory, from the directory ``blob_location`` picks, and
+    its size is checked before it is read.
+    """
+    if revision.startswith("-"):
+        raise ValueError('a revision must not start with "-"')
+    directory, name = blob_location(path)
+    return read_blob(directory, revision, name, limit)
+
+
+def blob_location(path: Path) -> tuple[Path, str]:
+    """The directory Git runs in to read ``path`` from history, and the path's ``/``-separated name relative to it.
+
+    Git runs from the nearest directory on the path that exists, so a document
     whose folder was since deleted, or is left out of a sparse checkout, still
     resolves. The rest of the path is looked up in the committed tree, not the
     work tree.
@@ -66,8 +77,6 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
     above the repository, such as macOS ``/var`` -> ``/private/var``, are
     followed, and so is a link to the top of another repository.
     """
-    if revision.startswith("-"):
-        raise ValueError('a revision must not start with "-"')
     if not path.parents:  # "." or a filesystem root: a directory, never a committed file
         raise ValueError("expected the path of a file")
     directory = next((parent for parent in path.parents if parent.is_dir()), path.parents[-1])
@@ -84,34 +93,50 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
             continue  # above the document's repository
         directory = folder.parent
         break
-    return read_blob(directory, revision, path.relative_to(directory).as_posix(), limit)
+    return directory, path.relative_to(directory).as_posix()
 
 
-def read_blob(directory: Path, revision: str, name: str, limit: int) -> bytes:
+def split_range(value: str) -> tuple[str, str, bool] | None:
+    """Split Git's ``A..B`` or ``A...B`` into its two sides and whether it has three dots; None if not a range.
+
+    ``...`` is looked for first, then ``..``; Git ref names cannot contain
+    ``..``, so the split is unambiguous for them. A side may be empty, which Git
+    reads as ``HEAD``; the caller decides what that means.
+    """
+    for dots, fork in (("...", True), ("..", False)):
+        old, found, new = value.partition(dots)
+        if found:
+            return old, new, fork
+    return None
+
+
+def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str | None = None) -> bytes:
     """Read ``name``, a ``/``-separated path relative to ``directory``, as committed at ``revision``.
 
     Git runs in ``directory``, so the blob comes from the repository holding it,
     the same one a listing run there names, even when a nested repository now
     sits on the path in the work tree. Read-only plumbing only; the blob's size
-    is checked against ``limit`` before it is read.
+    is checked against ``limit`` before it is read. Errors name the revision
+    as ``shown``, if given, such as a short ID for a full one.
     """
+    shown = revision if shown is None else shown
     if revision.startswith("-"):
         raise ValueError('a revision must not start with "-"')
     # Neither argument can start with "-": the revision is checked above, and the second starts with a hash.
     tree = git_output(directory, "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}")
     if tree is None:
-        raise ValueError(f"unknown revision {revision!r}")
+        raise ValueError(f"unknown revision {shown!r}")
     # The tree, not the revision again, so a branch that moves meanwhile cannot mix two commits.
     blob = git_output(directory, "rev-parse", "--verify", "--quiet", f"{tree.decode('ascii').strip()}:./{name}")
     if blob is None:
-        raise ValueError(f"no such file at {revision}")
+        raise ValueError(f"no such file at {shown}")
     oid = blob.decode("ascii").strip()
     kind = (git_output(directory, "cat-file", "-t", oid) or b"").strip()
     if kind != b"blob":
-        raise ValueError(f"not a file at {revision}")
+        raise ValueError(f"not a file at {shown}")
     size = int(git_output(directory, "cat-file", "-s", oid) or b"0")
     if size > limit:
-        raise ValueError(f"file is {size} bytes at {revision}; the safety limit is {limit} bytes")
+        raise ValueError(f"file is {size} bytes at {shown}; the safety limit is {limit} bytes")
     content = git_output(directory, "cat-file", "blob", oid) or b""
     if len(content) != size:
         raise ValueError(f"Git returned {len(content)} bytes for a {size}-byte file")

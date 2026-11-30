@@ -424,11 +424,17 @@ To review a committed change, name the revision with `--rev`, as in `git diff`:
 pilcrow review --rev HEAD report.docx              # last commit → working copy
 pilcrow review --rev HEAD~1 --rev HEAD report.docx # one commit → the next
 pilcrow review --rev main --rev feature report.docx
+pilcrow review --rev main...feature report.docx    # only what feature changed since it left main
 ```
 
 With one `--rev`, the old side is `report.docx` as committed at that revision
 and the new side is the file in your working copy. With two, both sides come
-from Git and the working copy is not read. The header names both sides, such as
+from Git and the working copy is not read. One `--rev` can also be a Git range,
+as in `git diff` (ranges first ship in the release after v0.1.9): `A..B` is the
+same as `--rev A --rev B`, and `A...B` compares from the merge base of `A` and
+`B` to `B`, so edits made only on `A` are left out. An empty side means `HEAD`:
+`main..` is `main..HEAD`, which, unlike `--rev main`, does not read the working
+copy. The header names both sides, such as
 `Review: HEAD~1:report.docx → report.docx`. The path is relative to the current
 directory, like `git show HEAD:./report.docx`. A folder inside the repository
 that was committed as a folder and is now a symlink keeps its own history:
@@ -564,12 +570,13 @@ it reports an error. `git difftool` ignores the exit code unless you pass
 ### Review a whole branch
 
 To review every DOCX a branch or a range of commits changed before you push,
-give `--all` instead of a path (`--all` first ships in the release after v0.1.9):
+give `--all` instead of a path (`--all` first ships in the release after v0.1.9).
+To review your branch, the way a pull request's *Files changed* tab shows it:
 
 ```sh
+pilcrow review --rev main...HEAD --all                   # only what this branch changed since it left main
 pilcrow review --rev main --all                          # main → working copy
-pilcrow review --rev main --all --merge-base             # only what this branch changed since it left main
-pilcrow review --rev main --rev feature --all --format markdown
+pilcrow review --rev main..feature --all --format markdown
 ```
 
 It lists the changed documents with Git and prints one report per document, in
@@ -582,6 +589,11 @@ removed and added. `--format markdown` and `--word-diff` work as above.
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
 - **Two `--rev`s** compare the two revisions; the working copy is not read.
+- **A range** (first ships in the release after v0.1.9) names both sides in
+  one `--rev`, as in `git diff`: `A..B` is `--rev A --rev B`, and `A...B` is
+  `--rev A --rev B --merge-base`. An empty side means `HEAD`, so `main...` is
+  `main...HEAD`. A range already names both sides, so it cannot be combined
+  with a second `--rev`, and `A...B` cannot be combined with `--merge-base`.
 - **`--merge-base`** compares from where the branch left the first revision
   (`git merge-base REV REV2`, or `REV` and `HEAD` with one `--rev`), as
   `git diff --merge-base` does, so edits made on `main` since then are left
