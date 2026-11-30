@@ -285,10 +285,126 @@ class ReviewAllTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(message, result.stderr)
 
+    def moved(self) -> None:
+        """branch(), then main moves on with its own edit to b, and feature is checked out again."""
+        self.branch()
+        self.git("checkout", "-q", "main")
+        self.doc("docs/b.docx", "Edited on main.")
+        self.commit("main edit")
+        self.git("checkout", "-q", "feature")
+
+    def test_a_two_dot_range_is_two_revisions(self) -> None:
+        self.moved()
+        before = self.state()
+        for flags in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
+            with self.subTest(flags=flags):
+                expected = self.pilcrow("review", *flags, "--rev", "main", "--rev", "feature", "--all", code=1)
+                printed = self.pilcrow("review", *flags, "--rev", "main..feature", "--all", code=1)
+                self.assertEqual(printed.stdout, expected.stdout)
+                self.assertEqual(printed.stderr, b"")
+        # main's own edit to b shows, reversed, as git diff main..feature does.
+        printed = self.out("--rev", "main..feature", "--all", code=1)
+        self.assertIn("Review: main:docs/b.docx → feature:docs/b.docx", printed)
+        self.assertIn("-Edited on main.", printed)
+        self.assertEqual(self.out("--rev", "feature..feature", "--all", code=0), NONE)
+        self.assertEqual(self.state(), before)
+
+    def test_a_three_dot_range_compares_from_the_merge_base(self) -> None:
+        self.moved()
+        short = self.git("rev-parse", "--short", self.git("merge-base", "main", "feature").strip()).strip()
+        before = self.state()
+        for flags in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
+            with self.subTest(flags=flags):
+                expected = self.pilcrow("review", *flags, "--rev", "main", "--rev", "feature", "--all",
+                                        "--merge-base", code=1)
+                printed = self.pilcrow("review", *flags, "--rev", "main...feature", "--all", code=1)
+                self.assertEqual(printed.stdout, expected.stdout)
+                # A two-dot range with --merge-base is the same as three dots, as with two --revs.
+                self.assertEqual(self.pilcrow("review", *flags, "--rev", "main..feature", "--merge-base", "--all",
+                                              code=1).stdout, expected.stdout)
+        printed = self.out("--rev", "main...feature", "--all", code=1)
+        self.assertNotIn("b.docx", printed)  # edited only on main
+        self.assertTrue(printed.startswith(f"Review: {short}:docs/a.docx → feature:docs/a.docx\n"), printed)
+        self.assertTrue(printed.endswith(f"\nAdded: feature:docs/c.docx\n\nRemoved: {short}:docs/d.docx\n"), printed)
+        # From main's side, only main's edit shows.
+        printed = self.out("--rev", "feature...main", "--all", code=1)
+        self.assertEqual(printed.count("Review: "), 1)
+        self.assertIn(f"Review: {short}:docs/b.docx → main:docs/b.docx", printed)
+        self.assertNotIn("a.docx", printed)
+        self.assertEqual(self.state(), before)
+
+    def test_an_empty_side_of_a_range_is_head(self) -> None:
+        self.moved()
+        self.doc("docs/a.docx", "An uncommitted edit.")  # a range never reads the work tree
+        before = self.state()
+        cases = [
+            ("main..", ("--rev", "main", "--rev", "HEAD")),
+            ("..main", ("--rev", "HEAD", "--rev", "main")),
+            ("main...", ("--rev", "main", "--rev", "HEAD", "--merge-base")),
+            ("...main", ("--rev", "HEAD", "--rev", "main", "--merge-base")),
+        ]
+        for spelling, expanded in cases:
+            with self.subTest(spelling=spelling):
+                printed = self.out("--rev", spelling, "--all", code=1)
+                self.assertEqual(printed, self.out(*expanded, "--all", code=1))
+                self.assertNotIn("uncommitted", printed)
+        self.assertIn("Review: main:docs/a.docx → HEAD:docs/a.docx", self.out("--rev", "main..", "--all", code=1))
+        self.assertEqual(self.state(), before)
+
+    def test_range_usage_errors(self) -> None:
+        self.branch()
+        before = self.state()
+        cases = [
+            (("--rev", "..", "--all"), b"the range '..' names no revision"),
+            (("--rev", "...", "--all"), b"the range '...' names no revision"),
+            (("--rev", "...", "docs/a.docx"), b"the range '...' names no revision"),
+            (("--rev", "main..feature", "--rev", "main", "--all"), b"a range already names both sides"),
+            (("--rev", "main", "--rev", "main..feature", "--all"), b"a range already names both sides"),
+            (("--rev", "main", "--rev", "main...feature", "docs/a.docx"), b"a range already names both sides"),
+            (("--rev", "main...feature", "--merge-base", "--all"), b"main...feature already compares from the merge base"),
+            (("--rev", "main..feature", "--merge-base", "docs/a.docx"), b"--merge-base needs --all"),
+            (("--rev", "main..feature", "--all", "docs/a.docx"), b"--all reviews every changed DOCX; give no PATH"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.pilcrow("review", *args, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(message, result.stderr)
+                self.assertIn(b"usage:", result.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_range_revision_errors_name_the_side(self) -> None:
+        self.branch()
+        self.git("checkout", "-q", "--orphan", "lonely")
+        self.commit("unrelated")
+        self.git("checkout", "-q", "feature")
+        before = self.state()
+        cases: list[tuple[tuple[str, ...], Path, bytes]] = [
+            (("--rev", "nope..feature"), self.repo, b"error: unknown revision 'nope' (in 'nope..feature')\n"),
+            (("--rev", "main...nope"), self.repo, b"error: unknown revision 'nope' (in 'main...nope')\n"),
+            (("--rev=-c..main",), self.repo, b'error: -c: a revision must not start with "-" (in \'-c..main\')\n'),
+            (("--rev", "main..-c"), self.repo, b'error: -c: a revision must not start with "-" (in \'main..-c\')\n'),
+            (("--rev", "main...lonely"), self.repo,
+             b"error: main and lonely have no common ancestor (in 'main...lonely')\n"),
+            (("--rev", "main..feature"), self.outside, b"error: not a git repository"),
+        ]
+        for args, cwd, message in cases:
+            with self.subTest(args=args):
+                result = self.pilcrow("review", *args, "--all", cwd=cwd, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertTrue(result.stderr.startswith(message), result.stderr)
+        self.assertEqual(self.state(), before)
+
     def test_help_shows_the_all_form(self) -> None:
         result = self.pilcrow("review", "--help", code=0)
         self.assertIn(b"--rev REV [--rev REV] --all", result.stdout)
         self.assertIn(b"--merge-base", result.stdout)
+
+    def test_help_describes_ranges(self) -> None:
+        result = self.pilcrow("review", "--help", code=0)
+        help_text = b" ".join(result.stdout.split())
+        self.assertIn(b"A..B (A to B) or A...B (from the merge base of A and B to B)", help_text)
+        self.assertIn(b"an empty side means HEAD", help_text)
 
 
 if __name__ == "__main__":

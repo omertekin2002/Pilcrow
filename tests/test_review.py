@@ -1445,6 +1445,133 @@ class RevisionReviewTests(unittest.TestCase):
         # The limit is on the committed blob's size: a blob exactly at the limit still reads.
         self.pilcrow("review", "--rev", "HEAD", "report.docx", limit=size, code=0)
 
+    def forked(self) -> str:
+        """A default branch and a branch "feature" that edits report.docx; then the default branch edits it too.
+
+        Returns the default branch's name; feature is checked out.
+        """
+        document = self.repo / "report.docx"
+        make_docx(document, paragraph("The cat sat.") + paragraph("It was warm."))
+        self.commit("first")
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "feature")
+        make_docx(document, paragraph("The dog sat.") + paragraph("It was warm."))
+        self.commit("feature")
+        self.git("checkout", "-q", branch)
+        make_docx(document, paragraph("The cat sat.") + paragraph("It was cold."))
+        self.commit("main edit")
+        self.git("checkout", "-q", "feature")
+        return branch
+
+    def test_a_two_dot_range_with_one_path_is_two_revisions(self) -> None:
+        branch = self.forked()
+        make_docx(self.repo / "report.docx", paragraph("An uncommitted edit."))
+        before = self.state()
+        for flags in ((), ("--format", "markdown"), ("--word-diff",)):
+            with self.subTest(flags=flags):
+                expected = self.pilcrow("review", *flags, "--rev", branch, "--rev", "feature", "report.docx", code=1)
+                result = self.pilcrow("review", *flags, "--rev", f"{branch}..feature", "report.docx", code=1)
+                self.assertEqual(result.stdout, expected.stdout)
+                self.assertEqual(result.stderr, b"")
+        report = self.pilcrow("review", "--rev", f"{branch}..feature", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertTrue(report.startswith(f"Review: {branch}:report.docx → feature:report.docx\n\n"), report)
+        self.assertIn("-It was cold.", report)  # the default branch's own edit, reversed
+        self.assertNotIn("uncommitted", report)
+        # An empty side is HEAD, not the work tree, as in git diff.
+        for spelling, expanded in ((f"{branch}..", (branch, "HEAD")), (f"..{branch}", ("HEAD", branch))):
+            with self.subTest(spelling=spelling):
+                result = self.pilcrow("review", "--rev", spelling, "report.docx", code=1)
+                self.assertEqual(result.stdout, self.pilcrow("review", "--rev", expanded[0], "--rev", expanded[1],
+                                                             "report.docx", code=1).stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_a_three_dot_range_with_one_path_compares_from_the_merge_base(self) -> None:
+        branch = self.forked()
+        short = self.git("rev-parse", "--short", self.git("merge-base", branch, "feature").strip()).strip()
+        before = self.state()
+        report = self.pilcrow("review", "--rev", f"{branch}...feature", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertTrue(report.startswith(f"Review: {short}:report.docx → feature:report.docx\n\n"), report)
+        self.assertIn("-The cat sat.", report)
+        self.assertIn("+The dog sat.", report)
+        self.assertNotIn("cold", report)  # edited only on the default branch
+        # The same report as naming the merge base and the branch outright.
+        expected = self.pilcrow("review", "--rev", short, "--rev", "feature", "report.docx", code=1)
+        self.assertEqual(report.encode("utf-8"), expected.stdout)
+        for spelling, header in ((f"{branch}...", f"Review: {short}:report.docx → HEAD:report.docx\n"),
+                                 (f"...{branch}", f"Review: {short}:report.docx → {branch}:report.docx\n")):
+            with self.subTest(spelling=spelling):
+                report = self.pilcrow("review", "--rev", spelling, "report.docx", code=1).stdout.decode("utf-8")
+                self.assertTrue(report.startswith(header), report)
+        report = self.pilcrow("review", "--rev", f"...{branch}", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("+It was cold.", report)
+        self.assertNotIn("dog", report)
+        markdown = self.pilcrow("review", "--format", "markdown", "--rev", f"{branch}...feature", "report.docx", code=1)
+        self.assertTrue(markdown.stdout.startswith(
+            f"## Review: `{short}:report.docx` → `feature:report.docx`\n".encode()), markdown.stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_a_range_resolves_in_the_repository_holding_the_path(self) -> None:
+        nested = self.repo / "sub"
+        nested.mkdir()
+        (self.repo / ".gitignore").write_text("sub/\n", encoding="utf-8")
+        self.commit("outer")
+        git = ["git", "-C", str(nested)]
+        for args in (("init", "-q", "-b", "base"), ("config", "user.name", "Pilcrow Test"),
+                     ("config", "user.email", "pilcrow@example.invalid"), ("config", "commit.gpgsign", "false"),
+                     ("config", "maintenance.auto", "false"), ("config", "gc.auto", "0")):
+            subprocess.run([*git, *args], env=self.env, check=True, capture_output=True, timeout=60)
+        document = nested / "inner.docx"
+
+        def commit(text: str) -> None:
+            make_docx(document, paragraph(text))
+            subprocess.run([*git, "add", "-A"], env=self.env, check=True, capture_output=True, timeout=60)
+            subprocess.run([*git, "commit", "-q", "-m", text], env=self.env, check=True, capture_output=True, timeout=60)
+
+        commit("Inner first.")
+        subprocess.run([*git, "checkout", "-q", "-b", "topic"], env=self.env, check=True, capture_output=True, timeout=60)
+        commit("Inner topic.")
+        before = self.state()
+        # "base" and "topic" exist only in the nested repository; Git runs where the path lives.
+        result = self.pilcrow("review", "--rev", "base...topic", Path("sub", "inner.docx"), code=1)
+        self.assertEqual(result.stderr, b"")
+        self.assertIn(b"-Inner first.", result.stdout)
+        self.assertIn(b"+Inner topic.", result.stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_range_errors_with_one_path_name_the_side(self) -> None:
+        branch = self.forked()
+        self.git("checkout", "-q", "--orphan", "lonely")
+        self.commit("unrelated")
+        self.git("checkout", "-q", "feature")
+        make_docx(self.repo / "added.docx", paragraph("Added on feature."))
+        self.commit("added")
+        before = self.state()
+        cases: list[tuple[tuple[str, ...], Path, bytes]] = [
+            (("--rev", "nope..feature", "report.docx"), self.repo,
+             b"error: unknown revision 'nope' (in 'nope..feature')\n"),
+            (("--rev", f"{branch}...nope", "report.docx"), self.repo,
+             f"error: unknown revision 'nope' (in '{branch}...nope')\n".encode()),
+            (("--rev=-c...feature", "report.docx"), self.repo,
+             b'error: -c: a revision must not start with "-" (in \'-c...feature\')\n'),
+            (("--rev", f"{branch}...lonely", "report.docx"), self.repo,
+             f"error: {branch} and lonely have no common ancestor (in '{branch}...lonely')\n".encode()),
+            (("--rev", f"{branch}..feature", "added.docx"), self.repo,
+             f"error: {branch}:added.docx: no such file at {branch}\n".encode()),
+            (("--rev", "HEAD~1..HEAD", "report.docx"), self.outside, b"error: not a git repository"),
+            (("--rev", "HEAD~1..HEAD", "."), self.repo, b"error: expected the path of a file\n"),
+        ]
+        for args, cwd, message in cases:
+            with self.subTest(args=args):
+                result = self.pilcrow("review", *args, cwd=cwd, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertTrue(result.stderr.startswith(message), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+        # A three-dot side with no such file names the merge base by its short ID.
+        short = self.git("rev-parse", "--short", self.git("merge-base", branch, "feature").strip()).strip()
+        result = self.pilcrow("review", "--rev", f"{branch}...feature", "added.docx", code=2)
+        self.assertEqual(result.stderr, f"error: {short}:added.docx: no such file at {short}\n".encode())
+        self.assertEqual(self.state(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
