@@ -29,9 +29,11 @@ try:
         alt_chunk,
         anchored,
         chart,
+        chart_parts,
         checkbox,
         comments_extended,
         comments_part,
+        crossed_chart,
         described_picture,
         dropdown,
         end,
@@ -45,10 +47,14 @@ try:
         numbering,
         object_parts,
         ole_object,
+        outline,
         paragraph,
         picture,
+        quarterly,
         rel,
+        ruby,
         run,
+        smartart,
         start,
         symbol,
         vml_wordart,
@@ -67,9 +73,11 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         alt_chunk,
         anchored,
         chart,
+        chart_parts,
         checkbox,
         comments_extended,
         comments_part,
+        crossed_chart,
         described_picture,
         dropdown,
         end,
@@ -83,10 +91,14 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         numbering,
         object_parts,
         ole_object,
+        outline,
         paragraph,
         picture,
+        quarterly,
         rel,
+        ruby,
         run,
+        smartart,
         start,
         symbol,
         vml_wordart,
@@ -482,7 +494,10 @@ class ReviewTests(unittest.TestCase):
     def test_ticking_a_form_checkbox(self) -> None:
         self.write_forms(checkbox("0"), checkbox("1"))
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # The box's state is prose, so the answer changes the line it sits on, too.
+        self.assertIn("\n-Sublet: \u2610\n+Sublet: \u2612\n", report)
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("\n~ Sublet: [-\u2610-]{+\u2612+}\n", marked)
         self.assertEqual(self.section(report, "Fields"),
                          ['~ field 1 (FORMCHECKBOX "Check1") in word/document.xml: unchecked → checked'])
         self.write_forms(checkbox(None, "1"), checkbox(None, "0"))
@@ -492,11 +507,16 @@ class ReviewTests(unittest.TestCase):
     def test_choosing_another_dropdown_entry(self) -> None:
         self.write_forms(dropdown("Yes", "No", result="0"), dropdown("Yes", "No", result="1"))
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        self.assertIn("\n-Sublet: Yes\n+Sublet: No\n", report)
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("\n~ Sublet: [-Yes-]{+No+}\n", marked)
         self.assertEqual(self.section(report, "Fields"),
                          ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: "Yes" → "No"'])
         self.write_forms(dropdown("Yes", "No", result="1"), dropdown("Yes", "No", "Maybe", result="1"))
-        self.assertEqual(self.section(self.review(), "Fields"),
+        report = self.review()
+        # The entry list is not prose: with the same selection, only the Fields line moves.
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"),
                          ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: entries changed'])
         self.write_forms(dropdown("Yes", "No", result="0"), dropdown("No", "Yes", result="0"))
         self.assertEqual(self.section(self.review(), "Fields"),
@@ -682,13 +702,68 @@ class ReviewTests(unittest.TestCase):
             with self.subTest(edit=edit):
                 self.write_objects(self.new, **edit)
                 report = self.review()
-                self.assertIn("Prose: no changes", report)
+                if "node" in edit:  # a diagram's text is prose
+                    self.assertIn("\n-- Plan\n+- Build\n", report)
+                else:
+                    self.assertIn("Prose: no changes", report)
                 self.assertEqual(self.section(report, title), [line])
                 self.assertNotIn("Equations and symbols", report)
                 markdown = self.markdown()
                 self.assertIn(f"### {title}\n\n- `~` {line[2:]}\n", markdown)
         self.write_objects(self.new)
         self.assertNotIn(title, self.review(code=0))
+
+    def test_a_diagram_node_edit_shows_in_the_prose_diff(self) -> None:
+        def write(path: Path, step: str) -> None:
+            data = outline(("1", "0", "Plan"), ("2", "1", step), ("3", "0", "Review"))
+            make_docx(path, f'<w:p>{run("Steps:")}<w:r>{smartart("dgm")}</w:r></w:p>',
+                      extra={"word/diagrams/data1.xml": data}, relationships=rel("dgm", "diagramData", "diagrams/data1.xml"))
+
+        write(self.old, "Gather the requirements")
+        write(self.new, "Gather the needs")
+        report = self.review()
+        self.assertIn("\n [Diagram]\n \n - Plan\n-  - Gather the requirements\n+  - Gather the needs\n - Review\n", report)
+        self.assertEqual(self.section(report, "Charts, diagrams and embedded objects"),
+                         ["~ diagram 1 (word/document.xml) changed"])
+        self.assertIn("\n-  - Gather the requirements\n+  - Gather the needs\n", self.markdown())
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("\n~   - Gather the [-requirements-]{+needs+}\n", marked)
+
+    def test_a_chart_series_rename_shows_in_the_prose_diff(self) -> None:
+        def write(path: Path, series: str) -> None:
+            make_docx(path, anchored("Figure:", chart("chart")), extra=chart_parts(quarterly(series)),
+                      relationships=rel("chart", "chart", "charts/chart1.xml"))
+
+        write(self.old, "2026")
+        write(self.new, "2026 forecast")
+        report = self.review()
+        self.assertIn("\n Series: 2025\n-Series: 2026\n+Series: 2026 forecast\n Category: Q1\n", report)
+        self.assertEqual(self.section(report, "Charts, diagrams and embedded objects"),
+                         ["~ chart 1 (word/document.xml) changed"])
+        self.assertIn("\n-Series: 2026\n+Series: 2026 forecast\n", self.markdown())
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("\n~ Series: 2026{+ forecast+}\n", marked)
+
+    def test_a_ruby_guide_edit_shows_in_the_prose_diff(self) -> None:
+        make_docx(self.old, f"<w:p>{run('Read ')}{ruby('漢字', 'かんじ')}{run(' here.')}</w:p>")
+        make_docx(self.new, f"<w:p>{run('Read ')}{ruby('漢字', 'かんし')}{run(' here.')}</w:p>")
+        report = self.review()
+        self.assertIn("\n-Read 漢字(かんじ) here.\n+Read 漢字(かんし) here.\n", report)
+
+    def test_a_save_that_renumbers_chart_axes_is_no_change(self) -> None:
+        # LibreOffice gives every c:axId and c:crossAx a new random value on each save (#77).
+        def write(path: Path, ids: tuple[str, str], value: str = "10") -> None:
+            make_docx(path, anchored("Figure:", chart("chart")), extra=chart_parts(crossed_chart(ids, value=value)),
+                      relationships=rel("chart", "chart", "charts/chart1.xml"))
+
+        write(self.old, ("77217256", "2760290"))
+        write(self.new, ("90904435", "24668023"))
+        report = self.review(code=0)
+        self.assertIn("Prose: no changes", report)
+        self.assertNotIn("Charts, diagrams and embedded objects", report)
+        write(self.new, ("90904435", "24668023"), value="99")
+        self.assertEqual(self.section(self.review(), "Charts, diagrams and embedded objects"),
+                         ["~ chart 1 (word/document.xml) changed"])
 
     def test_objects_are_numbered_by_kind_and_added_or_removed(self) -> None:
         self.write_objects(self.old)
@@ -1369,6 +1444,135 @@ class RevisionReviewTests(unittest.TestCase):
         self.assertIn(b"error: HEAD:broken.docx: cannot read DOCX", result.stderr)
         # The limit is on the committed blob's size: a blob exactly at the limit still reads.
         self.pilcrow("review", "--rev", "HEAD", "report.docx", limit=size, code=0)
+
+    def forked(self) -> str:
+        """A default branch and a branch "feature" that edits report.docx; then the default branch edits it too.
+
+        Returns the default branch's name; feature is checked out.
+        """
+        document = self.repo / "report.docx"
+        make_docx(document, paragraph("The cat sat.") + paragraph("It was warm."))
+        self.commit("first")
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "feature")
+        make_docx(document, paragraph("The dog sat.") + paragraph("It was warm."))
+        self.commit("feature")
+        self.git("checkout", "-q", branch)
+        make_docx(document, paragraph("The cat sat.") + paragraph("It was cold."))
+        self.commit("main edit")
+        self.git("checkout", "-q", "feature")
+        return branch
+
+    def test_a_two_dot_range_with_one_path_is_two_revisions(self) -> None:
+        branch = self.forked()
+        make_docx(self.repo / "report.docx", paragraph("An uncommitted edit."))
+        before = self.state()
+        for flags in ((), ("--format", "markdown"), ("--word-diff",)):
+            with self.subTest(flags=flags):
+                expected = self.pilcrow("review", *flags, "--rev", branch, "--rev", "feature", "report.docx", code=1)
+                result = self.pilcrow("review", *flags, "--rev", f"{branch}..feature", "report.docx", code=1)
+                self.assertEqual(result.stdout, expected.stdout)
+                self.assertEqual(result.stderr, b"")
+        report = self.pilcrow("review", "--rev", f"{branch}..feature", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertTrue(report.startswith(f"Review: {branch}:report.docx → feature:report.docx\n\n"), report)
+        self.assertIn("-It was cold.", report)  # the default branch's own edit, reversed
+        self.assertNotIn("uncommitted", report)
+        # An empty side is HEAD, not the work tree, as in git diff.
+        for spelling, expanded in ((f"{branch}..", (branch, "HEAD")), (f"..{branch}", ("HEAD", branch))):
+            with self.subTest(spelling=spelling):
+                result = self.pilcrow("review", "--rev", spelling, "report.docx", code=1)
+                self.assertEqual(result.stdout, self.pilcrow("review", "--rev", expanded[0], "--rev", expanded[1],
+                                                             "report.docx", code=1).stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_a_three_dot_range_with_one_path_compares_from_the_merge_base(self) -> None:
+        branch = self.forked()
+        short = self.git("rev-parse", "--short", self.git("merge-base", branch, "feature").strip()).strip()
+        before = self.state()
+        report = self.pilcrow("review", "--rev", f"{branch}...feature", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertTrue(report.startswith(f"Review: {short}:report.docx → feature:report.docx\n\n"), report)
+        self.assertIn("-The cat sat.", report)
+        self.assertIn("+The dog sat.", report)
+        self.assertNotIn("cold", report)  # edited only on the default branch
+        # The same report as naming the merge base and the branch outright.
+        expected = self.pilcrow("review", "--rev", short, "--rev", "feature", "report.docx", code=1)
+        self.assertEqual(report.encode("utf-8"), expected.stdout)
+        for spelling, header in ((f"{branch}...", f"Review: {short}:report.docx → HEAD:report.docx\n"),
+                                 (f"...{branch}", f"Review: {short}:report.docx → {branch}:report.docx\n")):
+            with self.subTest(spelling=spelling):
+                report = self.pilcrow("review", "--rev", spelling, "report.docx", code=1).stdout.decode("utf-8")
+                self.assertTrue(report.startswith(header), report)
+        report = self.pilcrow("review", "--rev", f"...{branch}", "report.docx", code=1).stdout.decode("utf-8")
+        self.assertIn("+It was cold.", report)
+        self.assertNotIn("dog", report)
+        markdown = self.pilcrow("review", "--format", "markdown", "--rev", f"{branch}...feature", "report.docx", code=1)
+        self.assertTrue(markdown.stdout.startswith(
+            f"## Review: `{short}:report.docx` → `feature:report.docx`\n".encode()), markdown.stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_a_range_resolves_in_the_repository_holding_the_path(self) -> None:
+        nested = self.repo / "sub"
+        nested.mkdir()
+        (self.repo / ".gitignore").write_text("sub/\n", encoding="utf-8")
+        self.commit("outer")
+        git = ["git", "-C", str(nested)]
+        for args in (("init", "-q", "-b", "base"), ("config", "user.name", "Pilcrow Test"),
+                     ("config", "user.email", "pilcrow@example.invalid"), ("config", "commit.gpgsign", "false"),
+                     ("config", "maintenance.auto", "false"), ("config", "gc.auto", "0")):
+            subprocess.run([*git, *args], env=self.env, check=True, capture_output=True, timeout=60)
+        document = nested / "inner.docx"
+
+        def commit(text: str) -> None:
+            make_docx(document, paragraph(text))
+            subprocess.run([*git, "add", "-A"], env=self.env, check=True, capture_output=True, timeout=60)
+            subprocess.run([*git, "commit", "-q", "-m", text], env=self.env, check=True, capture_output=True, timeout=60)
+
+        commit("Inner first.")
+        subprocess.run([*git, "checkout", "-q", "-b", "topic"], env=self.env, check=True, capture_output=True, timeout=60)
+        commit("Inner topic.")
+        before = self.state()
+        # "base" and "topic" exist only in the nested repository; Git runs where the path lives.
+        result = self.pilcrow("review", "--rev", "base...topic", Path("sub", "inner.docx"), code=1)
+        self.assertEqual(result.stderr, b"")
+        self.assertIn(b"-Inner first.", result.stdout)
+        self.assertIn(b"+Inner topic.", result.stdout)
+        self.assertEqual(self.state(), before)
+
+    def test_range_errors_with_one_path_name_the_side(self) -> None:
+        branch = self.forked()
+        self.git("checkout", "-q", "--orphan", "lonely")
+        self.commit("unrelated")
+        self.git("checkout", "-q", "feature")
+        make_docx(self.repo / "added.docx", paragraph("Added on feature."))
+        self.commit("added")
+        before = self.state()
+        cases: list[tuple[tuple[str, ...], Path, bytes]] = [
+            (("--rev", "nope..feature", "report.docx"), self.repo,
+             b"error: unknown revision 'nope' (in 'nope..feature')\n"),
+            (("--rev", f"{branch}...nope", "report.docx"), self.repo,
+             f"error: unknown revision 'nope' (in '{branch}...nope')\n".encode()),
+            (("--rev=-c...feature", "report.docx"), self.repo,
+             b'error: -c: a revision must not start with "-" (in \'-c...feature\')\n'),
+            (("--rev", f"{branch}...lonely", "report.docx"), self.repo,
+             f"error: {branch} and lonely have no common ancestor (in '{branch}...lonely')\n".encode()),
+            (("--rev", f"{branch}..feature", "added.docx"), self.repo,
+             f"error: {branch}:added.docx: no such file at {branch}\n".encode()),
+            (("--rev", "HEAD~1..HEAD", "report.docx"), self.outside, b"error: not a git repository"),
+            (("--rev", "HEAD~1..HEAD", "."), self.repo, b"error: expected the path of a file\n"),
+        ]
+        for args, cwd, message in cases:
+            with self.subTest(args=args):
+                result = self.pilcrow("review", *args, cwd=cwd, code=2)
+                self.assertEqual(result.stdout, b"")
+                stderr = result.stderr.replace(b"\r\n", b"\n")  # stderr is a text stream: CRLF on Windows
+                self.assertTrue(stderr.startswith(message), stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+        # A three-dot side with no such file names the merge base by its short ID.
+        short = self.git("rev-parse", "--short", self.git("merge-base", branch, "feature").strip()).strip()
+        result = self.pilcrow("review", "--rev", f"{branch}...feature", "added.docx", code=2)
+        self.assertEqual(result.stderr.replace(b"\r\n", b"\n"),
+                         f"error: {short}:added.docx: no such file at {short}\n".encode())
+        self.assertEqual(self.state(), before)
 
 
 if __name__ == "__main__":

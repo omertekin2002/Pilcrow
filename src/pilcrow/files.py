@@ -53,8 +53,19 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
 
     Only read-only plumbing runs: the index, work tree and temporary directory
     are never touched. The path resolves like ``git show REV:./path``, relative
-    to the current directory, and its size is checked before it is read. Git
-    runs from the nearest directory on the path that exists, so a document
+    to the current directory, from the directory ``blob_location`` picks, and
+    its size is checked before it is read.
+    """
+    if revision.startswith("-"):
+        raise ValueError('a revision must not start with "-"')
+    directory, name = blob_location(path)
+    return read_blob(directory, revision, name, limit)
+
+
+def blob_location(path: Path) -> tuple[Path, str]:
+    """The directory Git runs in to read ``path`` from history, and the path's ``/``-separated name relative to it.
+
+    Git runs from the nearest directory on the path that exists, so a document
     whose folder was since deleted, or is left out of a sparse checkout, still
     resolves. The rest of the path is looked up in the committed tree, not the
     work tree.
@@ -66,8 +77,6 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
     above the repository, such as macOS ``/var`` -> ``/private/var``, are
     followed, and so is a link to the top of another repository.
     """
-    if revision.startswith("-"):
-        raise ValueError('a revision must not start with "-"')
     if not path.parents:  # "." or a filesystem root: a directory, never a committed file
         raise ValueError("expected the path of a file")
     directory = next((parent for parent in path.parents if parent.is_dir()), path.parents[-1])
@@ -84,26 +93,97 @@ def revision_blob(path: Path, revision: str, limit: int) -> bytes:
             continue  # above the document's repository
         directory = folder.parent
         break
-    name = path.relative_to(directory).as_posix()
+    return directory, path.relative_to(directory).as_posix()
+
+
+def split_range(value: str) -> tuple[str, str, bool] | None:
+    """Split Git's ``A..B`` or ``A...B`` into its two sides and whether it has three dots; None if not a range.
+
+    ``...`` is looked for first, then ``..``; Git ref names cannot contain
+    ``..``, so the split is unambiguous for them. A side may be empty, which Git
+    reads as ``HEAD``; the caller decides what that means.
+    """
+    for dots, fork in (("...", True), ("..", False)):
+        old, found, new = value.partition(dots)
+        if found:
+            return old, new, fork
+    return None
+
+
+def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str | None = None) -> bytes:
+    """Read ``name``, a ``/``-separated path relative to ``directory``, as committed at ``revision``.
+
+    Git runs in ``directory``, so the blob comes from the repository holding it,
+    the same one a listing run there names, even when a nested repository now
+    sits on the path in the work tree. Read-only plumbing only; the blob's size
+    is checked against ``limit`` before it is read. Errors name the revision
+    as ``shown``, if given, such as a short ID for a full one.
+    """
+    shown = revision if shown is None else shown
+    if revision.startswith("-"):
+        raise ValueError('a revision must not start with "-"')
     # Neither argument can start with "-": the revision is checked above, and the second starts with a hash.
     tree = git_output(directory, "rev-parse", "--verify", "--quiet", f"{revision}^{{tree}}")
     if tree is None:
-        raise ValueError(f"unknown revision {revision!r}")
+        raise ValueError(f"unknown revision {shown!r}")
     # The tree, not the revision again, so a branch that moves meanwhile cannot mix two commits.
     blob = git_output(directory, "rev-parse", "--verify", "--quiet", f"{tree.decode('ascii').strip()}:./{name}")
     if blob is None:
-        raise ValueError(f"no such file at {revision}")
+        raise ValueError(f"no such file at {shown}")
     oid = blob.decode("ascii").strip()
     kind = (git_output(directory, "cat-file", "-t", oid) or b"").strip()
     if kind != b"blob":
-        raise ValueError(f"not a file at {revision}")
+        raise ValueError(f"not a file at {shown}")
     size = int(git_output(directory, "cat-file", "-s", oid) or b"0")
     if size > limit:
-        raise ValueError(f"file is {size} bytes at {revision}; the safety limit is {limit} bytes")
+        raise ValueError(f"file is {size} bytes at {shown}; the safety limit is {limit} bytes")
     content = git_output(directory, "cat-file", "blob", oid) or b""
     if len(content) != size:
         raise ValueError(f"Git returned {len(content)} bytes for a {size}-byte file")
     return content
+
+
+def resolve(root: Path, revision: str) -> str | None:
+    """The full commit ID ``revision`` names, or None if it names no commit here."""
+    if revision.startswith("-"):
+        return None
+    found = git_output(root, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+    return found.decode("ascii").strip() if found else None
+
+
+def merge_base(root: Path, base: str, head: str) -> str | None:
+    """The full commit ID of the best common ancestor of ``base`` and ``head``, or None if they share none."""
+    found = (git_output(root, "merge-base", base, head) or b"").decode("ascii").strip()
+    return found or None
+
+
+def changed(root: Path, base: str, head: str | None) -> list[tuple[str, str]]:
+    """(status letter, path relative to the root) of each eligible DOCX that differs, sorted by path.
+
+    ``head`` None compares ``base`` with the work tree, where untracked documents
+    that are not ignored are listed as added (A). Blobs for the listed paths are
+    read with ``read_blob(root, ...)``, from the repository that listed them.
+    """
+    # --relative limits the listing to the root and prints paths relative to it; no rename
+    # detection, so a renamed document is listed as removed and added.
+    if head is None:
+        # --no-optional-locks: comparing with the work tree must not refresh the index.
+        output = git_output(root, "--no-optional-locks", "diff", "--no-ext-diff", "--name-status", "--no-renames",
+                            "--relative", "-z", base, "--", ".")
+    else:
+        output = git_output(root, "diff", "--no-ext-diff", "--name-status", "--no-renames", "--relative", "-z",
+                            base, head, "--", ".")
+    fields = [os.fsdecode(f) for f in (output or b"").split(b"\0") if f]
+    statuses = {path: status[:1] for status, path in zip(fields[::2], fields[1::2], strict=True)}
+    if head is None:
+        # ls-files prints paths relative to the directory it runs in, as --relative does above.
+        untracked = git_output(root, "ls-files", "-z", "--others", "--exclude-standard", "--", ".")
+        for raw in (untracked or b"").split(b"\0"):
+            if raw:
+                path = os.fsdecode(raw)
+                # Removed from the index but still on disk: both sides exist, so it is a modification.
+                statuses[path] = "M" if statuses.get(path) == "D" else "A"
+    return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
 
 
 def eligible(path: Path) -> bool:

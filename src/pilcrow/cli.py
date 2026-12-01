@@ -1,23 +1,32 @@
 """Refresh files only. Git mutations intentionally do not exist here."""
 
 import argparse
+import functools
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from . import __version__
 from .extract import MAX_PACKAGE_BYTES, DocumentError, extract
 from .files import (
     TEXTCONV_CONFIG,
+    blob_location,
+    changed,
     companions,
+    git_output,
+    merge_base,
     no_symlinks,
     orphaned,
+    read_blob,
+    resolve,
     revision_blob,
     select,
     setup,
+    split_range,
     write_if_changed,
 )
-from .review import FORMATS, build, markdown, text
+from .review import FORMATS, build, code, markdown, text
 
 
 def parser() -> argparse.ArgumentParser:
@@ -38,14 +47,29 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser(
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
         usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH",
+              "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
+              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--root ROOT] "
+              "--rev REV [--rev REV] --all",
         description="Compare OLD with NEW; or PATH at REV with the PATH in the work tree; "
-                    "or PATH at the first REV with PATH at the second, without reading the work tree.")
-    command.add_argument("paths", type=Path, nargs="+", metavar="PATH",
+                    "or PATH at the first REV with PATH at the second, without reading the work tree. "
+                    "One --rev may instead be a Git range, as in git diff: A..B compares A with B, and "
+                    "A...B compares the merge base of A and B with B; an empty side means HEAD. "
+                    "With --all, review every DOCX within --root that differs between the two sides.")
+    command.add_argument("paths", type=Path, nargs="*", metavar="PATH",
                          help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes), "
                               "or with --rev one DOCX path relative to the current directory")
     command.add_argument("--rev", action="append", default=[], metavar="REV",
-                         help="read PATH as committed at this Git revision; give it once or twice, as in git diff")
+                         help="read PATH as committed at this Git revision; give it once or twice, as in git diff, "
+                              "or once as a range: A..B (A to B) or A...B (from the merge base of A and B to B), "
+                              "where an empty side means HEAD, so A.. is A..HEAD")
+    command.add_argument("--all", action="store_true",
+                         help="with --rev and no PATH: review every DOCX within --root that differs, in path order, "
+                              "listing added and removed documents in one line each (renames show as both)")
+    command.add_argument("--merge-base", action="store_true",
+                         help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
+                              "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
+    command.add_argument("--root", type=Path, default=None,
+                         help="with --all: the scope to review (default: current directory)")
     command.add_argument("--format", choices=FORMATS, default="text",
                          help="text (the default) or markdown, for pasting into a pull request, issue or chat")
     command.add_argument("--word-diff", action="store_true",
@@ -77,7 +101,8 @@ def textconv(path: Path) -> int:
     return 0
 
 
-def review_command(paths: list[Path], revisions: list[str], output: str = "text", marks: bool = False) -> int:
+def review_command(paths: list[Path], revisions: list[str], output: str = "text", marks: bool = False,
+                   fork: bool = False, spelling: str | None = None) -> int:
     """Print a report of what changed from the old side to the new one; never write files.
 
     Each side is a DOCX file, or with ``--rev`` the DOCX blob committed at a
@@ -87,30 +112,142 @@ def review_command(paths: list[Path], revisions: list[str], output: str = "text"
     supported differences, 1 differences reported, 2 an input failed. ``output``
     chooses the format; it changes how the report is printed, never what it says.
     ``marks`` (``--word-diff``) marks the changed words of replaced prose lines that pair up.
+
+    ``spelling`` is the Git range the two revisions came from, if any. Then both
+    sides are resolved to commits first, in the repository that holds PATH, and
+    read by commit ID; with ``fork`` the old side is their merge base.
     """
-    sides: list[tuple[str, Path, str | None]]
-    if revisions:
+    sides: list[tuple[str, Path | Callable[[], bytes]]]  # a file, or how to read a committed blob
+    if spelling is not None:
         (path,) = paths
-        sides = [(f"{rev}:{path}", path, rev) for rev in revisions]
-        if len(sides) == 1:
-            sides.append((str(path), path, None))
-    else:
-        sides = [(str(path), path, None) for path in paths]
-    results = []
-    for label, path, rev in sides:
         try:
-            results.append(extract(path if rev is None else revision_blob(path, rev, MAX_PACKAGE_BYTES)))
+            directory, name = blob_location(path)
+            commits, names = sides_of(directory, revisions, fork, spelling)
+        except ValueError as exc:  # Git missing, not a repository, or a bad side
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        sides = [(f"{shown}:{path}", functools.partial(read_blob, directory, commit, name, MAX_PACKAGE_BYTES, shown))
+                 for commit, shown in zip(commits, names, strict=True)]
+    elif revisions:
+        (path,) = paths
+        sides = [(f"{rev}:{path}", functools.partial(revision_blob, path, rev, MAX_PACKAGE_BYTES))
+                 for rev in revisions]
+        if len(sides) == 1:
+            sides.append((str(path), path))
+    else:
+        sides = [(str(path), path) for path in paths]
+    results = []
+    for label, source in sides:
+        try:
+            results.append(extract(source if isinstance(source, Path) else source()))
         except (OSError, ValueError) as exc:  # DocumentError is a ValueError
             print(f"error: {label}: {exc}", file=sys.stderr)
     if len(results) != 2:
         return 2  # no partial report
     report = build(results[0], results[1], marks)
     old, new = sides[0][0], sides[1][0]
-    printed = markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}"
-    # Raw UTF-8 bytes, not the console encoding, so output is identical on Windows.
-    sys.stdout.buffer.write(printed.encode("utf-8", "backslashreplace"))
-    sys.stdout.buffer.flush()
+    write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
     return 1 if report.changed else 0
+
+
+def sides_of(directory: Path, revisions: list[str], fork: bool,
+             spelling: str | None = None) -> tuple[list[str], list[str]]:
+    """The commit ID each revision names in ``directory``, and how to name each side in a report.
+
+    With ``fork``, the old side is the merge base of the first revision and the
+    second (or ``HEAD``), named by its short ID. ``spelling``, the range the
+    revisions came from, if any, is quoted in errors about a side. Raises
+    ValueError for a bad revision or no common ancestor.
+    """
+    context = "" if spelling is None else f" (in {spelling!r})"
+    commits: list[str] = []
+    for revision in revisions:
+        if revision.startswith("-"):
+            raise ValueError(f'{revision}: a revision must not start with "-"{context}')
+        commit = resolve(directory, revision)
+        if commit is None:
+            raise ValueError(f"unknown revision {revision!r}{context}")
+        commits.append(commit)
+    names = list(revisions)
+    if fork:
+        other, label = (commits[1], revisions[1]) if len(commits) == 2 else (resolve(directory, "HEAD"), "HEAD")
+        if other is None:
+            raise ValueError("HEAD names no commit in this repository")
+        base = merge_base(directory, commits[0], other)
+        if base is None:
+            raise ValueError(f"{revisions[0]} and {label} have no common ancestor{context}")
+        commits[0] = base
+        names[0] = (git_output(directory, "rev-parse", "--short", base) or b"").decode("ascii").strip() or base
+    return commits, names
+
+
+def write(text: str) -> None:
+    # Raw UTF-8 bytes, not the console encoding, so output is identical on Windows.
+    sys.stdout.buffer.write(text.encode("utf-8", "backslashreplace"))
+    sys.stdout.buffer.flush()
+
+
+def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
+               fork: bool = False, spelling: str | None = None) -> int:
+    """Review every eligible DOCX within ``root`` that differs between two sides; never write files.
+
+    The old side is the first revision, or with ``fork`` its merge base with the
+    second revision (or ``HEAD``). The new side is the second revision, or the
+    work tree, where untracked documents that are not ignored count as added.
+    Documents print in path order, named by their path in the repository. An
+    added or removed document is one line; a document that cannot be read is an
+    error on stderr and the others are still reported. Exit codes: 2 if any
+    revision or document could not be read, else 1 if any document changed, was
+    added or was removed, else 0. ``spelling`` is the Git range the revisions
+    came from, if any, quoted in errors about a side.
+    """
+    try:
+        if not root.is_dir():
+            raise ValueError(f"--root is not an existing directory: {root}")
+        commits, names = sides_of(root, revisions, fork, spelling)
+        head = commits[1] if len(commits) == 2 else None
+        listing = changed(root, commits[0], head)
+        # Paths in the listing are relative to the root; name them by their path in the repository.
+        prefix = os.fsdecode((git_output(root, "rev-parse", "--show-prefix") or b"").rstrip(b"\n"))
+    except ValueError as exc:  # Git missing, not a repository, a bad revision, or a failed listing
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not listing:
+        write("No DOCX documents changed.\n")
+        return 0
+    status = 0
+    first = True
+    for letter, path in listing:
+        name = prefix + path
+        old_label = f"{names[0]}:{name}"
+        new_label = name if head is None else f"{names[1]}:{name}"
+        if letter in ("A", "D"):
+            kind, label = ("Added", new_label) if letter == "A" else ("Removed", old_label)
+            printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
+            status = max(status, 1)
+        else:
+            results = []
+            for label, commit in ((old_label, commits[0]), (new_label, head)):
+                try:
+                    if commit is None:
+                        source = root / path
+                        no_symlinks(source, root)
+                        results.append(extract(source))
+                    else:  # from the repository that listed the path, even if a nested one now sits on it
+                        results.append(extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES)))
+                except Exception as exc:  # not only DocumentError: one document must never stop the others
+                    print(f"error: {label}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+                    status = 2
+            if len(results) != 2:
+                continue
+            report = build(results[0], results[1], marks)
+            printed = (markdown(report, old_label, new_label) if output == "markdown"
+                       else f"Review: {old_label} → {new_label}\n\n{text(report)}")
+            if report.changed:
+                status = max(status, 1)
+        write(printed if first else f"\n{printed}")
+        first = False
+    return status
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -124,10 +261,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "review":
         if len(args.rev) > 2:
             args.usage_error("give --rev at most twice")
+        revisions, fork, spelling = args.rev, args.merge_base, None
+        ranges = [split_range(rev) for rev in args.rev]
+        if any(ranges):
+            if len(args.rev) > 1:
+                args.usage_error("a range already names both sides; give --rev once")
+            old, new, symmetric = ranges[0] or ("", "", False)
+            spelling = args.rev[0]
+            if not (old or new):
+                args.usage_error(f"the range {spelling!r} names no revision; give one on at least one side")
+            if symmetric and args.merge_base:
+                args.usage_error(f"{spelling} already compares from the merge base; drop --merge-base")
+            # As in git diff, an empty side is HEAD, so A.. compares with HEAD, not the work tree.
+            revisions, fork = [old or "HEAD", new or "HEAD"], symmetric or args.merge_base
+        if args.all:
+            if args.paths:
+                args.usage_error("--all reviews every changed DOCX; give no PATH")
+            if not args.rev:
+                args.usage_error("--all needs --rev REV, as in git diff")
+            root = Path.cwd() if args.root is None else args.root
+            return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling)
+        if args.merge_base:
+            args.usage_error("--merge-base needs --all")
+        if args.root is not None:
+            args.usage_error("--root needs --all")
         if len(args.paths) != (1 if args.rev else 2):
             args.usage_error(f"{'--rev takes one PATH' if args.rev else 'give OLD and NEW, or --rev REV PATH'}, "
                              f"not {len(args.paths)}")
-        return review_command(args.paths, args.rev, args.format, args.word_diff)
+        return review_command(args.paths, revisions, args.format, args.word_diff, fork, spelling)
     root = args.root.resolve()
     if not root.is_dir():
         print(f"error: --root is not an existing directory: {root}", file=sys.stderr)
