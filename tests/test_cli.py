@@ -4225,6 +4225,22 @@ class NestedFieldTests(unittest.TestCase):
         self.assertIn("Box page 7", prose)
         self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
 
+    def test_an_unclosed_field_in_a_text_box_ends_with_the_box(self) -> None:
+        # A box's unclosed field is closed at the box's edge, so it hides nothing after it in
+        # the body, whether the box is shown or inside a hidden nested field.
+        unclosed = f'<w:p>{field_char("begin")}{code(" IF ")}{complex_field(code(" PAGE "), run("1"))}</w:p>'
+        page = complex_field(code(" PAGE "), run("5"))
+        hidden_box = complex_field(code(" QUOTE "), f"<w:r>{modern_text_box(unclosed)}</w:r>")
+        body = (f'<w:p>{run("Anchor")}<w:r>{modern_text_box(unclosed)}</w:r></w:p>'
+                f'<w:p>{run("Body page ")}{page}</w:p>'
+                f'<w:p>{complex_field(code(" IF ") + hidden_box, run("shown"))}</w:p>'
+                f'<w:p>{run("Later page ")}{page}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Body page 5\n\nshown\n\nLater page 5\n", prose)
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["PAGE", "IF", "PAGE", "PAGE", "IF", "QUOTE", "IF", "PAGE"])
+
     def test_a_simple_field_in_a_field_code_is_hidden(self) -> None:
         inner = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
         outer = complex_field(code(" IF ") + inner + code(' > 2 "a" "b" '), run("b"))

@@ -1110,6 +1110,7 @@ class Reader:
         try:
             value = self.blocks(box)
             self.close_open_ranges()
+            self.close_fields_from(self.field_base)
         finally:
             self.story, self.open_ranges, self.ruby_closes = outer
             self.field_base, self.hidden_simple = fields
@@ -1119,10 +1120,12 @@ class Reader:
         """Read a text box inside a hidden field, which shows nothing, for its metadata: its
         fields, images and objects are recorded as in any text box."""
         outer = self.story, self.open_ranges, self.ruby_closes
+        base = len(self.field_stack)
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
         try:
             self.blocks(box)
             self.close_open_ranges()
+            self.close_fields_from(base)
         finally:
             self.story, self.open_ranges, self.ruby_closes = outer
 
@@ -1632,11 +1635,16 @@ class Reader:
         self.audit(tree)
         value = self.blocks(tree)
         self.close_open_ranges()
-        if self.field_stack:
-            self.warn("Unclosed field codes found; saved display text may be incomplete.")
-            while self.field_stack:
-                self.close_field()
+        self.close_fields_from(0)
         return value
+
+    def close_fields_from(self, base: int) -> None:
+        """Close, with a warning, the fields still open at the end of a story whose fields start
+        at ``base`` in the stack, so they do not run into the enclosing story."""
+        if len(self.field_stack) > base:
+            self.warn("Unclosed field codes found; saved display text may be incomplete.")
+            while len(self.field_stack) > base:
+                self.close_field()
 
     def extract(self) -> Extraction:
         if "word/document.xml" not in self.names:
