@@ -647,9 +647,10 @@ class Reader:
         pictures, charts or diagrams outside them."""
         if node.tag == w("txbxContent") or node in rendered:
             return False
-        if node.tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
+        # Only the copy whose text boxes, images and objects are read, so a chart's picture in
+        # mc:Fallback is not a part of its own.
+        if node.tag == f"{{{MC}}}AlternateContent" and (branch := self.image_branch(node)) is not None:
             return self.unrendered_shape_parts(branch, rendered)
-        # Alternatives without a text box (e.g. a grouped picture) are checked in full.
         return (node.tag.rsplit("}", 1)[-1] in UNRENDERED_SHAPE_PARTS
                 or any(self.unrendered_shape_parts(child, rendered) for child in node))
 
@@ -1022,10 +1023,10 @@ class Reader:
         if chart is None:
             return []
         lines = []
-        title, deleted = chart.find(ch("title")), chart.find(ch("autoTitleDeleted"))
-        # CT_Boolean: a missing val means true. Word's automatic title is never inferred.
-        removed = deleted is not None and on_off(deleted.get("val", "1"))
-        if title is not None and not removed and (text := chart_text(title.find(ch("tx")))):
+        title = chart.find(ch("title"))
+        # Word's automatic title is never inferred, so c:autoTitleDeleted has nothing to hide:
+        # Office ignores it when c:title is present (MS-OI29500, Part 1 §21.2.2.7).
+        if title is not None and (text := chart_text(title.find(ch("tx")))):
             lines.append(f"Title: {text}")
         plot = chart.find(ch("plotArea"))
         if plot is None:

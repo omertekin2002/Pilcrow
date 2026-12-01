@@ -3458,13 +3458,13 @@ class ChartTextTests(unittest.TestCase):
         # A title linked to a cell reads its cached string.
         self.assertEqual(self.labels("<c:pieChart/>", chart_cached("Linked title")), ["Title: Linked title"])
 
-    def test_no_title_line_when_the_title_is_deleted_absent_or_automatic(self) -> None:
+    def test_no_title_line_when_the_title_is_absent_or_automatic(self) -> None:
         plot = f"<c:pieChart>{chart_series(chart_cached('Share'))}</c:pieChart>"
-        self.assertEqual(self.labels(plot, chart_rich("Shown"), deleted=' val="0"'), ["Title: Shown", "Series: Share"])
-        for name, options in (("deleted", {"deleted": ' val="1"'}), ("deleted, no val", {"deleted": ""}),
-                              ("deleted, true", {"deleted": ' val="true"'})):
+        # Office ignores c:autoTitleDeleted when a c:title is present, so the title shows either way.
+        for name, deleted in (("not deleted", ' val="0"'), ("deleted", ' val="1"'), ("deleted, no val", "")):
             with self.subTest(name=name):
-                self.assertEqual(self.labels(plot, chart_rich("Hidden"), **options), ["Series: Share"])
+                self.assertEqual(self.labels(plot, chart_rich("Shown"), deleted=deleted), ["Title: Shown", "Series: Share"])
+        self.assertEqual(self.labels(plot, deleted=' val="1"'), ["Series: Share"])
         # No c:title, and a c:title without text (Word draws the series name): no title line.
         self.assertEqual(self.labels(plot), ["Series: Share"])
         self.assertEqual(self.labels(plot, ""), ["Series: Share"])
@@ -3613,6 +3613,14 @@ class ChartTextTests(unittest.TestCase):
         prose, meta = self.extract(block)
         self.assertEqual(prose, f"Chosen:\n\n{QUARTERLY_BLOCK}\n\nOther:[Unsupported drawing]\n")
         self.assertEqual(meta["objects"], [chart_entry(quarterly())])
+        # Word's picture of the chart in mc:Fallback is not a part of the drawing of its own.
+        inline = (f'<w:p>{run("Chart:")}<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="c14"><w:r>{chart("chart")}'
+                  f'</w:r></mc:Choice><mc:Fallback><w:r>{vml_picture("fallback")}</w:r></mc:Fallback></mc:AlternateContent></w:p>')
+        prose, meta = self.extract(inline, extra={"word/media/fallback.png": "fallback bytes"},
+                                   relationships=CHART_REL + image_rel("fallback", "media/fallback.png"))
+        self.assertEqual(prose, f"Chart:\n\n{QUARTERLY_BLOCK}\n")
+        self.assertNotIn("Unsupported AlternateContent: content is not rendered in prose; inspect the DOCX in Word.",
+                         meta["warnings"])
         # A chart in a comment is neither rendered nor recorded.
         comments = (f'<w:comments xmlns:w="{W}" xmlns:r="{R}"><w:comment w:id="1" w:author="Ada">'
                     f'{anchored("Note:", chart("chart"))}</w:comment></w:comments>')
