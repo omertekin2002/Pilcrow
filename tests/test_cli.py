@@ -824,6 +824,67 @@ class CLITests(unittest.TestCase):
         self.exported()
         self.exported("nested/another document.docx")
 
+    def link(self, path: Path, target: str | Path, folder: bool = False) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.symlink_to(target, target_is_directory=folder)
+        except OSError:
+            self.skipTest("symlink creation unavailable on this platform")
+        if (self.root / ".git").exists():
+            self.git("config", "core.symlinks", "true")  # Git for Windows may default to storing links as files
+
+    def assert_links_skipped(self, *names: str) -> None:
+        """export and check --all process essay.docx, write nothing for the links and note each one once."""
+        notes = "".join(f"note: skipped {name}: symlinks are not followed\n" for name in names)
+        for command in ("export", "check"):
+            with self.subTest(command=command):
+                result = self.cli(command, "--all", "--root", self.root)
+                self.assertTrue(result.stderr.startswith(notes), result.stderr)
+                self.assertEqual(result.stderr.count("note: "), len(names), result.stderr)
+                self.assertIn(" essay.docx: ", result.stdout)
+        self.exported()
+        written = sorted(p.relative_to(self.root / ".pilcrow").as_posix()
+                         for p in (self.root / ".pilcrow").rglob("*") if p.is_file())
+        self.assertEqual(written, ["essay.docx.meta.json", "essay.docx.prose.md"])
+
+    def test_all_skips_committed_docx_symlinks_with_a_note(self) -> None:
+        self.init_git()
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        self.link(self.root / "link.docx", "essay.docx")
+        self.link(self.root / "out.docx", self.root.parent / "elsewhere.docx")  # dangling, outside the root
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "links")
+        self.assert_links_skipped("link.docx", "out.docx")
+        # Named explicitly, a link is still an error.
+        for command in ("export", "check"):
+            result = self.cli(command, "link.docx", "--root", self.root, code=2)
+            self.assertIn("symlink paths are not supported", result.stderr)
+            self.assertNotIn("note: ", result.stderr)
+
+    def test_all_skips_untracked_docx_symlinks_and_ones_under_a_linked_folder(self) -> None:
+        self.init_git()
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        make_docx(self.root / "folder" / "tracked.docx", paragraph("Tracked."))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "documents")
+        self.link(self.root / "sub" / "l.docx", "../essay.docx")  # untracked, not ignored, in a subfolder
+        # A tracked folder replaced by a link in the work tree: Git still lists the tracked path below it.
+        (self.root / "folder" / "tracked.docx").unlink()
+        (self.root / "folder").rmdir()
+        (self.root / "real").mkdir()
+        (self.root / "real" / "notes.txt").write_text("Not a document.", encoding="utf-8")
+        self.link(self.root / "folder", "real", folder=True)
+        self.assert_links_skipped("folder/tracked.docx", "sub/l.docx")
+
+    def test_all_skips_docx_symlinks_outside_git(self) -> None:
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        self.link(self.root / "link.docx", "essay.docx")
+        self.link(self.root / "nested" / "dangling.docx", "missing.docx")
+        (self.root / "folder").mkdir()
+        self.link(self.root / "folder.docx", "folder", folder=True)  # a linked folder named like a document
+        self.link(self.root / "linked", "nested", folder=True)  # other linked folders stay silently unwalked
+        self.assert_links_skipped("folder.docx", "link.docx", "nested/dangling.docx")
+
     def test_deleted_source_reports_orphans_without_deleting_them(self) -> None:
         source = self.root / "essay.docx"
         make_docx(source, paragraph("Deleted later."))
