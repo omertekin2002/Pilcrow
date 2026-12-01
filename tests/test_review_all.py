@@ -208,6 +208,93 @@ class ReviewAllTests(unittest.TestCase):
         result = self.pilcrow("review", "--rev", "HEAD~1", "--all", code=2)
         self.assertIn(b"error: a.docx: cannot read DOCX", result.stderr)
 
+    def link(self, path: str, target: str) -> None:
+        source = self.repo / path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_symlink() or source.exists():
+            source.unlink()
+        try:
+            source.symlink_to(target)
+        except OSError as exc:  # Windows without the symlink privilege
+            self.skipTest(f"cannot create a symlink: {exc}")
+        self.git("config", "core.symlinks", "true")  # Git for Windows may default to storing links as files
+
+    def notes(self, result: subprocess.CompletedProcess[bytes], *names: str) -> None:
+        self.assertEqual(result.stderr.decode("utf-8"),
+                         "".join(f"note: skipped {name}: symlinks are not followed\n" for name in names))
+
+    def test_a_symlink_on_both_sides_is_not_listed(self) -> None:
+        self.doc("a.docx", "First.")
+        self.doc("b.docx", "Second.")
+        self.commit("documents")
+        self.link("docs/link.docx", "../a.docx")
+        for name in ("one.txt", "two.txt"):
+            (self.outside / name).write_text("Not a document.", encoding="utf-8")
+        self.link("out.docx", "../outside/one.txt")  # a link's target path is never read as a document
+        self.commit("links added")
+        self.link("docs/link.docx", "../b.docx")
+        self.link("out.docx", "../outside/two.txt")
+        self.commit("links retargeted")
+        before = self.state()
+        result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=0)
+        self.assertEqual(result.stdout.decode("utf-8"), NONE)
+        self.notes(result, "docs/link.docx", "out.docx")
+        # Added or removed as links, they are not documents either.
+        result = self.pilcrow("review", "--rev", "HEAD~2", "--rev", "HEAD~1", "--all", code=0)
+        self.assertEqual(result.stdout.decode("utf-8"), NONE)
+        self.notes(result, "docs/link.docx", "out.docx")
+        result = self.pilcrow("review", "--rev", "HEAD~1..HEAD~2", "--all", code=0)
+        self.assertEqual(result.stdout.decode("utf-8"), NONE)
+        # From a subfolder, notes name the path in the repository, as the listing does.
+        result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=0, cwd=self.repo / "docs")
+        self.notes(result, "docs/link.docx")
+        self.assertEqual(self.state(), before)
+
+    def test_a_file_replaced_by_a_symlink_is_removed_and_the_reverse_added(self) -> None:
+        self.doc("a.docx", "First.")
+        self.doc("b.docx", "Becomes a link.")
+        self.link("c.docx", "a.docx")
+        self.commit("first")
+        self.link("b.docx", "a.docx")
+        (self.repo / "c.docx").unlink()
+        self.doc("c.docx", "Was a link.")
+        self.commit("swapped")
+        before = self.state()
+        result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD~1:b.docx\n\nAdded: HEAD:c.docx\n")
+        self.notes(result, "b.docx", "c.docx")
+        result = self.pilcrow("review", "--rev", "HEAD", "--rev", "HEAD~1", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Added: HEAD~1:b.docx\n\nRemoved: HEAD:c.docx\n")
+        self.notes(result, "b.docx", "c.docx")
+        self.assertEqual(self.state(), before)
+
+    def test_symlinks_in_the_work_tree_are_not_documents(self) -> None:
+        self.doc("a.docx", "First.")
+        self.doc("b.docx", "Becomes a link.")
+        self.doc("d.docx", "Removed from the index, then a link.")
+        self.link("c.docx", "a.docx")
+        self.link("e.docx", "a.docx")
+        self.commit("first")
+        self.link("b.docx", "a.docx")  # tracked file now a link, not staged
+        (self.repo / "c.docx").unlink()
+        self.doc("c.docx", "Was a link.")  # tracked link now a file, not staged
+        self.link("e.docx", "b.docx")  # tracked link retargeted
+        self.git("rm", "-q", "--cached", "d.docx")
+        self.link("d.docx", "a.docx")  # untracked link where a document was
+        self.link("sub/new.docx", "../a.docx")  # untracked link
+        before = self.state()
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"),
+                         "Removed: HEAD:b.docx\n\nAdded: c.docx\n\nRemoved: HEAD:d.docx\n")
+        self.notes(result, "b.docx", "c.docx", "d.docx", "e.docx", "sub/new.docx")
+        self.assertEqual(self.state(), before)
+        # A link removed from the index with a document now on disk: the document is added.
+        self.git("rm", "-q", "--cached", "e.docx")
+        (self.repo / "e.docx").unlink()
+        self.doc("e.docx", "Now a document.")
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertIn("\nAdded: e.docx\n", result.stdout.decode("utf-8"))
+
     def test_no_changed_documents(self) -> None:
         self.doc("a.docx", "Text.")
         self.commit("first")

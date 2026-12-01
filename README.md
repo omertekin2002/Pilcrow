@@ -178,7 +178,10 @@ their prose on the command line.
 - Both modes exclude Word lock files (`~$…`), `.pilcrow`, `.git`, `.venv`, `venv`,
   `env`, `node_modules`, `__pycache__`, `.tox`, `.nox`, `build`, and `dist`.
   Extension matching is case-insensitive. Unicode and spaces are supported.
-- Symlink files/paths are rejected; directory walking does not follow symlink
+- Symlink files/paths are rejected when named explicitly. `--all` (in `export`,
+  `check` and `review`) skips a `*.docx` symlink, or a document under a symlinked
+  folder, with a `note: skipped …` on stderr and processes the rest; the note
+  does not change the exit status. Directory walking does not follow symlink
   directories. Submodule documents are not recursively discovered from the parent
   repository: select a root inside the submodule.
 - `--all` reports orphan companions after source deletion/rename. Remove the old
@@ -584,7 +587,11 @@ path order, each headed by its path in the repository, such as
 `Review: main:docs/a.docx → docs/a.docx`. A document that was added or removed
 gets a single line, `Added: docs/c.docx` or `Removed: main:docs/d.docx` (a
 heading in Markdown). Renames are not detected, so a renamed document shows as
-removed and added. `--format markdown` and `--word-diff` work as above.
+removed and added. A symlink named `*.docx` is not a document: a side where
+the path is a link counts as having none, so a link on both sides is not listed,
+a document replaced by a link is removed and the reverse is added, and each such
+path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
+work as above.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.

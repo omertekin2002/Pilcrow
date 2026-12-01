@@ -220,6 +220,26 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("+Changed.", text)
                 self.assertIn(":same.docx`\n\nProse: no changes\n\nNo supported prose or review changes detected", text)
 
+    def test_symlinks_are_not_documents(self) -> None:
+        make_docx(self.repo / "a.docx", paragraph("Real."))
+        make_docx(self.repo / "b.docx", paragraph("Becomes a link."))
+        try:
+            (self.repo / "link.docx").symlink_to("a.docx")
+        except OSError as exc:  # Windows without the symlink privilege
+            self.skipTest(f"cannot create a symlink: {exc}")
+        self.git("config", "core.symlinks", "true")  # Git for Windows may default to storing links as files
+        base = self.commit("first")
+        (self.repo / "link.docx").unlink()
+        (self.repo / "link.docx").symlink_to("b.docx")  # retargeted: a link on both sides
+        (self.repo / "b.docx").unlink()
+        (self.repo / "b.docx").symlink_to("a.docx")  # a document replaced by a link
+        self.commit("second")
+        for mode in ("outline", "full"):
+            text, printed = self.summarize(base, mode)
+            self.assertEqual(printed, "")
+            self.assertTrue(text.endswith("\n\n- `b.docx` — removed\n"), text)
+            self.assertNotIn("link.docx", text)
+
     def test_no_changed_documents(self) -> None:
         make_docx(self.repo / "a.docx", paragraph("Same."))
         base = self.commit("first")
