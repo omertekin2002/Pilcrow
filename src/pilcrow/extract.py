@@ -461,6 +461,17 @@ def alt_text(node: Element, inherited: AltText) -> AltText:
     return inherited
 
 
+@dataclass
+class OpenField:
+    """A complex field read up to its end: its instruction so far, the form state of a legacy
+    form field, whether its code part (begin to separate) is still being read, and whether it is
+    hidden, because it began inside another field's code or inside a hidden field."""
+    instruction: list[str]
+    form: dict[str, Any] | None
+    hidden: bool
+    code: bool = True
+
+
 class DocumentError(ValueError):
     """An input is unavailable or cannot be safely interpreted."""
 
@@ -504,8 +515,13 @@ class Reader:
         self.objects: list[dict[str, str | None]] = []
         # Inside an unselected mc:AlternateContent copy whose prose is still read.
         self.unselected = 0
-        # Open fields: instruction text so far, and the form state of a legacy form field.
-        self.field_stack: list[tuple[list[str], dict[str, Any] | None]] = []
+        # Open complex fields, innermost last.
+        self.field_stack: list[OpenField] = []
+        # Inside a w:fldSimple whose result is hidden, because it sits in another field's code.
+        self.hidden_simple = 0
+        # Open fields below this index belong to the story enclosing a text box being read,
+        # so they do not hide the box's own fields.
+        self.field_base = 0
         self.part = "word/document.xml"
         self.rels: Relationships = {}
         self.features: Counter[str] = Counter()
@@ -870,8 +886,28 @@ class Reader:
             return "; ".join(text for _, text in args.get("e", []))
         return math_arg(args, "e")  # m:box, m:borderBox, m:phant
 
+    def open_field(self) -> OpenField | None:
+        """The innermost field open in the story being read, if any."""
+        return self.field_stack[-1] if len(self.field_stack) > self.field_base else None
+
+    def hiding(self) -> bool:
+        """Whether text read now is inside a field nested in another field's code, which Word
+        never shows: only the outer field's result is visible."""
+        field = self.open_field()
+        return self.hidden_simple > 0 or (field is not None and field.hidden)
+
+    def in_field_code(self) -> bool:
+        """Whether a field beginning now is nested in another field's code, so its result is hidden."""
+        field = self.open_field()
+        return self.hiding() or (field is not None and field.code)
+
     def emit(self, text: str, anchored: str | None = None) -> str:
-        """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover."""
+        """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
+
+        Text inside a field nested in another field's code gives neither.
+        """
+        if self.hiding():
+            return ""
         if not self.unselected:
             self.story.append(text if anchored is None else anchored)
         return text
@@ -1066,14 +1102,32 @@ class Reader:
         self.warn(TEXT_BOX_NOTE)
         # A text box is its own story: a range open around its anchor does not cover its
         # text, and a range inside it runs at most to the box's edges.
+        # Fields still open around its anchor do not hide its own fields either.
         outer = self.story, self.open_ranges, self.ruby_closes
+        fields = self.field_base, self.hidden_simple
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        self.field_base, self.hidden_simple = len(self.field_stack), 0
         try:
             value = self.blocks(box)
             self.close_open_ranges()
+            self.close_fields_from(self.field_base)
         finally:
             self.story, self.open_ranges, self.ruby_closes = outer
+            self.field_base, self.hidden_simple = fields
         return "\n\n".join(("[Text box]", value or "(empty)", "[/Text box]"))
+
+    def hidden_text_box(self, box: Element) -> None:
+        """Read a text box inside a hidden field, which shows nothing, for its metadata: its
+        fields, images and objects are recorded as in any text box."""
+        outer = self.story, self.open_ranges, self.ruby_closes
+        base = len(self.field_stack)
+        self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        try:
+            self.blocks(box)
+            self.close_open_ranges()
+            self.close_fields_from(base)
+        finally:
+            self.story, self.open_ranges, self.ruby_closes = outer
 
     def inline(self, node: Element) -> str:
         tag = node.tag
@@ -1121,21 +1175,29 @@ class Reader:
             if kind == "begin":
                 data = node.find("w:ffData", NS)
                 form = None if data is None else self.form_field(data)
-                self.field_stack.append(([], form))
+                self.field_stack.append(OpenField([], form, self.in_field_code()))
                 state = self.form_state(form)
+            elif kind == "separate" and self.field_stack:
+                self.field_stack[-1].code = False
             elif kind == "end" and self.field_stack:
                 self.close_field()
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
             return state
         if tag == w("instrText"):
             if self.field_stack:
-                self.field_stack[-1][0].append(node.text or "")
+                self.field_stack[-1].instruction.append(node.text or "")
             else:
                 self.record_field(node.text or "")
             return ""
         if tag == w("fldSimple"):
             self.record_field(attr(node, "instr"))
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
+            if self.in_field_code():
+                self.hidden_simple += 1
+                try:
+                    return "".join(self.inline(child) for child in node)
+                finally:
+                    self.hidden_simple -= 1
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
         if tag in EQUATIONS:
@@ -1147,11 +1209,18 @@ class Reader:
             self.record_images(node)
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
-        if tag in {w("drawing"), w("pict"), w("txbxContent")} and self.anchored and (boxes := self.text_boxes(node)):
+        # Text boxes, charts and diagrams in a hidden field are not shown, like its other text;
+        # they keep their placeholder warnings, and the boxes are still read for their metadata.
+        hidden = self.hiding()
+        if hidden and tag in {w("drawing"), w("pict"), w("txbxContent")}:
+            for box in self.text_boxes(node):
+                self.hidden_text_box(box)
+        anchoring = bool(self.anchored) and not hidden
+        if tag in {w("drawing"), w("pict"), w("txbxContent")} and anchoring and (boxes := self.text_boxes(node)):
             self.anchored[-1].extend(boxes)
             if not self.unrendered_shape_parts(node, self.anchor_objects(node)):
                 return ""
-        elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and self.anchored
+        elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and anchoring
               and (rendered := self.anchor_objects(node)) and not self.unrendered_shape_parts(node, rendered)):
             return ""
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
@@ -1207,8 +1276,8 @@ class Reader:
         return frozenset(rendered)
 
     def close_field(self) -> None:
-        instruction, form = self.field_stack.pop()
-        self.record_field("".join(instruction), form)
+        field = self.field_stack.pop()
+        self.record_field("".join(field.instruction), field.form)
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
@@ -1566,11 +1635,16 @@ class Reader:
         self.audit(tree)
         value = self.blocks(tree)
         self.close_open_ranges()
-        if self.field_stack:
-            self.warn("Unclosed field codes found; saved display text may be incomplete.")
-            while self.field_stack:
-                self.close_field()
+        self.close_fields_from(0)
         return value
+
+    def close_fields_from(self, base: int) -> None:
+        """Close, with a warning, the fields still open at the end of a story whose fields start
+        at ``base`` in the stack, so they do not run into the enclosing story."""
+        if len(self.field_stack) > base:
+            self.warn("Unclosed field codes found; saved display text may be incomplete.")
+            while len(self.field_stack) > base:
+                self.close_field()
 
     def extract(self) -> Extraction:
         if "word/document.xml" not in self.names:

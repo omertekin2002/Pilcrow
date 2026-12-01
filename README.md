@@ -701,6 +701,12 @@ outline text unchanged (formatting stored in the data part, for example), or a
 chart edit that only changes its values, still makes companions stale; a chart's
 own workbook and a diagram's layout, style, and colour parts are not compared.
 Embedded objects are not rendered.
+A field nested in another field's code, such as `{ IF { PAGE } < { NUMPAGES }
+"Continued on next page" "" }` in a footer or `{ IF { MERGEFIELD Gender } = "F"
+"she" "he" }` in a merge template, shows nothing in the prose: Word shows only the
+outer field's result, so only that result is prose. The nested field's code is
+still recorded with the other fields, so changing it makes companions stale, while
+Word refreshing its hidden result (a new page number, say) does not.
 Legacy form fields (`FORMCHECKBOX`, `FORMDROPDOWN`), common in contract, HR, and
 government templates, keep their state outside the text: Word writes no display
 text for them. Each checkbox's checked state and each dropdown's entries and
@@ -828,6 +834,14 @@ tracked-change text too. Documents containing ruby, a positional tab, bidirectio
 once because those `Unsupported Word construct …` warnings are gone. Run
 `pilcrow export` and commit the refreshed companions. Documents without any of
 these are unaffected.
+
+Upgrading from a version that showed the results of fields nested in another
+field's code (`{ IF { PAGE } < { NUMPAGES } … }` read as `13Continued on next
+page`): documents containing such a field report stale companions once, because
+their prose, and the anchors of comments around them, now leave those hidden
+results out. Run `pilcrow export` and commit the refreshed companions. Field
+metadata is unchanged, and documents without fields nested in another field's
+code are unaffected.
 
 Run the generated-fixture suite:
 

@@ -358,6 +358,34 @@ def dropdown_form(entries: list[str], selected: str | None, name: str = "Drop1")
     return {"type": "dropdown", "name": name, "entries": entries, "selected": selected}
 
 
+def field_char(kind: str) -> str:
+    return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+
+def code(text: str) -> str:
+    return f'<w:r><w:instrText xml:space="preserve">{escape(text)}</w:instrText></w:r>'
+
+
+def complex_field(parts: str, result: str) -> str:
+    """A complex field whose code is ``parts`` (instrText runs and nested fields) and whose
+    displayed result is the runs ``result``."""
+    return field_char("begin") + parts + field_char("separate") + result + field_char("end")
+
+
+def continued(page: str = "1", pages: str = "3", *, display: str = "Continued on next page",
+              command: str = "PAGE") -> str:
+    """{ IF { PAGE } < { NUMPAGES } "Continued on next page" "" } with the inner fields' cached results."""
+    return complex_field(
+        code(" IF ") + complex_field(code(f" {command} "), run(page)) + code(" < ")
+        + complex_field(code(" NUMPAGES "), run(pages)) + code(' "Continued on next page" "" '),
+        run(display))
+
+
+def field_entry(instruction: str, part: str = "word/document.xml") -> dict[str, Any]:
+    return {"command": instruction.split(" ", 1)[0], "sha256": hashlib.sha256(instruction.encode()).hexdigest(),
+            "part": part}
+
+
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
 
@@ -1689,6 +1717,46 @@ class CLITests(unittest.TestCase):
         self.assertIn(b"Rent: 1200", self.exported()[0])
         self.assertNotIn("form", meta["fields"][2])
         self.assertEqual([f.get("form", {}).get("type") for f in meta["fields"]], ["checkbox", "dropdown", None])
+
+    def test_nested_field_results_in_a_field_code_are_not_prose(self) -> None:
+        # Word shows only the outer field's result; the inner PAGE and NUMPAGES results are code.
+        source = self.root / "essay.docx"
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued("1", "3")}</w:p>')
+        self.cli("export", source, "--root", self.root)
+        before = self.exported()
+        self.assertEqual(before[0], b"Terms apply.\nContinued on next page\n")
+        self.assertEqual(json.loads(before[1])["fields"], [
+            field_entry("PAGE"), field_entry("NUMPAGES"), field_entry('IF < "Continued on next page" ""')])
+        # Word refreshing the inner results changes nothing a reader sees: companions stay byte-identical.
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued("2", "4")}</w:p>')
+        self.cli("check", source, "--root", self.root)
+        self.cli("export", source, "--root", self.root)
+        self.assertEqual(before, self.exported())
+
+    def test_review_ignores_nested_field_results_but_not_the_outer_result_or_codes(self) -> None:
+        old, new = self.root / "old.docx", self.root / "new.docx"
+        make_docx(old, f'<w:p>{run("Terms apply. ")}{continued("1", "3")}</w:p>')
+        make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4")}</w:p>')
+        result = self.cli("review", old, new)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Continued", result.stdout)
+        # The outer field's displayed result is prose, so changing it is a prose change.
+        make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4", display="")}</w:p>')
+        result = self.cli("review", old, new, code=1)
+        self.assertIn("-Continued on next page", result.stdout)
+        self.assertNotIn("13", result.stdout)
+
+    def test_changing_a_nested_field_code_is_stale_through_fields(self) -> None:
+        source = self.root / "essay.docx"
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued()}</w:p>')
+        self.cli("export", source, "--root", self.root)
+        before = self.exported()
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued(command="SECTIONPAGES")}</w:p>')
+        self.cli("check", source, "--root", self.root, code=1)
+        self.cli("export", source, "--root", self.root)
+        after = self.exported()
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(json.loads(after[1])["fields"][0], field_entry("SECTIONPAGES"))
 
     def test_hyperlink_target_changes_are_metadata_changes(self) -> None:
         body = '<w:p><w:hyperlink r:id="link"><w:r><w:t>Visible link label</w:t></w:r></w:hyperlink></w:p>'
@@ -4091,6 +4159,161 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             ".prose.md": "97f0e09dac15af2832ba798aee32cc8b9894fe19d4973c585c26da0a35fcdb3b",
             ".meta.json": "004d3e6fee5bb5c3f6fe83fbd8cbfea9e2078ce4557dcef92711199ae1a76139",
+        })
+
+
+class NestedFieldTests(unittest.TestCase):
+    """Fields nested in another field's code show nothing; Word shows only the outer result (#86)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-nested-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_two_levels_deep_shows_only_the_outer_result(self) -> None:
+        # { IF { = { PAGE } + 1 } > 2 "a" "b" }
+        sum_field = complex_field(code(" = ") + complex_field(code(" PAGE "), run("1")) + code(" + 1 "), run("2"))
+        outer = complex_field(code(" IF ") + sum_field + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Pick ")}{outer}</w:p>')
+        self.assertEqual(prose, "Pick b\n")
+        self.assertEqual(meta["fields"], [field_entry("PAGE"), field_entry("= + 1"), field_entry('IF > 2 "a" "b"')])
+
+    def test_a_field_in_another_fields_result_still_renders(self) -> None:
+        # A TOC entry's PAGEREF sits in the TOC's result, which Word shows.
+        entry = run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3"))
+        toc = complex_field(code(r' TOC \o "1-3" '), entry)
+        prose, meta = self.extract(f"<w:p>{toc}</w:p>")
+        self.assertEqual(prose, "Introduction 3\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGEREF", "TOC"])
+
+    def test_everything_inside_a_nested_field_is_hidden(self) -> None:
+        # Breaks, tabs, symbols, form-state glyphs, simple fields and further nested fields.
+        inner = complex_field(code(" QUOTE "), run("x") + "<w:r><w:br/><w:tab/></w:r>" + symbol()
+                              + checkbox("1") + '<w:fldSimple w:instr=" PAGE "><w:r><w:t>7</w:t></w:r></w:fldSimple>'
+                              + complex_field(code(" NUMPAGES "), run("9")))
+        prose, meta = self.extract(f'<w:p>{run("Shown")}{complex_field(code(" IF ") + inner, run("!"))}</w:p>')
+        self.assertEqual(prose, "Shown!\n")
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["FORMCHECKBOX", "PAGE", "NUMPAGES", "QUOTE", "IF"])
+        # The symbol is still recorded, though not shown.
+        self.assertEqual(len(meta["objects"]), 1)
+
+    def test_a_text_box_in_a_nested_field_is_hidden_but_keeps_its_metadata(self) -> None:
+        boxed = f'<w:p>{run("Boxed ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        inner = complex_field(code(" QUOTE "), run("x") + f"<w:r>{modern_text_box(boxed)}</w:r>")
+        prose, meta = self.extract(f'<w:p>{run("Shown")}{complex_field(code(" IF ") + inner, run("!"))}</w:p>')
+        self.assertEqual(prose, "Shown!\n")
+        self.assertIn("Unsupported drawing: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        # The box's own field is still recorded, so changing it makes companions stale.
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "QUOTE", "IF"])
+
+    def test_a_text_box_is_its_own_story_for_open_field_codes(self) -> None:
+        # The box renders after its anchoring paragraph, while a field code that begins after
+        # the box and continues into the next paragraph is still open; the box's own field
+        # is not nested in that code.
+        boxed = f'<w:p>{run("Box page ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        body = (f'<w:p>{run("Anchor ")}<w:r>{modern_text_box(boxed)}</w:r>{field_char("begin")}{code(" IF ")}</w:p>'
+                + "<w:p>" + code(' "a" "b" ') + f'{field_char("separate")}{run("b")}{field_char("end")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Box page 7", prose)
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_an_unclosed_field_in_a_text_box_ends_with_the_box(self) -> None:
+        # A box's unclosed field is closed at the box's edge, so it hides nothing after it in
+        # the body, whether the box is shown or inside a hidden nested field.
+        unclosed = f'<w:p>{field_char("begin")}{code(" IF ")}{complex_field(code(" PAGE "), run("1"))}</w:p>'
+        page = complex_field(code(" PAGE "), run("5"))
+        hidden_box = complex_field(code(" QUOTE "), f"<w:r>{modern_text_box(unclosed)}</w:r>")
+        body = (f'<w:p>{run("Anchor")}<w:r>{modern_text_box(unclosed)}</w:r></w:p>'
+                f'<w:p>{run("Body page ")}{page}</w:p>'
+                f'<w:p>{complex_field(code(" IF ") + hidden_box, run("shown"))}</w:p>'
+                f'<w:p>{run("Later page ")}{page}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Body page 5\n\nshown\n\nLater page 5\n", prose)
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["PAGE", "IF", "PAGE", "PAGE", "IF", "QUOTE", "IF", "PAGE"])
+
+    def test_a_simple_field_in_a_field_code_is_hidden(self) -> None:
+        inner = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        outer = complex_field(code(" IF ") + inner + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f"<w:p>{outer}</w:p>")
+        self.assertEqual(prose, "b\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_stray_text_in_a_top_level_field_code_still_renders(self) -> None:
+        # Malformed: a text run in a field's code part. It renders as before.
+        prose, _ = self.extract(f'<w:p>{complex_field(code(" PAGE ") + run("stray "), run("3"))}</w:p>')
+        self.assertEqual(prose, "stray 3\n")
+
+    def test_an_unclosed_field_hides_only_its_nested_code_fields(self) -> None:
+        unclosed = field_char("begin") + code(" IF ") + complex_field(code(" PAGE "), run("1")) + field_char("separate")
+        prose, meta = self.extract(f'<w:p>{unclosed}{run("Result")}</w:p>{paragraph("After.")}')
+        self.assertEqual(prose, "Result\n\nAfter.\n")
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+        # A field missing its separate and end keeps its code open to the end of its part, so a
+        # field after it is nested in that code; text outside a nested field still renders.
+        page = complex_field(code(" PAGE "), run("5"))
+        prose, meta = self.extract(f'<w:p>{field_char("begin")}{code(" IF ")}</w:p><w:p>{run("Later ")}{page}</w:p>'
+                                   + paragraph("Next."))
+        self.assertEqual(prose, "Later\n\nNext.\n")
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_header_footer_and_table_cell(self) -> None:
+        extra = {"word/header1.xml": f'<w:hdr xmlns:w="{W}"><w:p>{continued()}</w:p></w:hdr>',
+                 "word/footer1.xml": f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{continued()}</w:p></w:ftr>'}
+        relationships = rel("headerRef", "header", "header1.xml") + rel("footerRef", "footer", "footer1.xml")
+        body = ('<w:tbl><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:tc>'
+                f'<w:p>{run("Cell ")}{continued()}</w:p></w:tc></w:tr></w:tbl>'
+                '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/>'
+                '<w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+        prose, meta = self.extract(body, extra=extra, relationships=relationships)
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
+                                "## Footer (word/footer1.xml)\n\nPage Continued on next page\n\n"
+                                "## Header (word/header1.xml)\n\nContinued on next page\n")
+        self.assertEqual(len(meta["fields"]), 9)
+
+    def test_a_comment_anchor_and_hyperlink_leave_out_the_hidden_text(self) -> None:
+        body = (f'<w:p>{start("1")}{run("Terms apply. ")}{continued()}{end("1")}</w:p>'
+                f'<w:p><w:hyperlink w:anchor="terms">{run("See ")}{continued()}</w:hyperlink></w:p>')
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "Terms apply. Continued on next page")
+        self.assertEqual(meta["hyperlinks"], [{"text": "See Continued on next page", "target": "#terms",
+                                               "part": "word/document.xml"}])
+        self.assertEqual(prose, "Terms apply.\nContinued on next page\n\nSee Continued on next page\n")
+
+    def test_documents_without_nested_code_fields_keep_their_companions(self) -> None:
+        # Pins the companions, from before nested code fields were hidden, of fields that are not
+        # nested in a code: a PAGE field, a TOC with a PAGEREF in its result, stray code text, a
+        # simple field, a form checkbox, and an unclosed field, in the body and a footer.
+        footer = f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{complex_field(code(" PAGE "), run("2"))}</w:p></w:ftr>'
+        toc = complex_field(code(r' TOC \o "1-3" '),
+                            run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3")))
+        body = (f'<w:p>{run("Page ")}{complex_field(code(" PAGE "), run("3"))}</w:p><w:p>{toc}</w:p>'
+                f'<w:p>{complex_field(code(" DATE ") + run("stray "), run("today"))}</w:p>'
+                '<w:p><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>4</w:t></w:r></w:fldSimple></w:p>'
+                f'<w:p>{run("Agree: ")}{checkbox("1")}</w:p>'
+                f'<w:p>{field_char("begin")}{code(" REF x ")}{field_char("separate")}{run("open")}</w:p>'
+                '<w:sectPr><w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra={"word/footer1.xml": footer},
+                  relationships=rel("footerRef", "footer", "footer1.xml"))
+        outputs = extract(self.path).outputs()
+        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
+            ".prose.md": "afe36b3bc152947d3efaeb464a8b4ca1a930ece3532f94a875a8585323553676",
+            ".meta.json": "f08393b4c52d2cd52031e73ea92e5efb1c7737628d008bcd2425fc427e817176",
         })
 
 
