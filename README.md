@@ -464,7 +464,7 @@ clarify."`, `~ link "Report": https://old.example → https://new.example`, or
 `~ list 1 level 0: bullet → decimal`. An edited equation reads `~ equation 1
 (word/document.xml) changed`, next to its `-`/`+` `[Math: …]` lines in the prose
 diff, and a changed symbol `~ symbol 1
-(word/document.xml): F061 (Symbol) → F062 (Symbol)`; an edited chart, SmartArt
+(word/document.xml): F061 (Symbol) → F062 (Symbol)`, next to its `α`/`β` lines; an edited chart, SmartArt
 diagram, embedded object, or imported chunk reads `~ chart 1 (word/document.xml)
 changed` or `~ embedded object 1 (Excel.Sheet.12, word/document.xml) changed`,
 and an edited diagram node or chart label also shows as its `-`/`+` lines in the
@@ -646,8 +646,13 @@ inside an equation shows in the prose diff; layout, fonts, and alignment are not
 shown. Equations and Word symbols (`w:sym`) are also recorded in metadata by a
 fingerprint of their OMML structure and text (formatting and revision IDs left out)
 and by font and character code, so editing, adding, or removing one makes
-companions stale even where the linear text does not show the change. Symbols stay
-`[Unsupported sym]` in prose.
+companions stale even where the linear text does not show the change. A symbol in
+the Symbol font, which Word's **Insert → Symbol** uses for Greek letters and math
+operators, is shown in prose as its Unicode character (`α`, `≤`, `→`), and so is it
+in `[Math: …]`, tracked-change text, comment text and comment anchors, so changing
+α to β shows in the prose diff. Symbols in other fonts (Wingdings, Webdings, …), and
+Symbol characters whose only Unicode equivalent is in the Private Use Area (the
+bracket and brace pieces), stay `[Unsupported sym]` in prose.
 SmartArt diagram text is shown as an outline after its anchoring paragraph, so an
 edit to a node shows in the prose diff; layout, shapes, and formatting are not
 shown:
@@ -842,6 +847,14 @@ their prose, and the anchors of comments around them, now leave those hidden
 results out. Run `pilcrow export` and commit the refreshed companions. Field
 metadata is unchanged, and documents without fields nested in another field's
 code are unaffected.
+
+Upgrading from a version that showed every Word symbol (`w:sym`) as
+`[Unsupported sym]`: documents containing a `w:sym` report stale companions once,
+because their prose now shows each Symbol-font character as its Unicode letter
+(`α`, `≤`, `→`), in comment anchors, comment text and tracked-change text too, and
+the generic `Unsupported Word construct sym` warning is gone. Run `pilcrow export`
+and commit the refreshed companions. The symbol's `objects` entry is unchanged,
+and documents without a `w:sym` are unaffected.
 
 Run the generated-fixture suite:
 

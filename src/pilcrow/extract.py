@@ -162,6 +162,19 @@ def om(name: str) -> str:
 MATH_NOTE = ("Equations are shown as linear [Math: …] text; layout, fonts and alignment are not compared, "
              "and equation fingerprints are in objects.")
 SYMBOL_WARNING = "Unsupported sym: content is not rendered in prose; inspect the DOCX in Word."
+SYMBOL_NOTE = "Symbol-font characters (w:sym) are shown as their Unicode equivalents; the font is recorded in metadata."
+# The Symbol font's characters by code, from the standard Adobe Symbol encoding. Codes whose only
+# Unicode equivalent is in the Private Use Area (the radical, arrow and integral extenders and
+# the bracket and brace pieces) are left out, and so are the unassigned ones: they keep the
+# [Unsupported sym] placeholder. The serif and sans serif ®, © and ™ are the same characters.
+SYMBOL_FONT: dict[int, str] = {
+    **dict(zip(range(0x20, 0x60), " !∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_", strict=True)),
+    **dict(zip(range(0x61, 0x7F), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼", strict=True)),
+    **dict(zip(range(0xA0, 0xBD), "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…", strict=True)),
+    **dict(zip(range(0xBF, 0xE6), "↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑", strict=True)),
+    0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
+}
+SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
 # An equation's text is held between these marks inside a paragraph until its sentences are split.
 # XML 1.0 text cannot contain either character, so document text never holds them.
 MATH_START, MATH_END = "\x01", "\x02"
@@ -409,6 +422,19 @@ def attr(node: Element, name: str, default: str = "") -> str:
     return node.get(w(name), default)
 
 
+def symbol_text(node: Element) -> str | None:
+    """A w:sym's character when its font is Symbol and its code is in SYMBOL_FONT, else None.
+
+    Word writes the code in the font's private range (F020-F0FF); the same code without
+    the F0 prefix (0020-00FF) is the same character.
+    """
+    code = attr(node, "char")
+    if attr(node, "font").casefold() != "symbol" or not SYMBOL_CODE.fullmatch(code):
+        return None
+    value = int(code, 16)
+    return SYMBOL_FONT.get(value - 0xF000 if 0xF020 <= value <= 0xF0FF else value)
+
+
 def decimal(value: str) -> int | None:
     """Read an ST_DecimalNumber (xsd:integer): a sign and leading zeroes are valid.
 
@@ -626,6 +652,8 @@ class Reader:
             return node.text or ""
         if node.tag in SPACES:
             return " "
+        if node.tag == w("sym"):
+            return symbol_text(node) or ""
         if node.tag == w("ruby"):
             base, guide = ruby_parts(node)
             return with_guide("".join(map(self.raw_pieces, base)), "".join(map(self.raw_pieces, guide)))
@@ -835,8 +863,9 @@ class Reader:
         if tag in SPACES:
             return " "
         if tag == w("sym"):
-            self.warn(SYMBOL_WARNING)
-            return "[Unsupported sym]"
+            text = symbol_text(node)
+            self.warn(SYMBOL_WARNING if text is None else SYMBOL_NOTE)
+            return "[Unsupported sym]" if text is None else text
         if tag == f"{{{MC}}}AlternateContent":
             branch = self.image_branch(node)
             return "" if branch is None else "".join([self.math(child) for child in math_children(branch)])
@@ -1209,6 +1238,10 @@ class Reader:
             self.record_images(node)
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
+        if tag == w("sym") and (char := symbol_text(node)) is not None:
+            if not self.hiding():
+                self.warn(SYMBOL_NOTE)
+            return self.emit(char)
         # Text boxes, charts and diagrams in a hidden field are not shown, like its other text;
         # they keep their placeholder warnings, and the boxes are still read for their metadata.
         hidden = self.hiding()
@@ -1569,7 +1602,7 @@ class Reader:
 
     def audit(self, tree: Element) -> None:
         # This small allowlist is intentionally conservative: unknown constructs warn.
-        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx".split())
+        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
             for child in node:
                 if child.tag not in FORM_DATA[node.tag]:
