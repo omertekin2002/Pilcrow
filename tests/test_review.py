@@ -655,16 +655,22 @@ class ReviewTests(unittest.TestCase):
         write(self.new, "3")
         report = self.review()
         # The prose shows what changed inside the equation; the fingerprint says which one changed.
-        self.assertIn("\n-Energy: [Math: E=mc^2][Unsupported sym]\n+Energy: [Math: E=mc^3][Unsupported sym]\n", report)
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^3]α\n", report)
         self.assertEqual(self.section(report, "Equations and symbols"), ["~ equation 1 (word/document.xml) changed"])
         marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
-        self.assertIn("\n~ Energy: [Math: E=mc^[-2-]{+3+}][Unsupported sym]\n", marked)
+        self.assertIn("\n~ Energy: [Math: E=mc^[-2-]{+3+}]α\n", marked)
         self.assertIn("\nEquations and symbols:\n~ equation 1 (word/document.xml) changed\n", marked)
+        # A Symbol-font character's edit shows in the prose too (#88); the fingerprint line is as before.
         write(self.new, char="F062")
-        self.assertEqual(self.section(self.review(), "Equations and symbols"),
+        report = self.review()
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^2]β\n", report)
+        self.assertNotIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Equations and symbols"),
                          ["~ symbol 1 (word/document.xml): F061 (Symbol) → F062 (Symbol)"])
         write(self.new, font="Wingdings")
-        self.assertEqual(self.section(self.review(), "Equations and symbols"),
+        report = self.review()
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^2][Unsupported sym]\n", report)
+        self.assertEqual(self.section(report, "Equations and symbols"),
                          ["~ symbol 1 (word/document.xml): F061 (Symbol) → F061 (Wingdings)"])
         write(self.new)
         self.assertNotIn("Equations and symbols", self.review(code=0))

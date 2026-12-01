@@ -307,6 +307,10 @@ def energy_form(power: str = "2") -> list[Any]:
 
 MATH_NOTE = ("Equations are shown as linear [Math: …] text; layout, fonts and alignment are not compared, "
              "and equation fingerprints are in objects.")
+SYMBOL_NOTE = ("Symbol-font characters (w:sym) are shown as their Unicode equivalents; "
+               "the font is recorded in metadata.")
+SYMBOL_WARNING = "Unsupported sym: content is not rendered in prose; inspect the DOCX in Word."
+SYM_CONSTRUCT_WARNING = "Unsupported Word construct sym; its semantics are not fully compared."
 
 
 def image_rel(rid: str, target: str, *, external: bool = False) -> str:
@@ -443,6 +447,13 @@ UNCLOSED_COMMENT_NOTE = (
     "Some comment ranges are missing a start or an end; their anchors run "
     "from the start or to the end of the story part."
 )
+
+
+def extract_outputs(path: Path) -> dict[str, str]:
+    """The SHA-256 of each companion Pilcrow writes for ``path``, read in process."""
+    from pilcrow.extract import extract
+
+    return {name: hashlib.sha256(data).hexdigest() for name, data in extract(path).outputs().items()}
 
 
 def run(text: str) -> str:
@@ -2201,7 +2212,7 @@ class CLITests(unittest.TestCase):
             return f'<w:p>{run("Energy: ")}{equation(energy(power))}{run(" and ")}{symbol(char, font)}</w:p>'
 
         prose, meta = self.export_objects(body())
-        self.assertEqual(prose, "Energy: [Math: E=mc^2] and [Unsupported sym]\n")
+        self.assertEqual(prose, "Energy: [Math: E=mc^2] and α\n")
         # The fingerprints are what they were before equations had prose.
         self.assertEqual(meta["objects"], [
             equation_entry(energy_form()),
@@ -2209,7 +2220,8 @@ class CLITests(unittest.TestCase):
         ])
         self.assertIn(MATH_NOTE, meta["warnings"])
         self.assertFalse([w for w in meta["warnings"] if "oMath" in w or "XML construct" in w], meta["warnings"])
-        self.assertIn("Unsupported sym: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        self.assertIn(SYMBOL_NOTE, meta["warnings"])
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w and w != SYMBOL_NOTE], meta["warnings"])
         companions = self.exported()
         # Exporting the same document again gives byte-identical companions.
         self.cli("export", "essay.docx")
@@ -2225,7 +2237,7 @@ class CLITests(unittest.TestCase):
         self.cli("export", "essay.docx")
         self.cli("check", "essay.docx")
         after = self.exported()
-        self.assertEqual(after[0], b"Energy: [Math: E=mc^3] and [Unsupported sym]\n")
+        self.assertEqual(after[0], "Energy: [Math: E=mc^3] and α\n".encode())
         self.assertEqual(json.loads(after[1])["objects"][0], equation_entry(energy_form("3")))
 
     def test_documents_without_equations_or_symbols_have_no_objects_key(self) -> None:
@@ -3080,10 +3092,10 @@ class EquationTextTests(unittest.TestCase):
         self.assertEqual([w for w in meta["warnings"] if "future" in w],
                          ["Unsupported math construct future; rendered as its text, structure not shown."])
         self.assertFalse([w for w in meta["warnings"] if "XML construct" in w], meta["warnings"])
-        # A symbol inside an equation keeps its placeholder.
-        prose, meta = self.extract(f"<w:p>{equation(math_run('a') + symbol())}</w:p>")
+        # A symbol inside an equation keeps its placeholder unless it is a Symbol-font character.
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a') + symbol(font='Wingdings'))}</w:p>")
         self.assertEqual(prose, "[Math: a[Unsupported sym]]\n")
-        self.assertIn("Unsupported sym: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        self.assertIn(SYMBOL_WARNING, meta["warnings"])
 
     def test_sentences_never_split_inside_math(self) -> None:
         body = (f'<w:p>{run("We have ")}{equation("x. Y")}{run(" here. Next one.")}</w:p>'
@@ -3128,32 +3140,149 @@ class EquationTextTests(unittest.TestCase):
 
     def test_documents_without_math_keep_their_companions(self) -> None:
         # Pinned from the companions Pilcrow wrote before equations had prose.
-        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
-                + paragraph("Dr. Smith wrote this. Art. 5 applies! Is it x. Y? Yes.")
-                + list_item("First item. Second sentence.", "1") + list_item("Nested.", "1", 1)
-                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
-                + f'<w:p>{start("1")}{run("Commented passage.")}{end("1")}</w:p>'
-                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
-                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
-                + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{symbol()}<w:r><w:br/></w:r>'
-                + f'{run("After break.")}</w:p>'
-                + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
-                + anchored("Figure:", picture("img")) + f"<w:p>{checkbox('1')}</w:p>")
-        relationships = (COMMENTS_REL + NUMBERING_REL + image_rel("img", "media/image1.png")
-                         + rel("link", "hyperlink", "https://example.invalid/", external=True))
-        extra = {"word/comments.xml": comments_part({"1": "Please check."}), "word/media/image1.png": "png bytes",
-                 "word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0"))}
-        from pilcrow.extract import extract
+        def outputs(sym: str) -> dict[str, str]:
+            body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                    + paragraph("Dr. Smith wrote this. Art. 5 applies! Is it x. Y? Yes.")
+                    + list_item("First item. Second sentence.", "1") + list_item("Nested.", "1", 1)
+                    + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
+                    + f'<w:p>{start("1")}{run("Commented passage.")}{end("1")}</w:p>'
+                    + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                    + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                    + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{sym}<w:r><w:br/></w:r>'
+                    + f'{run("After break.")}</w:p>'
+                    + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
+                    + anchored("Figure:", picture("img")) + f"<w:p>{checkbox('1')}</w:p>")
+            relationships = (COMMENTS_REL + NUMBERING_REL + image_rel("img", "media/image1.png")
+                             + rel("link", "hyperlink", "https://example.invalid/", external=True))
+            extra = {"word/comments.xml": comments_part({"1": "Please check."}), "word/media/image1.png": "png bytes",
+                     "word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0"))}
+            make_docx(self.path, body, extra=extra, relationships=relationships)
+            return extract_outputs(self.path)
 
-        make_docx(self.path, body, extra=extra, relationships=relationships)
-        outputs = extract(self.path).outputs()
-        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
+        self.assertEqual(outputs(symbol()), {
             # Re-pinned when legacy checkboxes got prose: the fixture's checkbox now reads ☒,
             # and the form field note says so; nothing else moved. Re-pinned again when the
-            # picture's drawing markup stopped warning (#77); the prose did not move.
-            ".prose.md": "a93eb6a510a1e7dc5aca4d6a52cc69fddfabe0f734b468695dab5c3adad93219",
-            ".meta.json": "f661f269615caebab3ccf6f98dc1a1f5ace0f4be50ca631879b33b26f8dd1b00",
+            # picture's drawing markup stopped warning (#77); the prose did not move. Re-pinned
+            # when Symbol-font characters got prose (#88): the symbol reads α and its note
+            # replaced the two sym warnings; nothing else moved.
+            ".prose.md": "b4adc9ed406d10cba8c818ac80d79f68407da6f259ba753df3bbab9cce7d9a50",
+            ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
         })
+        # Without a w:sym, the companions are those Pilcrow wrote before #88.
+        self.assertEqual(outputs(""), {
+            ".prose.md": "654256d827794c1220e525dd56ba3682fd9b97769766e6a75e1a062e259fe906",
+            ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
+        })
+
+
+class SymbolTextTests(unittest.TestCase):
+    """Symbol-font w:sym characters as their Unicode letters, read in process (#88)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-sym-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_table_maps_codes_to_single_characters_outside_the_private_use_area(self) -> None:
+        import unicodedata
+
+        from pilcrow.extract import SYMBOL_FONT
+
+        for code, char in SYMBOL_FONT.items():
+            with self.subTest(code=hex(code)):
+                self.assertTrue(0x20 <= code <= 0xFF)
+                self.assertEqual(len(char), 1)
+                self.assertNotEqual(unicodedata.category(char), "Co")
+        spots = {0x41: "Α", 0x44: "Δ", 0x53: "Σ", 0x57: "Ω", 0x61: "α", 0x62: "β", 0x6C: "λ", 0x6D: "μ",
+                 0x70: "π", 0x2D: "−", 0x22: "∀", 0xA3: "≤", 0xB3: "≥", 0xB1: "±", 0xB4: "×", 0xB9: "≠",
+                 0xA5: "∞", 0xB7: "•", 0xD6: "√", 0xE5: "∑", 0xF2: "∫", 0xAC: "←", 0xAE: "→", 0xDE: "⇒",
+                 0xDB: "⇔", 0xCE: "∈", 0xC6: "∅"}
+        for code, char in spots.items():
+            with self.subTest(code=hex(code)):
+                self.assertEqual(SYMBOL_FONT[code], char)
+        # Greek capitals are Greek letters, not their Latin look-alikes.
+        for code in range(0x41, 0x5B):
+            if code not in {0x4A, 0x56}:  # ϑ and ς
+                with self.subTest(code=hex(code)):
+                    self.assertIn("GREEK", unicodedata.name(SYMBOL_FONT[code]))
+        # Codes whose only Unicode equivalent is in the Private Use Area are left out:
+        # the radical, arrow and integral extenders and the bracket and brace pieces.
+        for code in (0x60, 0xBD, 0xBE, *range(0xE6, 0xF1), 0xF4, *range(0xF6, 0x100)):
+            with self.subTest(code=hex(code)):
+                self.assertNotIn(code, SYMBOL_FONT)
+
+    def test_a_symbol_font_character_reads_as_its_letter(self) -> None:
+        for char, font in (("F061", "Symbol"), ("0061", "Symbol"), ("f061", "Symbol"), ("F061", "symbol"),
+                           ("61", "SYMBOL")):
+            with self.subTest(char=char, font=font):
+                prose, meta = self.extract(f'<w:p>{run("Let ")}{symbol(char, font)}{run(" be the rate.")}</w:p>')
+                self.assertEqual(prose, "Let α be the rate.\n")
+                self.assertIn(SYMBOL_NOTE, meta["warnings"])
+                self.assertNotIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertNotIn(SYM_CONSTRUCT_WARNING, meta["warnings"])
+                # The fingerprint is unchanged: the font and code as Word wrote them.
+                self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml", "font": font,
+                                                    "char": char.upper()}])
+        prose, _ = self.extract(f'<w:p>{run("Let ")}{symbol()}{run(" be the rate, and ")}{symbol("F0A3")}'
+                                f'{run(" 5. Then ")}{symbol("F0AE")}{run(" done.")}</w:p>')
+        self.assertEqual(prose, "Let α be the rate, and ≤ 5.\nThen → done.\n")
+
+    def test_other_fonts_and_unmapped_codes_keep_their_placeholder(self) -> None:
+        cases = [("F0FC", "Wingdings"), ("F061", "Webdings"), ("F080", "Symbol"), ("F0F0", "Symbol"),
+                 ("F0E6", "Symbol"), ("F060", "Symbol"), ("F100", "Symbol"), ("0100", "Symbol"),
+                 ("F01F", "Symbol"), ("zz", "Symbol"), ("", "Symbol"), ("0xF061", "Symbol"),
+                 ("F0610", "Symbol"), (" F061", "Symbol"), ("F061", "")]
+        for char, font in cases:
+            with self.subTest(char=char, font=font):
+                prose, meta = self.extract(f'<w:p>{run("Mark ")}{symbol(char, font)}</w:p>')
+                self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
+                self.assertNotIn(SYM_CONSTRUCT_WARNING, meta["warnings"])
+        # Each kind gets its own note when a document holds both.
+        prose, meta = self.extract(f'<w:p>{symbol("F0A3")}{symbol("F0FC", "Wingdings")}</w:p>')
+        self.assertEqual(prose, "≤[Unsupported sym]\n")
+        self.assertTrue({SYMBOL_NOTE, SYMBOL_WARNING} <= set(meta["warnings"]), meta["warnings"])
+
+    def test_tracked_changes_comments_and_anchors_hold_the_character(self) -> None:
+        body = (f'<w:p>{run("Old ")}<w:ins w:id="1" w:author="Ada">{run("New ")}{symbol()}</w:ins>'
+                f'<w:del w:id="2" w:author="Ada"><w:r><w:delText>was </w:delText></w:r>{symbol("F062")}</w:del></w:p>'
+                f'<w:p>{start("3")}{run("Rate ")}{symbol()}{run(" holds")}{end("3")}</w:p>')
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="3" w:author="Ada">'
+                    f'<w:p>{run("Use ")}{symbol("F062")}{run(" here")}</w:p></w:comment></w:comments>')
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "Old New α\n\nRate α holds\n")
+        changes = [{key: entry[key] for key in ("kind", "text")} for entry in meta["review"] if entry["kind"] != "comment"]
+        self.assertEqual(changes, [{"kind": "ins", "text": "New α"}, {"kind": "del", "text": "was β"}])
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["text"], comment["anchor"]), ("Use β here", "Rate α holds"))
+        # An unmapped symbol is left out of that text, as before.
+        prose, meta = self.extract(f'<w:p><w:ins w:id="1" w:author="Ada">{run("New ")}{symbol("F0FC", "Wingdings")}'
+                                   "</w:ins></w:p>")
+        self.assertEqual(prose, "New [Unsupported sym]\n")
+        self.assertEqual(meta["review"][0]["text"], "New")
+
+    def test_a_symbol_inside_an_equation_reads_as_its_letter(self) -> None:
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a+') + symbol() + math_run('=1'))}</w:p>")
+        self.assertEqual(prose, "[Math: a+α=1]\n")
+        self.assertIn(SYMBOL_NOTE, meta["warnings"])
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w and w != SYMBOL_NOTE], meta["warnings"])
+
+    def test_a_symbol_in_a_field_code_is_hidden_and_adds_no_note(self) -> None:
+        body = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{symbol()}<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+                f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("Shown")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Shown\n")
+        self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
 
 
 class FormFieldTextTests(unittest.TestCase):
@@ -3943,35 +4072,42 @@ class RecognisedConstructTests(unittest.TestCase):
         # Pinned from the companions Pilcrow wrote before #77: headings, lists, a table, tracked
         # changes, a hyperlink, a symbol, text boxes (DrawingML and VML), an equation, an
         # embedded object, an imported chunk, WordArt and a footnote, in the body and a header.
-        header = f'<w:hdr xmlns:w="{W}" xmlns:r="{R}">{anchored("Head:", vml_text_box(paragraph("In the header.")))}</w:hdr>'
-        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
-                     f'{run(" A note.")}</w:p></w:footnote></w:footnotes>')
-        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
-                + paragraph("Dr. Smith wrote this. Art. 5 applies!")
-                + list_item("First item.", "1") + list_item("Nested.", "1", 1)
-                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
-                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
-                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
-                + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{symbol()}</w:p>'
-                + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
-                + f'<w:p>{equation(energy())}</w:p><w:p><w:r>{vml_wordart("SALE")}</w:r></w:p>'
-                + f'<w:p>{run("Data: ")}<w:r>{ole_object("ole")}</w:r>{run("Noted.")}'
-                + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>' + alt_chunk("chunk")
-                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
-        relationships = (NUMBERING_REL + rel("link", "hyperlink", "https://example.invalid/", external=True)
-                         + rel("ole", "package", "embeddings/Microsoft_Excel_Worksheet.xlsx")
-                         + rel("chunk", "aFChunk", "afchunk.htm") + rel("headerRef", "header", "header1.xml")
-                         + rel("footnotes", "footnotes", "footnotes.xml"))
-        extra = {"word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0")),
-                 "word/embeddings/Microsoft_Excel_Worksheet.xlsx": "workbook bytes", "word/afchunk.htm": "<p>Chunk</p>",
-                 "word/header1.xml": header, "word/footnotes.xml": footnotes}
-        from pilcrow.extract import extract
+        def outputs(sym: str) -> dict[str, str]:
+            header = f'<w:hdr xmlns:w="{W}" xmlns:r="{R}">{anchored("Head:", vml_text_box(paragraph("In the header.")))}</w:hdr>'
+            footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+                         f'{run(" A note.")}</w:p></w:footnote></w:footnotes>')
+            body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                    + paragraph("Dr. Smith wrote this. Art. 5 applies!")
+                    + list_item("First item.", "1") + list_item("Nested.", "1", 1)
+                    + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
+                    + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                    + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                    + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{sym}</w:p>'
+                    + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
+                    + f'<w:p>{equation(energy())}</w:p><w:p><w:r>{vml_wordart("SALE")}</w:r></w:p>'
+                    + f'<w:p>{run("Data: ")}<w:r>{ole_object("ole")}</w:r>{run("Noted.")}'
+                    + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>' + alt_chunk("chunk")
+                    + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+            relationships = (NUMBERING_REL + rel("link", "hyperlink", "https://example.invalid/", external=True)
+                             + rel("ole", "package", "embeddings/Microsoft_Excel_Worksheet.xlsx")
+                             + rel("chunk", "aFChunk", "afchunk.htm") + rel("headerRef", "header", "header1.xml")
+                             + rel("footnotes", "footnotes", "footnotes.xml"))
+            extra = {"word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0")),
+                     "word/embeddings/Microsoft_Excel_Worksheet.xlsx": "workbook bytes", "word/afchunk.htm": "<p>Chunk</p>",
+                     "word/header1.xml": header, "word/footnotes.xml": footnotes}
+            make_docx(self.path, body, extra=extra, relationships=relationships)
+            return extract_outputs(self.path)
 
-        make_docx(self.path, body, extra=extra, relationships=relationships)
-        outputs = extract(self.path).outputs()
-        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "09ca1f86589040ce639592969e7e91a83528a9ce542d4865632fafe6118c4a36",
-            ".meta.json": "ef18ab06c57777b24914f755ec89c39ec6faa1909c0400d1f5689ee475c84a59",
+        self.assertEqual(outputs(symbol()), {
+            # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
+            # note replaced the two sym warnings; nothing else moved.
+            ".prose.md": "6b4d47534e5efbdb1b315238a503887ed68465dd4da491a44dccd0607e9438a8",
+            ".meta.json": "bb435469dac9132a09dc04680fba372f13ce815b1b6cac095a2af372314bf63b",
+        })
+        # Without a w:sym, the companions are those Pilcrow wrote before #88.
+        self.assertEqual(outputs(""), {
+            ".prose.md": "db8ee6a734544131f379b2e0e9d2a9bf56b4f3931fe63b05c4e314807a67206f",
+            ".meta.json": "712f6e72bc3e69b0c14f98a45b72adadf67be5a2eded93a77f13b61f2218661f",
         })
 
 
