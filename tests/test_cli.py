@@ -4205,11 +4205,25 @@ class NestedFieldTests(unittest.TestCase):
         # The symbol is still recorded, though not shown.
         self.assertEqual(len(meta["objects"]), 1)
 
-    def test_a_text_box_in_a_nested_field_is_hidden_and_keeps_its_warning(self) -> None:
-        inner = complex_field(code(" QUOTE "), run("x") + f"<w:r>{modern_text_box(paragraph('Boxed words.'))}</w:r>")
+    def test_a_text_box_in_a_nested_field_is_hidden_but_keeps_its_metadata(self) -> None:
+        boxed = f'<w:p>{run("Boxed ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        inner = complex_field(code(" QUOTE "), run("x") + f"<w:r>{modern_text_box(boxed)}</w:r>")
         prose, meta = self.extract(f'<w:p>{run("Shown")}{complex_field(code(" IF ") + inner, run("!"))}</w:p>')
         self.assertEqual(prose, "Shown!\n")
         self.assertIn("Unsupported drawing: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        # The box's own field is still recorded, so changing it makes companions stale.
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "QUOTE", "IF"])
+
+    def test_a_text_box_is_its_own_story_for_open_field_codes(self) -> None:
+        # The box renders after its anchoring paragraph, while a field code that begins after
+        # the box and continues into the next paragraph is still open; the box's own field
+        # is not nested in that code.
+        boxed = f'<w:p>{run("Box page ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        body = (f'<w:p>{run("Anchor ")}<w:r>{modern_text_box(boxed)}</w:r>{field_char("begin")}{code(" IF ")}</w:p>'
+                + "<w:p>" + code(' "a" "b" ') + f'{field_char("separate")}{run("b")}{field_char("end")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Box page 7", prose)
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
 
     def test_a_simple_field_in_a_field_code_is_hidden(self) -> None:
         inner = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'

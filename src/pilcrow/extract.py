@@ -519,6 +519,9 @@ class Reader:
         self.field_stack: list[OpenField] = []
         # Inside a w:fldSimple whose result is hidden, because it sits in another field's code.
         self.hidden_simple = 0
+        # Open fields below this index belong to the story enclosing a text box being read,
+        # so they do not hide the box's own fields.
+        self.field_base = 0
         self.part = "word/document.xml"
         self.rels: Relationships = {}
         self.features: Counter[str] = Counter()
@@ -883,14 +886,20 @@ class Reader:
             return "; ".join(text for _, text in args.get("e", []))
         return math_arg(args, "e")  # m:box, m:borderBox, m:phant
 
+    def open_field(self) -> OpenField | None:
+        """The innermost field open in the story being read, if any."""
+        return self.field_stack[-1] if len(self.field_stack) > self.field_base else None
+
     def hiding(self) -> bool:
         """Whether text read now is inside a field nested in another field's code, which Word
         never shows: only the outer field's result is visible."""
-        return self.hidden_simple > 0 or bool(self.field_stack and self.field_stack[-1].hidden)
+        field = self.open_field()
+        return self.hidden_simple > 0 or (field is not None and field.hidden)
 
     def in_field_code(self) -> bool:
         """Whether a field beginning now is nested in another field's code, so its result is hidden."""
-        return self.hiding() or bool(self.field_stack and self.field_stack[-1].code)
+        field = self.open_field()
+        return self.hiding() or (field is not None and field.code)
 
     def emit(self, text: str, anchored: str | None = None) -> str:
         """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
@@ -1093,14 +1102,29 @@ class Reader:
         self.warn(TEXT_BOX_NOTE)
         # A text box is its own story: a range open around its anchor does not cover its
         # text, and a range inside it runs at most to the box's edges.
+        # Fields still open around its anchor do not hide its own fields either.
         outer = self.story, self.open_ranges, self.ruby_closes
+        fields = self.field_base, self.hidden_simple
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        self.field_base, self.hidden_simple = len(self.field_stack), 0
         try:
             value = self.blocks(box)
             self.close_open_ranges()
         finally:
             self.story, self.open_ranges, self.ruby_closes = outer
+            self.field_base, self.hidden_simple = fields
         return "\n\n".join(("[Text box]", value or "(empty)", "[/Text box]"))
+
+    def hidden_text_box(self, box: Element) -> None:
+        """Read a text box inside a hidden field, which shows nothing, for its metadata: its
+        fields, images and objects are recorded as in any text box."""
+        outer = self.story, self.open_ranges, self.ruby_closes
+        self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        try:
+            self.blocks(box)
+            self.close_open_ranges()
+        finally:
+            self.story, self.open_ranges, self.ruby_closes = outer
 
     def inline(self, node: Element) -> str:
         tag = node.tag
@@ -1183,8 +1207,12 @@ class Reader:
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
         # Text boxes, charts and diagrams in a hidden field are not shown, like its other text;
-        # they keep their placeholder warnings.
-        anchoring = bool(self.anchored) and not self.hiding()
+        # they keep their placeholder warnings, and the boxes are still read for their metadata.
+        hidden = self.hiding()
+        if hidden and tag in {w("drawing"), w("pict"), w("txbxContent")}:
+            for box in self.text_boxes(node):
+                self.hidden_text_box(box)
+        anchoring = bool(self.anchored) and not hidden
         if tag in {w("drawing"), w("pict"), w("txbxContent")} and anchoring and (boxes := self.text_boxes(node)):
             self.anchored[-1].extend(boxes)
             if not self.unrendered_shape_parts(node, self.anchor_objects(node)):
