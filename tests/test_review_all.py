@@ -214,13 +214,13 @@ class ReviewAllTests(unittest.TestCase):
         if source.is_symlink() or source.exists():
             source.unlink()
         try:
-            source.symlink_to(target)
+            source.symlink_to(Path(target))  # native separators: Windows cannot follow a target spelled with "/"
         except OSError as exc:  # Windows without the symlink privilege
             self.skipTest(f"cannot create a symlink: {exc}")
         self.git("config", "core.symlinks", "true")  # Git for Windows may default to storing links as files
 
     def notes(self, result: subprocess.CompletedProcess[bytes], *names: str) -> None:
-        self.assertEqual(result.stderr.decode("utf-8"),
+        self.assertEqual(result.stderr.decode("utf-8").replace("\r\n", "\n"),
                          "".join(f"note: skipped {name}: symlinks are not followed\n" for name in names))
 
     def test_a_symlink_on_both_sides_is_not_listed(self) -> None:
