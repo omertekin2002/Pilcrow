@@ -179,10 +179,18 @@ class QuickstartReadmeTests(unittest.TestCase):
                     self.assertTrue((PROJECT / link.split("#")[0]).is_file(), link)
 
     def test_release_pins_name_a_release_with_the_quickstart(self) -> None:
-        """Every snippet pins one release, new enough for `--rev` and the action's `summary` input."""
+        """Every snippet pins the release in pyproject.toml, which the installer installs.
+
+        Companions exported by one release can be stale to another, so a gate pinned to an
+        older release than the writer's would refuse companions the quickstart just exported.
+        The release job's version bump moves these pins with the version.
+        """
         readme = (PROJECT / "README.md").read_text(encoding="utf-8")
-        pins = set(re.findall(r"(?:rev: |omertekin2002/Pilcrow@)(v\d+\.\d+\.\d+)", readme))
-        self.assertEqual(pins, {"v0.1.8"})
+        metadata = (PROJECT / "pyproject.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version = "([^"]+)"$', metadata, flags=re.MULTILINE)
+        assert version is not None
+        pins = set(re.findall(r"(?:rev: |omertekin2002/Pilcrow@)(v[^\s\"'`]+)", readme))
+        self.assertEqual(pins, {f"v{version.group(1)}"})
 
 
 if __name__ == "__main__":

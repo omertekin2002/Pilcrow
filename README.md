@@ -68,7 +68,7 @@ pilcrow review --rev HEAD "report.docx"
 Without Git history, compare two files: `pilcrow review old.docx new.docx`.
 Review is read-only and writes nothing, not even `.pilcrow/` companions. It exits
 0 when no supported changes are found, 1 when it reports changes, and 2 on an
-error. `--rev` first ships in the release after v0.1.7. More:
+error. `--rev` first shipped in v0.1.8. More:
 [Review a change in words](#review-a-change-in-words).
 
 **2. Export a baseline**, then check it:
@@ -95,13 +95,15 @@ The Word and GitHub Desktop steps have not been tested; see
 [manual validation](docs/manual-validation.md).
 
 **4. Add a freshness gate.** A pre-commit hook or a GitHub Action runs
-`pilcrow check --all` and fails on missing or stale companions. In
+`pilcrow check --all` and fails on missing or stale companions. Pin the release
+your `pilcrow --version` prints, as the snippets below do for the latest
+release: companions exported by one release can be stale to another. In
 `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
   - repo: https://github.com/omertekin2002/Pilcrow
-    rev: v0.1.8
+    rev: v0.1.11
     hooks:
       - id: pilcrow-check
 ```
@@ -109,7 +111,7 @@ repos:
 Or as a step in a GitHub Actions job, after `actions/checkout`:
 
 ```yaml
-      - uses: omertekin2002/Pilcrow@v0.1.8
+      - uses: omertekin2002/Pilcrow@v0.1.11
 ```
 
 More, including the optional review report in the job summary:
@@ -226,11 +228,11 @@ fails, run `pilcrow export` yourself and commit the DOCX and its companions
 together.
 
 Pin both to a Pilcrow release tag (see the repository's Releases). The hook and
-action first ship in the release after v0.1.2. The snippets in this README assume
-`v0.1.8`, the release after v0.1.7, which adds `pilcrow review --rev` and the
-action's `summary` input. Pin the same release as your installed
-`pilcrow --version`: a newer release can record more in its companions, so
-companions exported by one release can be stale to another.
+action first shipped in v0.1.3. The snippets in this README name the latest
+release when this README was published; each release updates them. Pin the same
+release as your installed `pilcrow --version`, even if that differs from the
+snippets: a newer release can record more in its companions, so companions
+exported by one release can be stale to another.
 
 `.pre-commit-config.yaml` in your document repository root (then run
 `pre-commit install` once):
@@ -238,7 +240,7 @@ companions exported by one release can be stale to another.
 ```yaml
 repos:
   - repo: https://github.com/omertekin2002/Pilcrow
-    rev: v0.1.8
+    rev: v0.1.11
     hooks:
       - id: pilcrow-check
 ```
@@ -262,7 +264,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: omertekin2002/Pilcrow@v0.1.8
+      - uses: omertekin2002/Pilcrow@v0.1.11
         with:
           root: .              # optional, default "."
           python-version: "3.12"  # optional, default "3.12"
@@ -278,14 +280,14 @@ The action can also write a review of each DOCX the push or pull request changed
 to the workflow run's job summary, so a reviewer can see what changed without
 checking the branch out. It is off by default (`summary: none`): without the
 input, the action only runs the check, exactly as above. The `summary` and `base`
-inputs first ship in the release after v0.1.7; the snippet below assumes `v0.1.8`.
+inputs first shipped in v0.1.8.
 
 ```yaml
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0       # the summary compares from the base's history, so fetch it
-      - uses: omertekin2002/Pilcrow@v0.1.8
+      - uses: omertekin2002/Pilcrow@v0.1.11
         with:
           summary: outline     # none (default), outline or full
           # base: <revision>   # optional; default: the pull request's base, or the push's previous commit
@@ -309,7 +311,7 @@ changed words inside a replaced sentence, as
 [`pilcrow review --word-diff`](#review-a-change-in-words) does, so a one-word edit
 shows as one `~ ` line instead of a whole `-` line and a whole `+` line. It
 publishes no more text than `full` already does, and `outline` ignores it. The
-`word-diff` input first ships in the release after v0.1.9.
+`word-diff` input first shipped in v0.1.10.
 
 ```yaml
         with:
@@ -433,7 +435,7 @@ pilcrow review --rev main...feature report.docx    # only what feature changed s
 With one `--rev`, the old side is `report.docx` as committed at that revision
 and the new side is the file in your working copy. With two, both sides come
 from Git and the working copy is not read. One `--rev` can also be a Git range,
-as in `git diff` (ranges first ship in the release after v0.1.9): `A..B` is the
+as in `git diff` (ranges first shipped in v0.1.10): `A..B` is the
 same as `--rev A --rev B`, and `A...B` compares from the merge base of `A` and
 `B` to `B`, so edits made only on `A` are left out. An empty side means `HEAD`:
 `main..` is `main..HEAD`, which, unlike `--rev main`, does not read the working
@@ -573,7 +575,7 @@ it reports an error. `git difftool` ignores the exit code unless you pass
 ### Review a whole branch
 
 To review every DOCX a branch or a range of commits changed before you push,
-give `--all` instead of a path (`--all` first ships in the release after v0.1.9).
+give `--all` instead of a path (`--all` first shipped in v0.1.10).
 To review your branch, the way a pull request's *Files changed* tab shows it:
 
 ```sh
@@ -596,7 +598,7 @@ work as above.
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
 - **Two `--rev`s** compare the two revisions; the working copy is not read.
-- **A range** (first ships in the release after v0.1.9) names both sides in
+- **A range** (first shipped in v0.1.10) names both sides in
   one `--rev`, as in `git diff`: `A..B` is `--rev A --rev B`, and `A...B` is
   `--rev A --rev B --merge-base`. An empty side means `HEAD`, so `main...` is
   `main...HEAD`. A range already names both sides, so it cannot be combined
