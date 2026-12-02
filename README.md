@@ -621,7 +621,12 @@ the job summary; see [Review report in the job summary](#review-report-in-the-jo
 ## Coverage and maintenance
 
 See [coverage, normalization, and backlog](docs/limitations.md). The prose retains
-common headings, list indentation, tables, notes, headers, and footers. Tracked
+common headings, list indentation, tables, notes, headers, and footers. Headers
+and footers show between `[Header]` and `[/Header]` (or `[Footer]`,
+`[First-page header]`, …) markers at the start and end of the section that uses
+them, each part once, never by part name, so a LibreOffice save or a new section
+that renumbers the header parts changes nothing; first-page and even-page headers
+Word does not show are not compared. Tracked
 insertions/move destinations are included and deletions/move sources omitted.
 A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
 shows it once accepted, with the last paragraph's heading or list rendering.
@@ -887,6 +892,15 @@ once, because their prose, comment anchors and tracked-change text now show
 `[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
 so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
 unchanged, and documents without these fields are unaffected.
+
+Upgrading from a version that showed headers and footers by part name
+(`## Header (word/header1.xml)`) at the end of prose: documents with a header or
+footer report stale companions once, because their prose now shows each one in a
+`[Header]` or `[Footer]` block with the section that uses it, first-page and
+even-page ones Word does not show and unreferenced ones are left out, metadata
+records `header`, `footer`, … in place of the part name, and the coverage warning
+changed. Run `pilcrow export` and commit the refreshed companions. Documents
+without headers or footers are unaffected.
 
 Run the generated-fixture suite:
 
