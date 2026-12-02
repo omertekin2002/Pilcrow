@@ -714,6 +714,17 @@ A field nested in another field's code, such as `{ IF { PAGE } < { NUMPAGES }
 outer field's result, so only that result is prose. The nested field's code is
 still recorded with the other fields, so changing it makes companions stale, while
 Word refreshing its hidden result (a new page number, say) does not.
+Page numbers, dates, times and document statistics from fields (`PAGE`,
+`NUMPAGES`, `SECTIONPAGES`, `SECTION`, `PAGEREF`, `DATE`, `TIME`, `SAVEDATE`,
+`PRINTDATE`, `EDITTIME`, `REVNUM`, `NUMWORDS`, `NUMCHARS`, `FILESIZE`) show as
+`[PAGE]`, `[DATE]` and so on instead of their saved result, so a footer reads
+`Page [PAGE] of [NUMPAGES]` and a table of contents line `Introduction
+[PAGEREF]`. Word and LibreOffice recompute these results on open, print or save,
+so a save without edits, or the same document opened the next day, would
+otherwise show prose changes nobody made. Their codes are still recorded, so
+changing a date's format switch makes companions stale. Other fields (`REF`,
+`SEQ`, `CREATEDATE`, citations, a table of contents' entry text) keep their
+saved result.
 Legacy form fields (`FORMCHECKBOX`, `FORMDROPDOWN`), common in contract, HR, and
 government templates, keep their state outside the text: Word writes no display
 text for them. Each checkbox's checked state and each dropdown's entries and
@@ -868,6 +879,14 @@ also lose the `Tracked formatting or structure changes …` warning where the
 change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
 commit the refreshed companions. Documents without tracked paragraph-mark changes
 are unaffected.
+
+Upgrading from a version that showed the saved results of page-number, date,
+time and document-statistics fields: documents containing one (`PAGE`,
+`NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …) report stale companions
+once, because their prose, comment anchors and tracked-change text now show
+`[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
+so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
+unchanged, and documents without these fields are unaffected.
 
 Run the generated-fixture suite:
 

@@ -107,6 +107,14 @@ UNCLOSED_COMMENT_NOTE = ("Some comment ranges are missing a start or an end; the
                          "from the start or to the end of the story part.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
+# Fields whose saved result Word and LibreOffice recompute without an edit (dates and times on
+# open, print or save; page numbers and counts whenever pagination moves). Prose shows a
+# [COMMAND] token in place of their result, so a save without edits changes nothing.
+VOLATILE_FIELDS = frozenset("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE NUMPAGES SECTIONPAGES "
+                            "SECTION PAGEREF NUMWORDS NUMCHARS FILESIZE".split())
+VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
+                       "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
+                       "their values are not compared.")
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
 MIB = 1024 * 1024
@@ -204,6 +212,17 @@ MATH_STRUCTURES = frozenset(map(om, "f sSup sSub sSubSup sPre rad d nary func li
                                     "box borderBox phant eqArr".split()))
 # A single atom needs no parentheses as an argument: only letters, a number, or one character.
 MATH_ATOM = re.compile(r"[^\W\d_]+|[0-9]+(?:\.[0-9]+)?|.", re.DOTALL)
+
+
+def field_command(instruction: str) -> str:
+    """A field instruction's command: its first word, normalized, as recorded in metadata."""
+    return normalize(instruction).split(" ", 1)[0]
+
+
+def volatile_token(instruction: str) -> str | None:
+    """The prose token shown in place of a volatile field's result, such as [PAGE], else None."""
+    command = field_command(instruction).upper()
+    return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
 def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
@@ -563,11 +582,14 @@ def alt_text(node: Element, inherited: AltText) -> AltText:
 class OpenField:
     """A complex field read up to its end: its instruction so far, the form state of a legacy
     form field, whether its code part (begin to separate) is still being read, and whether it is
-    hidden, because it began inside another field's code or inside a hidden field."""
+    hidden, because it began inside another field's code or inside a hidden field, or because it
+    is a volatile field whose result its token replaces."""
     instruction: list[str]
     form: dict[str, Any] | None
     hidden: bool
     code: bool = True
+    # A volatile field past its separate: its result is hidden behind its token.
+    volatile: bool = False
 
 
 class DocumentError(ValueError):
@@ -726,22 +748,56 @@ class Reader:
         self.warnings.add(message)
 
     def raw_text(self, node: Element) -> str:
-        return normalize(self.raw_pieces(node))
+        # The fields open where ``node`` is read, as one field standing for them all: whether
+        # ``node`` sits in a field's code or a hidden field, and whether in a volatile field's
+        # result, whose token is already prose.
+        outer = OpenField([], None, self.in_field_code(), code=False,
+                          volatile=any(field.volatile for field in self.field_stack[self.field_base:]))
+        return normalize(self.raw_pieces(node, [outer]))
 
-    def raw_pieces(self, node: Element) -> str:
+    def raw_pieces(self, node: Element, fields: list[OpenField]) -> str:
         """The text and deleted text in ``node``, tabs and line breaks as spaces and ruby as in
-        prose, reading only the rendered copy of a text box."""
+        prose, reading only the rendered copy of a text box.
+
+        Fields are read as in prose for volatile fields only: one shows its token, not its
+        result, and none when nested in another field's code. ``fields`` holds the fields open
+        so far, innermost last, after the one standing for those open where reading began.
+        """
+        hiding = any(field.volatile for field in fields)
+        in_code = any(field.code or field.hidden for field in fields)
         if node.tag in {w("t"), w("delText")}:
-            return node.text or ""
+            return "" if hiding else node.text or ""
+        if node.tag == w("fldChar"):
+            kind = attr(node, "fldCharType")
+            if kind == "begin":
+                fields.append(OpenField([], None, in_code))
+            elif kind == "separate" and len(fields) > 1 and fields[-1].code:
+                field = fields[-1]
+                field.code = False
+                if (token := volatile_token("".join(field.instruction))) is not None:
+                    field.volatile = True
+                    return "" if hiding or field.hidden else token
+            elif kind == "end" and len(fields) > 1:
+                fields.pop()
+            return ""
+        if node.tag in {w("instrText"), w("delInstrText")}:
+            if len(fields) > 1 and fields[-1].code:
+                fields[-1].instruction.append(node.text or "")
+            return ""
+        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"))) is not None:
+            return "" if hiding or in_code else token
+        if hiding and node.tag in {w("sym"), w("ruby"), *SPACES}:
+            return ""
         if node.tag in SPACES:
             return " "
         if node.tag == w("sym"):
             return symbol_text(node) or ""
         if node.tag == w("ruby"):
             base, guide = ruby_parts(node)
-            return with_guide("".join(map(self.raw_pieces, base)), "".join(map(self.raw_pieces, guide)))
+            return with_guide("".join(self.raw_pieces(child, fields) for child in base),
+                              "".join(self.raw_pieces(child, fields) for child in guide))
         branch = self.branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
-        return "".join(self.raw_pieces(child) for child in (branch if branch is not None else node))
+        return "".join(self.raw_pieces(child, fields) for child in (branch if branch is not None else node))
 
     def branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent text box or equation to render, or None.
@@ -1290,7 +1346,12 @@ class Reader:
                 self.field_stack.append(OpenField([], form, self.in_field_code()))
                 state = self.form_state(form)
             elif kind == "separate" and self.field_stack:
-                self.field_stack[-1].code = False
+                field = self.field_stack[-1]
+                field.code = False
+                if (token := volatile_token("".join(field.instruction))) is not None:
+                    # The token stands for the result, which is hidden up to the field's end.
+                    state = self.volatile(token)
+                    field.hidden = field.volatile = True
             elif kind == "end" and self.field_stack:
                 self.close_field()
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
@@ -1304,10 +1365,12 @@ class Reader:
         if tag == w("fldSimple"):
             self.record_field(attr(node, "instr"))
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
-            if self.in_field_code():
+            token = volatile_token(attr(node, "instr"))
+            if self.in_field_code() or token is not None:
+                shown = "" if token is None or self.in_field_code() else self.volatile(token)
                 self.hidden_simple += 1
                 try:
-                    return "".join(self.inline(child) for child in node)
+                    return shown + "".join(self.inline(child) for child in node)
                 finally:
                     self.hidden_simple -= 1
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
@@ -1346,6 +1409,12 @@ class Reader:
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
+
+    def volatile(self, token: str) -> str:
+        """Prose for a volatile field's result: its token, with the coverage note when it shows."""
+        if not self.hiding() and not self.unselected:
+            self.warn(VOLATILE_FIELD_NOTE)
+        return self.emit(token)
 
     def note_reference(self, node: Element) -> str:
         """A footnote or endnote reference's marker, without its ID, which Word and LibreOffice
@@ -1414,7 +1483,7 @@ class Reader:
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
-        entry: dict[str, Any] = {"command": value.split(" ", 1)[0],
+        entry: dict[str, Any] = {"command": field_command(value),
                                  "sha256": hashlib.sha256(value.encode()).hexdigest(), "part": self.part}
         if form is not None:
             # Only for checkbox and dropdown form fields, so other fields keep their metadata.

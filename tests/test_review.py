@@ -32,8 +32,10 @@ try:
         chart_parts,
         checkbox,
         claim,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         crossed_chart,
         described_picture,
         dropdown,
@@ -61,6 +63,7 @@ try:
         start,
         symbol,
         vml_wordart,
+        volatile_docx,
     )
     from .test_textconv import tree
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
@@ -79,8 +82,10 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         chart_parts,
         checkbox,
         claim,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         crossed_chart,
         described_picture,
         dropdown,
@@ -108,6 +113,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         start,
         symbol,
         vml_wordart,
+        volatile_docx,
     )
     from test_textconv import tree  # type: ignore[no-redef]
 
@@ -922,6 +928,39 @@ class ReviewTests(unittest.TestCase):
                       warnings)
         footer = self.section(report, "Coverage warnings (either side)")
         self.assertEqual(len(footer), len(set(footer)))
+
+    def test_refreshed_dates_and_page_numbers_are_not_prose_changes(self) -> None:
+        # The #96 reproduction: re-opened the next day, with one page added.
+        volatile_docx(self.old)
+        volatile_docx(self.new, "2 December 2026", "4", "13")
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+
+    def test_a_volatile_fields_changed_code_is_named_and_makes_check_stale(self) -> None:
+        volatile_docx(self.old)
+        volatile_docx(self.new, "2026-12-02", date_format="yyyy-MM-dd")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"), ["~ field 1 (DATE) in word/document.xml: instruction changed"])
+        source = self.root / "essay.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
+
+    def test_a_changed_non_volatile_result_is_still_a_prose_change(self) -> None:
+        def body(ref: str, seq: str, citation: str) -> str:
+            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Figure ")
+                    + complex_field(code(r" SEQ Figure \* ARABIC "), run(seq)) + run(" shows it ")
+                    + '<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>'
+                    + citation + "</w:t></w:r></w:fldSimple>" + run(".") + "</w:p>")
+
+        make_docx(self.old, body("section 2", "3", "(Smith, 2024)"))
+        make_docx(self.new, body("section 4", "5", "(Jones, 2025)"))
+        report = self.review()
+        self.assertIn("-See section 2.", report)
+        self.assertIn("+See section 4.", report)
+        self.assertIn("+Figure 5 shows it (Jones, 2025).", report)
+        self.assertNotIn("Fields:", report)
 
     def test_long_repetitive_metadata_is_aligned_quickly(self) -> None:
         # 4,000 identical field records: unchanged ones must not be aligned pairwise.
