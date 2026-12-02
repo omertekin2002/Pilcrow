@@ -73,8 +73,9 @@ def reference_sentences(text: str) -> list[str]:
                           or (re.fullmatch(r"approx|ca|chap|ch|secs?|arts?|paras?|fn|nos|"
                                            r"jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec",
                                            token[1], re.IGNORECASE)
-                              # Issue #100: a [SEQ] caption number joins like a digit.
-                              and re.match(r"\d|\[SEQ\]", suffix))):
+                              # Issue #100: a [SEQ] caption number joins like a digit, and
+                              # issue #103: so does a [STYLEREF] chapter number.
+                              and re.match(r"\d|\[SEQ\]|\[STYLEREF\]", suffix))):
                 continue
             result.append(line[start: end].strip())
             start = end
@@ -126,8 +127,13 @@ EXPECTED = {
     "Figure [SEQ]: Results. As Figure 4 shows, the rate rises.": ["Figure [SEQ]: Results.",
                                                                   "As Figure 4 shows, the rate rises."],
     "Fig. [SEQ]: Setup. Table [SEQ]. Next.": ["Fig. [SEQ]: Setup.", "Table [SEQ].", "Next."],
-    # Only [SEQ]: other field tokens and brackets still end a sentence after a number abbreviation.
+    # Only [SEQ] and [STYLEREF]: other field tokens and brackets still end a sentence after a number abbreviation.
     "It is approx. [PAGE] pages. See Ch. [1] next.": ["It is approx.", "[PAGE] pages.", "See Ch.", "[1] next."],
+    # Issue #103: a chapter number from a STYLEREF field reads [STYLEREF] and joins the same way.
+    "See Ch. [STYLEREF] for details.": ["See Ch. [STYLEREF] for details."],
+    "See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF]. Next.": ["See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF].", "Next."],
+    "Figure [STYLEREF]-[SEQ]: Setup. As Chap. [DATE] shows. See Ch. [STYLE] next.": [
+        "Figure [STYLEREF]-[SEQ]: Setup.", "As Chap.", "[DATE] shows.", "See Ch.", "[STYLE] next."],
 }
 
 # CORPUS entries whose output issue #54 changes; every other entry is unchanged.
@@ -202,7 +208,7 @@ FRAGMENTS = [
     "Ω", "Жук", "日本", "snake_case", "a.b", "...", "", "“", "”", "‘", "’", "\"", "'", "(", ")",
     "[", "]", "[1]", "cf", "Cf", "VIZ", "approx", "ca", "Ch", "chap", "Sec", "secs", "Art",
     "arts", "para", "Paras", "fn", "nos", "Jan", "sept", "Sep", "DEC", "May", "Inc", "Ph.D",
-    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]",
+    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]", "[STYLEREF]",
 ]
 PUNCTUATION = ["", "", ".", ".", ".", "!", "?", "...", "?!", ".”", ".’", '."', ".'", ".)", ".]",
                "!)", "?”", ".”)", ","]

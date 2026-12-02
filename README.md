@@ -734,7 +734,13 @@ inserted, so one new early figure would otherwise change every later caption in
 the prose diff. A `SEQ` field with a `\h` switch shows nothing, as in Word,
 unless a `\*` format switch overrides it. A
 locked field, or one that resets its number with `\r`, keeps its saved result,
-because Word doesn't renumber it. Cross-references (`REF`, `NOTEREF`) keep their
+because Word doesn't renumber it. Chapter numbers in captions (Word's Insert
+Caption with Include chapter number writes `Figure { STYLEREF 1 \s }-{ SEQ … }`)
+show as `[STYLEREF]` the same way, so the caption reads
+`Figure [STYLEREF]-[SEQ]: Results.` and one new chapter doesn't change every
+later caption. Only a `STYLEREF` with a paragraph-number switch (`\n`, `\r`, `\w`
+or `\s`) does; one that shows a heading's text, or a locked one, keeps its saved
+result. Cross-references (`REF`, `NOTEREF`) keep their
 saved text, so a reference that now points at another figure still shows as a
 prose change. Other fields (`CREATEDATE`, citations, a table of contents' entry
 text) keep their saved result too.
@@ -907,6 +913,14 @@ because their prose, comment anchors and tracked-change text now show `[SEQ]` in
 place of the number, and a coverage warning says so. Run `pilcrow export` and
 commit the refreshed companions. Field metadata is unchanged, and documents
 without `SEQ` fields are unaffected.
+
+Upgrading from a version that showed chapter numbers in captions: documents
+with `STYLEREF` fields that show a heading's number (Word's captions with
+Include chapter number, such as `Figure 2-1`) report stale companions once,
+because their prose, comment anchors and tracked-change text now show
+`[STYLEREF]` in place of the chapter number, and a coverage warning says so. Run
+`pilcrow export` and commit the refreshed companions. Field metadata is
+unchanged, and other documents are unaffected.
 
 Upgrading from a version that showed headers and footers by part name
 (`## Header (word/header1.xml)`) at the end of prose: documents with a header or

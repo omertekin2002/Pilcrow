@@ -29,6 +29,7 @@ try:
         alt_chunk,
         anchored,
         caption_docx,
+        chapter_docx,
         chart,
         chart_parts,
         checkbox,
@@ -80,6 +81,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         alt_chunk,
         anchored,
         caption_docx,
+        chapter_docx,
         chart,
         chart_parts,
         checkbox,
@@ -992,6 +994,42 @@ class ReviewTests(unittest.TestCase):
         report = self.review()
         self.assertIn("Prose: no changes", report)
         self.assertEqual(self.section(report, "Fields"), ["~ field 1 (SEQ) in word/document.xml: instruction changed"])
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
+
+    def test_inserting_a_chapter_adds_only_its_heading_and_caption(self) -> None:
+        # The #103 reproduction: one chapter inserted before three with chapter-numbered captions.
+        chapters = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"]), ("Results", ["Rate"])]
+        chapter_docx(self.old, chapters)
+        chapter_docx(self.new, [("Background", ["Context"]), *chapters])
+        report = self.review()
+        prose = report.split("\n\nFields:")[0]
+        diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+        self.assertEqual(diff, ["+# Background", "+", "+Figure [STYLEREF]-[SEQ]: Context.", "+"])
+        self.assertEqual(self.section(report, "Fields"), ["+ added field 9 (STYLEREF) in word/document.xml",
+                                                          "+ added field 10 (SEQ) in word/document.xml"])
+
+    def test_renumbered_chapters_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        chapters = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"])]
+        chapter_docx(self.old, chapters)
+        chapter_docx(self.new, chapters, first=3)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_styleref_fields_changed_switch_is_named_and_makes_check_stale(self) -> None:
+        chapter_docx(self.old, [("Intro", ["Setup"])])
+        chapter_docx(self.new, [("Intro", ["Setup"])], instruction=r" STYLEREF 1 \n ")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"),
+                         ["~ field 1 (STYLEREF) in word/document.xml: instruction changed"])
         source = self.root / "thesis.docx"
         shutil.copy(self.old, source)
         self.pilcrow("export", source)
