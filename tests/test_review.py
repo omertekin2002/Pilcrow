@@ -31,6 +31,7 @@ try:
         chart,
         chart_parts,
         checkbox,
+        claim,
         comments_extended,
         comments_part,
         crossed_chart,
@@ -44,6 +45,7 @@ try:
         list_item,
         make_docx,
         marked,
+        noted_docx,
         num,
         numbering,
         object_parts,
@@ -76,6 +78,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         chart,
         chart_parts,
         checkbox,
+        claim,
         comments_extended,
         comments_part,
         crossed_chart,
@@ -89,6 +92,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         list_item,
         make_docx,
         marked,
+        noted_docx,
         num,
         numbering,
         object_parts,
@@ -226,6 +230,36 @@ class ReviewTests(unittest.TestCase):
         # Paragraphs are separated by blank lines: 6001 diff lines in all, 2000 shown.
         self.assertEqual(len(prose), 2001)
         self.assertEqual(prose[-1], "… 4001 more diff lines omitted")
+
+    # Footnotes and endnotes
+
+    def test_renumbered_notes_are_no_change(self) -> None:
+        # LibreOffice renumbers Word's separators -1/0 and notes 1, 2 to 0/1 and 2, 3 on save.
+        for path, first in ((self.old, -1), (self.new, 0)):
+            ids = [str(first + 2), str(first + 3)]
+            noted_docx(path, claim("First claim.", ids[0]) + claim("Second claim.", ids[1], kind="endnote"),
+                       [(ids[0], "Smith 2020.")], [(ids[1], "Jones 2021.")], first=first)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+
+    def test_a_new_early_footnote_adds_only_its_sentence_and_block(self) -> None:
+        noted_docx(self.old, claim("First claim.", "1") + claim("Second claim.", "2"),
+                   [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        noted_docx(self.new, claim("New claim.", "1") + claim("First claim.", "2") + claim("Second claim.", "3"),
+                   [("1", "New early note."), ("2", "Smith 2020."), ("3", "Jones 2021.")])
+        prose = self.section(self.review(), "Prose")
+        changed = [line for line in prose[2:] if not line.startswith((" ", "@@"))]
+        self.assertEqual(changed, ["+New claim.[^footnote]", "+", "+[Footnote]", "+", "+New early note.", "+",
+                                   "+[/Footnote]", "+"])
+        for kept in ("First claim.[^footnote]", "Smith 2020.", "Second claim.[^footnote]", "Jones 2021."):
+            self.assertNotIn("-" + kept, prose)
+
+    def test_editing_a_note_changes_only_its_block(self) -> None:
+        body = claim("First claim.", "1") + claim("Second claim.", "2")
+        noted_docx(self.old, body, [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        noted_docx(self.new, body, [("1", "Smith 2020."), ("2", "Jones 2022.")])
+        prose = self.section(self.review(), "Prose")
+        self.assertEqual([line for line in prose[2:] if not line.startswith((" ", "@@"))],
+                         ["-Jones 2021.", "+Jones 2022."])
 
     # Comments
 
