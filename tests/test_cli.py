@@ -5375,6 +5375,30 @@ class HeaderFooterTests(unittest.TestCase):
         self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n"
                                 "[First-page header]\n\nHead two\n\n[/First-page header]\n\nTwo.\n")
 
+    def test_images_of_headers_word_does_not_show_are_left_out(self) -> None:
+        # An image only an inactive first-page header uses neither warns nor names its part, so
+        # adding, renaming or swapping it changes nothing; the active header's image is recorded.
+        def outputs(first: str, media: dict[str, str]) -> dict[str, bytes]:
+            rels = "".join(image_rel(Path(name).stem, "media/" + Path(name).name) for name in media)
+            return self.extraction(
+                paragraph("Body.") + sect_pr(("header", "default", "header1"), ("header", "first", "header2")),
+                {"word/header1.xml": hf_part("hdr", anchored("Logo:", picture("logo"))),
+                 "word/header2.xml": hf_part("hdr", first)},
+                extra={"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                       f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>',
+                       "word/_rels/header2.xml.rels": f'<Relationships xmlns="{PKG_R}">{rels}</Relationships>',
+                       **media}).outputs()
+
+        plain = outputs(paragraph("First"), {})
+        meta = json.loads(plain[".meta.json"])
+        self.assertEqual(meta["images"], [image_entry("logo", "header")])
+        self.assertFalse(any("Unrendered package part" in warning for warning in meta["warnings"]))
+        for name, data in (("word/media/seal.png", "seal"), ("word/media/renamed.png", "seal"),
+                           ("word/media/logo.png", "logo")):
+            with self.subTest(name=name):
+                rid = Path(name).stem
+                self.assertEqual(outputs(anchored("First", picture(rid)), {name: data}), plain)
+
     def test_unreferenced_and_missing_references_show_nothing(self) -> None:
         parts = {"word/header1.xml": hf_part("hdr", paragraph("Orphan head"))}
         prose, meta = self.extract(paragraph("Body.") + "<w:sectPr/>", parts)

@@ -2010,6 +2010,37 @@ class Reader:
                 del self.section_ends[paragraph]
         return plan
 
+    def linked_parts(self, part: str) -> list[str]:
+        """The package parts ``part`` relates to, without failing on relationships no rendered
+        story reads: an unreadable or escaping relationship simply links nowhere here."""
+        if part in self.part_rels:
+            return [target for _, target, external in self.part_rels[part].values() if not external]
+        path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+        if path not in self.names:
+            return []
+        try:
+            rels = self.xml(path)
+        except DocumentError:
+            return []
+        targets = []
+        for rel in rels:
+            if rel.get("TargetMode") != "External":
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
+                if not target.startswith("../"):
+                    targets.append(target)
+        return targets
+
+    def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
+        """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
+        seen: set[str] = set()
+        stack = [part for part in starts if part not in skip]
+        while stack:
+            part = stack.pop()
+            if part not in seen:
+                seen.add(part)
+                stack.extend(target for target in self.linked_parts(part) if target not in skip)
+        return seen
+
     def extract(self) -> Extraction:
         if "word/document.xml" not in self.names:
             raise DocumentError("missing word/document.xml; expected a standard DOCX package")
@@ -2128,6 +2159,12 @@ class Reader:
                 self.warn(UNANCHORED_COMMENT_NOTE)
         supported.update(self.media)
         supported.update(self.chart_hashes)
+        # Parts only a header or footer Word does not show relates to (its images, charts, …)
+        # are left out with it, so they neither warn nor name their parts.
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        if unshown:
+            kept = self.reachable(["word/document.xml"], unshown)
+            supported.update(self.reachable(unshown, set()) - kept)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
