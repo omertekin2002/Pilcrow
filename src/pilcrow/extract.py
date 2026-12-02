@@ -100,6 +100,9 @@ COMMENT_NOTE = ("Comment text, authors, anchored text, replies, and resolved sta
                 "dates and rich formatting are not compared.")
 UNANCHORED_COMMENT_NOTE = ("Some comments are not anchored in any rendered part; "
                            "their anchor is recorded as null.")
+MISSING_NOTE_NOTE = "Some footnote or endnote references have no matching note."
+UNREFERENCED_NOTE_NOTE = ("Some footnotes or endnotes are not referenced where the document shows them; "
+                          "they are listed under Unreferenced notes at the end of prose.")
 UNCLOSED_COMMENT_NOTE = ("Some comment ranges are missing a start or an end; their anchors run "
                          "from the start or to the end of the story part.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
@@ -139,6 +142,12 @@ JOIN_TRANSPARENT = COMMENT_MARKERS | frozenset(map(w, (
     "moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd").split()))
 # Marks rendered as one space: tabs (w:ptab is the positional tab of Word's header and footer
 # layouts) and line breaks.
+NOTE_REFERENCES = frozenset({w("footnoteReference"), w("endnoteReference")})
+# Notes Word draws as separators between the text and the notes, not as notes.
+NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuationNotice"})
+# Stands in for a note's block until every note is read. XML text cannot hold U+0000,
+# so no document text can look like one.
+NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
@@ -470,6 +479,18 @@ def number_id(value: str) -> str:
     return value if number is None else str(number)
 
 
+def note_key(reference: Element) -> tuple[str, str]:
+    """A footnote or endnote reference's note, as (kind, ID)."""
+    kind = "footnote" if reference.tag == w("footnoteReference") else "endnote"
+    return kind, number_id(attr(reference, "id"))
+
+
+def note_block(kind: str, text: str) -> str:
+    """A note's text between [Footnote] and [/Footnote] (or [Endnote]) markers."""
+    label = kind.title()
+    return "\n\n".join((f"[{label}]", text or "(empty)", f"[/{label}]"))
+
+
 def mark_revisions(paragraph: Element) -> list[Element]:
     """The tracked changes to a paragraph's mark (w:ins, w:del, w:moveFrom, w:moveTo in w:pPr/w:rPr)."""
     marks = paragraph.find("w:pPr/w:rPr", NS)
@@ -622,6 +643,17 @@ class Reader:
         self.parsed_bytes = 0
         # Story part -> its relationships, parsed once however many notes render from it.
         self.part_rels: dict[str, Relationships] = {}
+        # Footnote and endnote by (kind, ID), the first of each ID in part order, and the kinds
+        # that have a notes part. Raw note IDs only match references; they are never shown.
+        self.notes: dict[tuple[str, str], Element] = {}
+        self.note_kinds: set[str] = set()
+        # The notes shown after a reference, by (kind, ID), each -> its placeholder number, in
+        # reference order; and the notes referenced only where nothing shows (tracked deletions,
+        # fields nested in another field's code), which are not unreferenced.
+        self.note_refs: dict[tuple[str, str], int] = {}
+        self.unshown_notes: set[tuple[str, str]] = set()
+        # While a note's own text is read, a reference in it shows its marker only.
+        self.in_note = False
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -1019,6 +1051,8 @@ class Reader:
         for descendant in node.iter():
             if descendant.tag in COMMENT_MARKERS:
                 self.comment_marker(descendant)
+            elif descendant.tag in NOTE_REFERENCES:
+                self.unshown_notes.add(note_key(descendant))
 
     def anchor(self, node: Element) -> tuple[str, list[str]]:
         """Read ``node`` inline and render the text boxes, charts and diagrams it anchors as separate blocks."""
@@ -1229,10 +1263,8 @@ class Reader:
             return self.emit("\u2011")
         if tag == w("softHyphen"):
             return self.emit("\u00ad")
-        if tag in {w("footnoteReference"), w("endnoteReference")}:
-            kind = "footnote" if tag == w("footnoteReference") else "endnote"
-            self.features[kind + " references"] += 1
-            return self.emit(f"[^{kind}-{attr(node, 'id')}]")
+        if tag in NOTE_REFERENCES:
+            return self.note_reference(node)
         if tag == w("hyperlink"):
             rid = node.get(f"{{{R}}}id")
             rel = self.rels.get(rid)
@@ -1307,6 +1339,23 @@ class Reader:
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
+
+    def note_reference(self, node: Element) -> str:
+        """A footnote or endnote reference's marker, without its ID, which Word and LibreOffice
+        renumber on save; the first reference to a note also anchors the note's block."""
+        key = note_key(node)
+        kind = key[0]
+        self.features[kind + " references"] += 1
+        if self.hiding():
+            self.unshown_notes.add(key)
+            return ""
+        if key not in self.notes:
+            if kind in self.note_kinds:
+                self.warn(MISSING_NOTE_NOTE)
+        elif self.anchored and not self.in_note and key not in self.note_refs:
+            self.note_refs[key] = len(self.note_refs)
+            self.anchored[-1].append(f"\x00{self.note_refs[key]}\x00")
+        return self.emit(f"[^{kind}]")
 
     def ruby(self, node: Element) -> str:
         """Ruby as read: the base text, then its phonetic guide in parentheses (see with_guide);
@@ -1789,10 +1838,22 @@ class Reader:
                     if node.tag == f"{{{W15}}}commentEx" and key:
                         extended.setdefault(key, node)
                 supported.add(target)
-        prose = [self.render_part("word/document.xml", body)]
         # All supported related stories are distinct; never combine headers with body prose.
         stories = sorted({(kind, target) for kind, target, external in main_rels.values()
                           if kind in {"footnotes", "endnotes", "comments", "header", "footer"} and not external})
+        # Notes are indexed before any reference is read, so each reference knows its note.
+        note_trees: dict[str, Element] = {}
+        for kind, part in stories:
+            if kind in {"footnotes", "endnotes"} and part in self.names:
+                note_trees[part] = self.xml(part)
+                self.note_kinds.add(kind[:-1])
+                for note in note_trees[part]:
+                    if attr(note, "type") not in NOTE_SEPARATORS:
+                        self.notes.setdefault((kind[:-1], number_id(attr(note, "id"))), note)
+        prose = [self.render_part("word/document.xml", body)]
+        # Each note's text as rendered, read where notes were always read so metadata keeps its
+        # order, then placed after its reference; notes nothing references follow at the end.
+        note_texts: dict[Element, tuple[str, str]] = {}
         # Comment entries keep their place in review; anchors and threads are filled in once
         # every story is read. Each is (comment ID, entry, paraId of its last paragraph).
         comments: list[tuple[str, dict[str, str | int | bool | None], str]] = []
@@ -1800,7 +1861,7 @@ class Reader:
             if part not in self.names:
                 raise DocumentError(f"missing related part {part}")
             supported.add(part)
-            tree = self.xml(part)
+            tree = note_trees[part] if part in note_trees else self.xml(part)
             if kind == "comments":
                 self.audit(tree)
                 for comment in tree:
@@ -1811,11 +1872,15 @@ class Reader:
                     comments.append((number_id(attr(comment, "id")), entry, self.last_paragraph_id(comment)))
                 self.warn(COMMENT_NOTE)
             elif kind in {"footnotes", "endnotes"}:
+                singular = kind[:-1]
                 for note in tree:
-                    if attr(note, "type") in {"separator", "continuationSeparator", "continuationNotice"}:
+                    if attr(note, "type") in NOTE_SEPARATORS:
                         continue
-                    singular = kind[:-1]
-                    prose.append(f"[^{singular}-{attr(note, 'id')}]:\n\n" + self.render_part(part, note))
+                    self.in_note = True
+                    try:
+                        note_texts[note] = singular, self.render_part(part, note)
+                    finally:
+                        self.in_note = False
             else:
                 prose.append(f"## {kind.title()} ({part})\n\n" + self.render_part(part, tree))
                 self.warn("Headers and footers are shown by part; page/section placement is not reconstructed.")
@@ -1846,6 +1911,15 @@ class Reader:
             if name in {"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml"} or name.startswith("word/theme/"):
                 continue
             self.warn(f"Unrendered package part: {name}; changes to its content are not compared.")
+        # A note no shown reference uses (a later note with the same ID never is) still shows,
+        # footnotes first, each in part order, so its text never disappears.
+        shown = {self.notes[key] for key in (*self.note_refs, *self.unshown_notes) if key in self.notes}
+        unreferenced = [note_block(kind, text) for order in ("footnote", "endnote")
+                        for note, (kind, text) in note_texts.items() if kind == order and note not in shown]
+        if unreferenced:
+            self.warn(UNREFERENCED_NOTE_NOTE)
+            prose.append("## Unreferenced notes\n\n" + "\n\n".join(unreferenced))
+        blocks = {index: note_block(*note_texts[self.notes[key]]) for key, index in self.note_refs.items()}
         if self.features["footnote references"] and not any(k == "footnotes" for k, _ in stories):
             self.warn("Footnote references have no related footnotes part.")
         if self.features["endnote references"] and not any(k == "endnotes" for k, _ in stories):
@@ -1862,7 +1936,8 @@ class Reader:
         if self.objects:
             # Only when present, so documents without any of these objects keep their companions.
             metadata["objects"] = self.objects
-        return Extraction("\n\n".join(p for p in prose if p).rstrip() + "\n", metadata)
+        text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], "\n\n".join(p for p in prose if p))
+        return Extraction(text.rstrip() + "\n", metadata)
 
 
 def read_package(file: Path | BinaryIO) -> Extraction:

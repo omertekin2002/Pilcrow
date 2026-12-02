@@ -4100,13 +4100,15 @@ class RecognisedConstructTests(unittest.TestCase):
 
         self.assertEqual(outputs(symbol()), {
             # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
-            # note replaced the two sym warnings; nothing else moved.
-            ".prose.md": "6b4d47534e5efbdb1b315238a503887ed68465dd4da491a44dccd0607e9438a8",
+            # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
+            # moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "934df8e4a6a7fb8bec7442805026892c044f7c237ccda670cc63244ac4109b06",
             ".meta.json": "bb435469dac9132a09dc04680fba372f13ce815b1b6cac095a2af372314bf63b",
         })
-        # Without a w:sym, the companions are those Pilcrow wrote before #88.
+        # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
+        # when notes moved after their reference without their ID (#92).
         self.assertEqual(outputs(""), {
-            ".prose.md": "db8ee6a734544131f379b2e0e9d2a9bf56b4f3931fe63b05c4e314807a67206f",
+            ".prose.md": "399acb7b38da4352e8d5e2384ee046be44231e3f11105b2086fcffca95c35e79",
             ".meta.json": "712f6e72bc3e69b0c14f98a45b72adadf67be5a2eded93a77f13b61f2218661f",
         })
 
@@ -4293,7 +4295,8 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=relationships)
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "97f0e09dac15af2832ba798aee32cc8b9894fe19d4973c585c26da0a35fcdb3b",
+            # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "5c54fba52d9eaaf8c39c6d317cf0bd9529527cece3b0f535ec1e22637e6754d3",
             ".meta.json": "004d3e6fee5bb5c3f6fe83fbd8cbfea9e2078ce4557dcef92711199ae1a76139",
         })
 
@@ -4628,8 +4631,8 @@ class TrackedParagraphMarkTests(unittest.TestCase):
         prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/footnotes.xml": footnotes},
                                    relationships=rel("headerRef", "header", "header1.xml")
                                    + rel("footnotes", "footnotes", "footnotes.xml"))
-        self.assertIn("[^footnote-1]:\n\nNote text.\n", prose)
-        self.assertIn("[^footnote-2]:\n\nLast note.\n", prose)
+        self.assertIn("Body[^footnote]\n\n[Footnote]\n\nNote text.\n\n[/Footnote]\n", prose)
+        self.assertIn("## Unreferenced notes\n\n[Footnote]\n\nLast note.\n\n[/Footnote]\n", prose)
         self.assertIn("## Header (word/header1.xml)\n\nHead line.\n", prose)
         # The second note's mark has no paragraph to join in its own note.
         self.assertIn(TRACKED_FORMATTING, meta["warnings"])
@@ -4665,8 +4668,195 @@ class TrackedParagraphMarkTests(unittest.TestCase):
                  "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
         make_docx(self.path, body, extra=extra, relationships=relationships)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "2b4006aa365ce5c87deb08d8a464a62cbc67f2fcc4f7006a61dfc44d1275b909",
+            # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "fe182749aec990b4f8b160eefa549f84888d000d14d74315d21bc7f72287ffb3",
             ".meta.json": "9df7a5cc86711b00244e59d288f6607ca01f7eb3acfdd333bc1263d1b1799ed9",
+        })
+
+
+NOTES_RELS = rel("footnotes", "footnotes", "footnotes.xml") + rel("endnotes", "endnotes", "endnotes.xml")
+MISSING_NOTE_NOTE = "Some footnote or endnote references have no matching note."
+UNREFERENCED_NOTE_NOTE = ("Some footnotes or endnotes are not referenced where the document shows them; "
+                          "they are listed under Unreferenced notes at the end of prose.")
+
+
+def note_ref(note_id: str, kind: str = "footnote") -> str:
+    return f'<w:r><w:{kind}Reference w:id="{note_id}"/></w:r>'
+
+
+def note(note_id: str, text: str, kind: str = "footnote") -> str:
+    """A note as Word writes it: its own reference mark, then a space and its text."""
+    return (f'<w:{kind} w:id="{note_id}"><w:p><w:r><w:{kind}Ref/></w:r>{run(" " + text) if text else ""}'
+            f'</w:p></w:{kind}>')
+
+
+def notes_part(*notes: str, kind: str = "footnote", first: int = -1) -> str:
+    """A notes part: Word's separator and continuation separator, numbered from ``first``, then ``notes``."""
+    separators = (f'<w:{kind} w:type="separator" w:id="{first}"><w:p><w:r><w:separator/></w:r></w:p></w:{kind}>'
+                  f'<w:{kind} w:type="continuationSeparator" w:id="{first + 1}"><w:p><w:r><w:continuationSeparator/>'
+                  f'</w:r></w:p></w:{kind}>')
+    return f'<w:{kind}s xmlns:w="{W}">{separators}{"".join(notes)}</w:{kind}s>'
+
+
+def noted_docx(path: Path, body: str, footnotes: list[tuple[str, str]], endnotes: list[tuple[str, str]] | None = None,
+               *, first: int = -1, extra: dict[str, str] | None = None, relationships: str = "") -> None:
+    """A DOCX whose footnotes and endnotes parts hold ``(ID, text)`` notes after separators numbered from ``first``."""
+    parts = {"word/footnotes.xml": notes_part(*(note(i, t) for i, t in footnotes), first=first),
+             "word/endnotes.xml": notes_part(*(note(i, t, "endnote") for i, t in endnotes or []), kind="endnote", first=first),
+             **(extra or {})}
+    make_docx(path, body, extra=parts, relationships=NOTES_RELS + relationships)
+
+
+def claim(text: str, *refs: str, kind: str = "footnote") -> str:
+    return f"<w:p>{run(text)}{''.join(note_ref(r, kind) for r in refs)}</w:p>"
+
+
+class NoteTests(unittest.TestCase):
+    """Footnotes and endnotes shown after their reference, without their raw IDs (#92)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-notes-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, footnotes: list[tuple[str, str]], endnotes: list[tuple[str, str]] | None = None,
+                **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        noted_docx(self.path, body, footnotes, endnotes, **options)
+        result = extract(self.path)
+        self.assertNotIn("[^footnote-", result.prose)
+        self.assertNotIn("[^endnote-", result.prose)
+        dumped = json.dumps(result.metadata, ensure_ascii=False)
+        self.assertNotIn("[^footnote-", dumped)
+        self.assertNotIn("[^endnote-", dumped)
+        return result.prose, result.metadata
+
+    def test_each_note_follows_the_paragraph_of_its_reference(self) -> None:
+        prose, meta = self.extract(claim("First claim.", "1") + claim("Second claim.", "2") + paragraph("Last."),
+                                   [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        self.assertEqual(prose, "First claim.[^footnote]\n\n[Footnote]\n\nSmith 2020.\n\n[/Footnote]\n\n"
+                                "Second claim.[^footnote]\n\n[Footnote]\n\nJones 2021.\n\n[/Footnote]\n\nLast.\n")
+        self.assertNotIn(MISSING_NOTE_NOTE, meta["warnings"])
+        self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_several_references_in_one_paragraph_give_blocks_in_reference_order(self) -> None:
+        body = f"<w:p>{run('Both')}{note_ref('2')}{run(' claims.')}{note_ref('1')}</w:p>"
+        prose, _ = self.extract(body, [("1", "Part order first."), ("2", "Referenced first.")])
+        self.assertEqual(prose, "Both[^footnote] claims.[^footnote]\n\n[Footnote]\n\nReferenced first.\n\n[/Footnote]"
+                                "\n\n[Footnote]\n\nPart order first.\n\n[/Footnote]\n")
+
+    def test_endnotes_render_as_endnote_blocks(self) -> None:
+        body = claim("Footnoted.", "1") + claim("Endnoted.", "1", kind="endnote")
+        prose, _ = self.extract(body, [("1", "A footnote.")], [("1", "An endnote.")])
+        self.assertEqual(prose, "Footnoted.[^footnote]\n\n[Footnote]\n\nA footnote.\n\n[/Footnote]\n\n"
+                                "Endnoted.[^endnote]\n\n[Endnote]\n\nAn endnote.\n\n[/Endnote]\n")
+
+    def test_a_note_in_a_table_cell_or_text_box_stays_inside_it(self) -> None:
+        body = ("<w:tbl><w:tr><w:tc>" + claim("In a cell.", "1") + paragraph("Cell end.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Anchor.", modern_text_box(claim("In a box.", "2"))))
+        prose, _ = self.extract(body, [("1", "Cell note."), ("2", "Box note.")])
+        self.assertIn("[Cell]\n\nIn a cell.[^footnote]\n\n[Footnote]\n\nCell note.\n\n[/Footnote]\n\nCell end.\n\n[/Row]",
+                      prose)
+        self.assertIn("[Text box]\n\nIn a box.[^footnote]\n\n[Footnote]\n\nBox note.\n\n[/Footnote]\n\n[/Text box]", prose)
+
+    def test_renumbered_notes_keep_their_companions(self) -> None:
+        # LibreOffice renumbers Word's separators -1/0 and notes 1, 2 to 0/1 and 2, 3 on save.
+        from pilcrow.extract import extract
+
+        def outputs(first: int) -> dict[str, bytes]:
+            ids = [str(first + 2), str(first + 3)]
+            body = (f'<w:p>{start("1")}{run("First claim.")}{note_ref(ids[0])}{end("1")}</w:p>'
+                    + claim("Second claim.", ids[1]) + claim("End.", ids[0], kind="endnote"))
+            noted_docx(self.path, body, [(ids[0], "Smith 2020."), (ids[1], "Jones 2021.")],
+                       [(ids[0], "An endnote.")], first=first,
+                       extra={"word/comments.xml": comments_part({"1": "Check."})}, relationships=COMMENTS_REL)
+            return extract(self.path).outputs()
+
+        word, libreoffice = outputs(-1), outputs(0)
+        self.assertEqual(word, libreoffice)
+        meta = json.loads(word[".meta.json"])
+        self.assertEqual([e.get("anchor") for e in meta["review"] if e["kind"] == "comment"], ["First claim.[^footnote]"])
+
+    def test_editing_a_note_changes_only_its_block(self) -> None:
+        body = claim("First.", "1") + claim("Second.", "2")
+        before, _ = self.extract(body, [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        after, _ = self.extract(body, [("1", "Smith 2020."), ("2", "Jones 2022.")])
+        self.assertEqual(after, before.replace("Jones 2021.", "Jones 2022."))
+
+    def test_an_empty_note_reads_empty(self) -> None:
+        prose, _ = self.extract(claim("Claim.", "1"), [("1", "")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\n(empty)\n\n[/Footnote]\n")
+
+    def test_a_deleted_reference_shows_neither_marker_nor_block(self) -> None:
+        for kind in ("del", "moveFrom"):
+            with self.subTest(kind=kind):
+                body = (f'<w:p>{run("Kept.")}<w:{kind} w:id="9" w:author="Ada">{note_ref("1")}</w:{kind}></w:p>'
+                        + f'<w:{kind} w:id="10" w:author="Ada">{claim("Gone.", "2")}</w:{kind}>' + paragraph("After."))
+                prose, meta = self.extract(body, [("1", "Deleted note."), ("2", "Deleted with its paragraph.")])
+                self.assertEqual(prose, "Kept.\n\nAfter.\n")
+                self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+                self.assertNotIn(MISSING_NOTE_NOTE, meta["warnings"])
+
+    def test_a_reference_without_a_note_keeps_its_marker_and_warns_once(self) -> None:
+        prose, meta = self.extract(claim("One.", "7") + claim("Two.", "8", kind="endnote"), [("1", "Unused.")],
+                                   [("1", "Also unused.")])
+        self.assertTrue(prose.startswith("One.[^footnote]\n\nTwo.[^endnote]\n\n## Unreferenced notes"), prose)
+        self.assertEqual(meta["warnings"].count(MISSING_NOTE_NOTE), 1)
+
+    def test_a_note_no_reference_uses_is_listed_at_the_end(self) -> None:
+        body = claim("Claim.", "2") + "<w:sectPr/>"
+        prose, meta = self.extract(body, [("1", "Orphan footnote."), ("2", "Used."), ("3", "Another orphan.")],
+                                   [("1", "Orphan endnote.")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\nUsed.\n\n[/Footnote]\n\n## Unreferenced notes\n\n"
+                                "[Footnote]\n\nOrphan footnote.\n\n[/Footnote]\n\n[Footnote]\n\nAnother orphan.\n\n"
+                                "[/Footnote]\n\n[Endnote]\n\nOrphan endnote.\n\n[/Endnote]\n")
+        self.assertIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_second_reference_to_a_shown_note_is_a_marker_only(self) -> None:
+        prose, meta = self.extract(claim("Once.", "1") + claim("Twice.", "1"), [("1", "Shown once.")])
+        self.assertEqual(prose, "Once.[^footnote]\n\n[Footnote]\n\nShown once.\n\n[/Footnote]\n\nTwice.[^footnote]\n")
+        self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_note_with_a_duplicate_id_is_unreferenced(self) -> None:
+        prose, meta = self.extract(claim("Claim.", "1"), [("1", "First of the ID."), ("1", "Second of the ID.")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\nFirst of the ID.\n\n[/Footnote]\n\n"
+                                "## Unreferenced notes\n\n[Footnote]\n\nSecond of the ID.\n\n[/Footnote]\n")
+        self.assertIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_reference_inside_a_note_is_a_marker_only(self) -> None:
+        # Word never writes one; the note it names is then shown at the end, not nested.
+        nested = f'<w:footnote w:id="1">{claim("Outer note.", "2")}</w:footnote>'
+        make_docx(self.path, claim("Claim.", "1"), relationships=rel("footnotes", "footnotes", "footnotes.xml"),
+                  extra={"word/footnotes.xml": notes_part(nested, note("2", "Inner note."))})
+        from pilcrow.extract import extract
+
+        self.assertEqual(extract(self.path).prose,
+                         "Claim.[^footnote]\n\n[Footnote]\n\nOuter note.[^footnote]\n\n[/Footnote]\n\n"
+                         "## Unreferenced notes\n\n[Footnote]\n\nInner note.\n\n[/Footnote]\n")
+
+    def test_documents_without_note_references_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #92: headings, a list, a table, a comment,
+        # tracked text, a text box, an equation, a header, and a footnotes part with separators
+        # only, which Word writes into every document.
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Head")}</w:hdr>'
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented text.")}{end("1")}</w:p>'
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.")))
+                + equation("y") + paragraph("After math.")
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/header1.xml": header,
+                 "word/footnotes.xml": notes_part(),
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(self.path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL
+                  + rel("headerRef", "header", "header1.xml") + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "0c73bd678814435e6119e4528ff77cc9b291c518c472901abb0454cc968b745f",
+            ".meta.json": "301c6d21cff97d61d6ded596308b57ac964ef51c5a6220ce17e8177fcac9fdce",
         })
 
 
