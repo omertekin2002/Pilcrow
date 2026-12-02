@@ -4793,6 +4793,8 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
             "beside a deletion": f"<w:tc><w:p>{deleted('B')}{run('Untracked.')}</w:p></w:tc>",
             "an insertion": f'<w:tc><w:p><w:ins w:id="85" w:author="Ada">{run("New.")}</w:ins></w:p></w:tc>',
             "a symbol": '<w:tc><w:p><w:r><w:sym w:font="Symbol" w:char="F061"/></w:r></w:p></w:tc>',
+            "a non-breaking hyphen": "<w:tc><w:p><w:r><w:noBreakHyphen/></w:r></w:p></w:tc>",
+            "a soft hyphen": "<w:tc><w:p><w:r><w:softHyphen/></w:r></w:p></w:tc>",
         }
         for case, cells in rows.items():
             with self.subTest(case=case):

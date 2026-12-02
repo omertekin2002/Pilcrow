@@ -1752,7 +1752,7 @@ class Reader:
                     self.skip_markers(child)
                 visible = self.deleted_content(branch) if branch is not None else True
                 continue
-            elif tag in EQUATIONS or local in {"sym", "drawing", "pict", "object", "altChunk"}:
+            elif tag in EQUATIONS or local in {"sym", "noBreakHyphen", "softHyphen", "drawing", "pict", "object", "altChunk"}:
                 visible = True
             visible = self.deleted_content(child) or visible
         return visible
