@@ -119,6 +119,13 @@ VOLATILE_FIELDS = frozenset("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE N
 VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
                        "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
                        "their values are not compared.")
+# Caption numbers: Word renumbers every later SEQ field as soon as a caption is inserted, so
+# prose shows [SEQ] in place of their result, unless the field is locked or resets its number
+# with \r (Word does not renumber those). SEQ with \h shows nothing, as in Word.
+SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
+                  "caption is inserted; their values are not compared.")
+# A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
+FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
 MIB = 1024 * 1024
@@ -229,9 +236,19 @@ def field_command(instruction: str) -> str:
     return normalize(instruction).split(" ", 1)[0]
 
 
-def volatile_token(instruction: str) -> str | None:
-    """The prose token shown in place of a volatile field's result, such as [PAGE], else None."""
+def volatile_token(instruction: str, locked: bool = False) -> str | None:
+    """The prose token shown in place of a volatile field's result, such as [PAGE], else None.
+
+    A SEQ field gives [SEQ], or "" (nothing shown, as in Word) with an unquoted \\h switch;
+    otherwise a locked SEQ field or one with a \\r reset keeps its saved result (None), because
+    Word does not renumber it.
+    """
     command = field_command(instruction).upper()
+    if command == "SEQ":
+        switches = {word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
+        if "\\h" in switches:
+            return ""
+        return None if locked or any(re.fullmatch(r"\\r[0-9]*", switch) for switch in switches) else "[SEQ]"
     return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
@@ -625,6 +642,8 @@ class OpenField:
     code: bool = True
     # A volatile field past its separate: its result is hidden behind its token.
     volatile: bool = False
+    # Locked against updates (w:fldLock on its begin), so a SEQ field keeps its saved result.
+    locked: bool = False
 
 
 class DocumentError(ValueError):
@@ -792,7 +811,7 @@ class Reader:
         # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
         # nested-code state without mutating self.field_stack.
         fields = [OpenField([], None, self.hidden_simple > 0, code=False, volatile=self.volatile_simple > 0),
-                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile)
+                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile, field.locked)
                     for field in self.field_stack[self.field_base:])]
         return normalize(self.raw_pieces(node, fields))
 
@@ -811,11 +830,11 @@ class Reader:
         if node.tag == w("fldChar"):
             kind = attr(node, "fldCharType")
             if kind == "begin":
-                fields.append(OpenField([], None, in_code))
+                fields.append(OpenField([], None, in_code, locked=on_off(attr(node, "fldLock"))))
             elif kind == "separate" and len(fields) > 1 and fields[-1].code:
                 field = fields[-1]
                 field.code = False
-                if (token := volatile_token("".join(field.instruction))) is not None:
+                if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     field.volatile = True
                     return "" if hiding or field.hidden else token
             elif kind == "end" and len(fields) > 1:
@@ -825,7 +844,8 @@ class Reader:
             if len(fields) > 1 and fields[-1].code:
                 fields[-1].instruction.append(node.text or "")
             return ""
-        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"))) is not None:
+        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"),
+                                                                    on_off(attr(node, "fldLock")))) is not None:
             return "" if hiding or in_code else token
         if hiding and node.tag in {w("sym"), w("ruby"), *SPACES}:
             return ""
@@ -1384,12 +1404,13 @@ class Reader:
             if kind == "begin":
                 data = node.find("w:ffData", NS)
                 form = None if data is None else self.form_field(data)
-                self.field_stack.append(OpenField([], form, self.in_field_code()))
+                self.field_stack.append(OpenField([], form, self.in_field_code(),
+                                                  locked=on_off(attr(node, "fldLock"))))
                 state = self.form_state(form)
             elif kind == "separate" and self.field_stack:
                 field = self.field_stack[-1]
                 field.code = False
-                if (token := volatile_token("".join(field.instruction))) is not None:
+                if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     # The token stands for the result, which is hidden up to the field's end.
                     state = self.volatile(token)
                     field.hidden = field.volatile = True
@@ -1406,7 +1427,7 @@ class Reader:
         if tag == w("fldSimple"):
             self.record_field(attr(node, "instr"))
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
-            token = volatile_token(attr(node, "instr"))
+            token = volatile_token(attr(node, "instr"), on_off(attr(node, "fldLock")))
             if self.in_field_code() or token is not None:
                 shown = "" if token is None or self.in_field_code() else self.volatile(token)
                 volatile = int(token is not None)
@@ -1455,9 +1476,13 @@ class Reader:
         return "".join(self.inline(child) for child in node)
 
     def volatile(self, token: str) -> str:
-        """Prose for a volatile field's result: its token, with the coverage note when it shows."""
+        """Prose for a volatile field's result: its token, with the coverage note when it shows.
+
+        An empty token (a SEQ field with \\h) shows nothing and adds no note."""
+        if not token:
+            return ""
         if not self.hiding() and not self.unselected:
-            self.warn(VOLATILE_FIELD_NOTE)
+            self.warn(SEQ_FIELD_NOTE if token == "[SEQ]" else VOLATILE_FIELD_NOTE)
         return self.emit(token)
 
     def note_reference(self, node: Element) -> str:

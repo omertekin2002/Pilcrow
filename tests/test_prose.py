@@ -73,7 +73,8 @@ def reference_sentences(text: str) -> list[str]:
                           or (re.fullmatch(r"approx|ca|chap|ch|secs?|arts?|paras?|fn|nos|"
                                            r"jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec",
                                            token[1], re.IGNORECASE)
-                              and re.match(r"\d", suffix))):
+                              # Issue #100: a [SEQ] caption number joins like a digit.
+                              and re.match(r"\d|\[SEQ\]", suffix))):
                 continue
             result.append(line[start: end].strip())
             start = end
@@ -120,6 +121,13 @@ EXPECTED = {
     "Done in Dec. 2. And May. 3 more.": ["Done in Dec. 2.", "And May.", "3 more."],
     "The unit is \u212a. Next.": ["The unit is \u212a.", "Next."],
     **{text: [text] for text in JOINED},
+    # Issue #100: a caption number from a SEQ field reads [SEQ] and joins like the digits it stands for.
+    "See Ch. [SEQ] and Sec. [SEQ] for nos. [SEQ] and 4.": ["See Ch. [SEQ] and Sec. [SEQ] for nos. [SEQ] and 4."],
+    "Figure [SEQ]: Results. As Figure 4 shows, the rate rises.": ["Figure [SEQ]: Results.",
+                                                                  "As Figure 4 shows, the rate rises."],
+    "Fig. [SEQ]: Setup. Table [SEQ]. Next.": ["Fig. [SEQ]: Setup.", "Table [SEQ].", "Next."],
+    # Only [SEQ]: other field tokens and brackets still end a sentence after a number abbreviation.
+    "It is approx. [PAGE] pages. See Ch. [1] next.": ["It is approx.", "[PAGE] pages.", "See Ch.", "[1] next."],
 }
 
 # CORPUS entries whose output issue #54 changes; every other entry is unchanged.
@@ -194,7 +202,7 @@ FRAGMENTS = [
     "Ω", "Жук", "日本", "snake_case", "a.b", "...", "", "“", "”", "‘", "’", "\"", "'", "(", ")",
     "[", "]", "[1]", "cf", "Cf", "VIZ", "approx", "ca", "Ch", "chap", "Sec", "secs", "Art",
     "arts", "para", "Paras", "fn", "nos", "Jan", "sept", "Sep", "DEC", "May", "Inc", "Ph.D",
-    "5", "2020", "3.2", "élan", "in", "ß",
+    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]",
 ]
 PUNCTUATION = ["", "", ".", ".", ".", "!", "?", "...", "?!", ".”", ".’", '."', ".'", ".)", ".]",
                "!)", "?”", ".”)", ","]

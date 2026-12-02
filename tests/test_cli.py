@@ -403,6 +403,26 @@ def volatile_docx(path: Path, date: str = "1 December 2026", ref_page: str = "3"
     make_docx(path, body, extra={"word/footer1.xml": footer}, relationships=rel("footerRef", "footer", "footer1.xml"))
 
 
+def caption_docx(path: Path, titles: list[str], ref: str = "3", *, numbers: list[str] | None = None,
+                 identifier: str = "Figure") -> None:
+    """The #100 reproduction: one caption Figure { SEQ Figure \\* ARABIC }: <title>. per title, with
+    cached results ``numbers`` (1, 2, … by default), then As { REF _Ref9 \\h } shows, … whose
+    cached result is Figure ``ref``."""
+    numbers = numbers or [str(index) for index in range(1, len(titles) + 1)]
+    seq, cross_reference = code(f" SEQ {identifier} \\* ARABIC "), code(r" REF _Ref9 \h ")
+    body = "".join("<w:p>" + run("Figure ") + complex_field(seq, run(number)) + run(f": {title}.") + "</w:p>"
+                   for title, number in zip(titles, numbers, strict=True))
+    body += ("<w:p>" + run("As ") + complex_field(cross_reference, run(f"Figure {ref}"))
+             + run(" shows, the rate rises.") + "</w:p>")
+    make_docx(path, body)
+
+
+def locked_field(parts: str, result: str, lock: str = "1") -> str:
+    """A complex field locked against updates (w:fldLock on its begin)."""
+    return (f'<w:r><w:fldChar w:fldCharType="begin" w:fldLock="{lock}"/></w:r>' + parts + field_char("separate")
+            + result + field_char("end"))
+
+
 HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
                       "that uses them, each part once, without part names; first-page and even-page ones Word "
                       "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
@@ -412,6 +432,8 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
                        "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
+SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
+                  "caption is inserted; their values are not compared.")
 
 
 def make_docx(
@@ -4962,14 +4984,15 @@ class VolatileFieldTests(unittest.TestCase):
 
     def test_non_volatile_results_still_render(self) -> None:
         body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
-                "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                "<w:p>" + run("Note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("3")) + "</w:p>"
                 '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
                 "</w:fldSimple></w:p>"
                 "<w:p>" + complex_field(code(" CREATEDATE "), run("1 May 2020")) + "</w:p>"
                 "<w:p>" + complex_field(code(" FILENAME "), run("essay.docx")) + "</w:p>")
         prose, meta = self.extract(body)
-        self.assertEqual(prose, "See section 2\n\nFigure 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
+        self.assertEqual(prose, "See section 2\n\nNote 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
         self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
 
     def test_a_tocs_entries_render_and_only_its_page_numbers_are_tokens(self) -> None:
         entries = "".join(
@@ -5066,14 +5089,16 @@ class VolatileFieldTests(unittest.TestCase):
         self.assertEqual(comment["text"], "Seen on [DATE]")
 
     def test_documents_without_volatile_fields_keep_their_companions(self) -> None:
-        # Pinned from the companions Pilcrow wrote before #96: REF, SEQ, a citation, a TOC
-        # whose entries carry no page numbers, a hyperlink field, a comment over a field and
-        # tracked changes around one.
+        # Pinned from the companions Pilcrow wrote before #96: REF, NOTEREF, a locked SEQ and one
+        # with a \\r reset (pinned from v0.1.11, before #100), a citation, a TOC whose entries carry
+        # no page numbers, a hyperlink field, a comment over a field and tracked changes around one.
         toc = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \n ') + field_char("separate")
                + run("Introduction") + "</w:p><w:p>" + run("Method") + field_char("end") + "</w:p>")
         link = complex_field(code(' HYPERLINK "https://example.invalid" '), run("site"))
         body = ("<w:p>" + start("1") + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + end("1")
-                + "</w:p><w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                + "</w:p><w:p>" + run("Figure ") + locked_field(code(r" SEQ Figure \* ARABIC "), run("3"))
+                + run(" and ") + complex_field(code(r" SEQ Table \r 5 "), run("5"))
+                + run(", note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("2")) + "</w:p>"
                 '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
                 "</w:fldSimple></w:p>" + toc + "<w:p>" + link + "</w:p>"
                 '<w:p><w:ins w:id="5" w:author="Ada">' + complex_field(code(" CREATEDATE "), run("1 May 2020"))
@@ -5081,8 +5106,153 @@ class VolatileFieldTests(unittest.TestCase):
         make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
                   relationships=COMMENTS_REL)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "9b2e69c63b6f49d3eeb1c31194531034d4ddffe6c4fbe22d6e5b4e923ffaad4b",
-            ".meta.json": "0a4f0875f4c6b24768131dba000c83a26e995197289e3500476a6b8b7a0ce5bc",
+            ".prose.md": "54a90da6834f165dab50cd3e24738ec564878dd9a411347f453f2f047ebfb109",
+            ".meta.json": "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2",
+        })
+
+
+class SeqFieldTests(unittest.TestCase):
+    """Caption numbers from SEQ fields read as [SEQ] (#100), because Word renumbers every later
+    caption as soon as one is inserted; REF and NOTEREF keep their saved text."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-seq-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "thesis.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        result = extract(self.path)
+        self.assertEqual(result.prose, "Figure [SEQ]: Setup.\n\nFigure [SEQ]: Method.\n\nFigure [SEQ]: Results.\n\n"
+                                       "As Figure 3 shows, the rate rises.\n")
+        self.assertIn(SEQ_FIELD_NOTE, result.metadata["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        # Field metadata records instructions, not results, so it is what it was before #100.
+        self.assertEqual(result.metadata["fields"], [field_entry(r"SEQ Figure \* ARABIC")] * 3
+                         + [field_entry(r"REF _Ref9 \h")])
+
+    def test_renumbered_captions_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        before = extract(self.path).outputs()
+        for numbers in (["2", "3", "4"], ["1", "1", "1"], ["", "", ""]):
+            caption_docx(self.path, ["Setup", "Method", "Results"], numbers=numbers)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_simple_seq_fields_and_any_case_read_as_the_token(self) -> None:
+        body = (f'<w:p>{run("Table ")}<w:fldSimple w:instr=" SEQ Table \\* ARABIC "><w:r><w:t>2</w:t></w:r>'
+                f'</w:fldSimple>{run(": Data.")}</w:p>'
+                f'<w:p>{run("Figure ")}{complex_field(code(" seq Figure "), run("7"))}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Table [SEQ]: Data.\n\nFigure [SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["SEQ", "seq"])
+
+    def test_a_hidden_seq_shows_nothing_and_adds_no_note(self) -> None:
+        simple = '<w:fldSimple w:instr=" SEQ Chapter \\H "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        reset, hidden = code(r" SEQ Figure \r 1 \h "), code(r" SEQ Figure \h ")
+        body = ("<w:p>" + run("Intro") + complex_field(reset, run("1")) + "</w:p>"
+                "<w:p>" + run("Next") + complex_field(hidden, run("1")) + simple + run(" end") + "</w:p>")
+        prose, meta = self.extract(body)
+        # \h hides the result even with a \r reset, which would otherwise keep the saved text.
+        self.assertEqual(prose, "Intro\n\nNext end\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual(len(meta["fields"]), 3)
+
+    def test_a_quoted_switch_does_not_hide_or_reset(self) -> None:
+        body = ("<w:p>" + complex_field(code(r' SEQ "My \h list" \* ARABIC '), run("1")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' SEQ Figure \* "\r 5" '), run("2")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' SEQ "Quoted \" \h" '), run("3")) + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "[SEQ]\n\n[SEQ]\n\n[SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_locked_and_reset_seq_fields_keep_their_saved_text(self) -> None:
+        locked_simple = '<w:fldSimple w:instr=" SEQ Table " w:fldLock="true"><w:r><w:t>4</w:t></w:r></w:fldSimple>'
+        body = (f'<w:p>{run("Figure ")}{locked_field(code(" SEQ Figure "), run("3"))}</w:p>'
+                f'<w:p>{run("Table ")}{locked_simple}</w:p>'
+                + "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \r 5 "), run("5")) + "</w:p>"
+                f'<w:p>{run("Figure ")}<w:fldSimple w:instr=" SEQ Figure \\R5 "><w:r><w:t>5</w:t></w:r></w:fldSimple></w:p>'
+                # Unlocked by an explicit false, so it is renumbered like any other.
+                f'<w:p>{run("Figure ")}{locked_field(code(" SEQ Figure "), run("6"), lock="0")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Figure 3\n\nTable 4\n\nFigure 5\n\nFigure 5\n\nFigure [SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_a_lock_does_not_change_other_volatile_fields(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{locked_field(code(" PAGE "), run("2"))}</w:p>')
+        self.assertEqual(prose, "Page [PAGE]\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_a_seq_nested_in_a_code_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" SEQ Figure "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(" SEQ Figure \\c "), run("2")) + code(' > 1 "many" "one" '),
+                               run("many"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Figures: ")}{nested}</w:p><w:p>{simple_nested}</w:p>')
+        self.assertEqual(prose, "Figures: many\n\nb\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            seq = complex_field(code(" SEQ Figure "), run(number))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Figure ")}{seq}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" SEQ Table "><w:r><w:t>{number}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> SEQ Figure </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" SEQ Figure "), deleted("1", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number)}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Figure ")}{seq}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Table ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Figure ")}{refreshed}</w:p>')
+
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Figure ")}'
+                    f'{complex_field(code(" SEQ Figure "), run("9"))}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Figure [SEQ]\n\nFigure [SEQ]\n\nTable [SEQ]\n\nOld gone\n\nFigure [SEQ]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Figure [SEQ]", "Compare Figure [SEQ]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Figure [SEQ]"), ("ins", "[SEQ]"), ("del", "[SEQ]"), ("del", ""), ("ins", "")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_ref_and_noteref_keep_their_saved_text(self) -> None:
+        ref, noteref = code(r" REF _Ref9 \h "), code(r" NOTEREF _Ref2 \h ")
+        body = (f'<w:p>{run("As ")}{complex_field(ref, run("Figure 3"))}{run(" shows.")}</w:p>'
+                f'<w:p>{run("See note ")}{complex_field(noteref, run("4"))}{run(".")}</w:p>'
+                f'<w:p>{run("See ")}<w:fldSimple w:instr=" REF _Ref9 \\h "><w:r><w:t>Figure 3</w:t></w:r></w:fldSimple></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "As Figure 3 shows.\n\nSee note 4.\n\nSee Figure 3\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_documents_with_only_volatile_fields_keep_their_companions(self) -> None:
+        # Pinned from v0.1.11 (before #100): PAGE, DATE, NUMPAGES and PAGEREF only, so the
+        # [PAGE] note and prose are unchanged.
+        volatile_docx(self.path)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "435a4dcf42176543771cd998d61db314c23e30c24505075b642d7d8e860266b7",
+            ".meta.json": "8eb3bd09da969fabb2aba669a5f415eea119b9d0de2acaa94adc1e2721b65095",
         })
 
 
