@@ -43,6 +43,7 @@ try:
         level,
         list_item,
         make_docx,
+        marked,
         num,
         numbering,
         object_parts,
@@ -87,6 +88,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         level,
         list_item,
         make_docx,
+        marked,
         num,
         numbering,
         object_parts,
@@ -755,6 +757,16 @@ class ReviewTests(unittest.TestCase):
         make_docx(self.new, f"<w:p>{run('Read ')}{ruby('漢字', 'かんし')}{run(' here.')}</w:p>")
         report = self.review()
         self.assertIn("\n-Read 漢字(かんじ) here.\n+Read 漢字(かんし) here.\n", report)
+
+    def test_a_tracked_paragraph_join_shows_in_the_prose_diff(self) -> None:
+        # Both documents also hold a tracked new paragraph, so before #90 their companions were
+        # byte-identical and the join was a silent edit.
+        tail = marked("A tracked new paragraph.", "ins")
+        make_docx(self.old, paragraph("The first half ends here") + paragraph("and the second half follows.") + tail)
+        make_docx(self.new, marked("The first half ends here") + paragraph("and the second half follows.") + tail)
+        report = self.review()
+        self.assertIn("\n-The first half ends here\n-\n-and the second half follows.\n"
+                      "+The first half ends hereand the second half follows.\n", report)
 
     def test_a_save_that_renumbers_chart_axes_is_no_change(self) -> None:
         # LibreOffice gives every c:axId and c:crossAx a new random value on each save (#77).

@@ -129,6 +129,14 @@ def w(name: str) -> str:
 
 
 COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("commentReference")})
+# Tracked changes to a paragraph mark, in its run properties (w:pPr/w:rPr): a deleted mark
+# joins the paragraph to the next one, an inserted mark starts a new paragraph.
+DELETED_MARKS = frozenset({w("del"), w("moveFrom")})
+INSERTED_MARKS = frozenset({w("ins"), w("moveTo")})
+# Block-level markers with no text, which a paragraph joins over to the next paragraph.
+JOIN_TRANSPARENT = COMMENT_MARKERS | frozenset(map(w, (
+    "bookmarkStart bookmarkEnd permStart permEnd proofErr "
+    "moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd").split()))
 # Marks rendered as one space: tabs (w:ptab is the positional tab of Word's header and footer
 # layouts) and line breaks.
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
@@ -460,6 +468,42 @@ def number_id(value: str) -> str:
     """One spelling per numbering ID, so "1", "+1" and "01" name the same definition."""
     number = decimal(value)
     return value if number is None else str(number)
+
+
+def mark_revisions(paragraph: Element) -> list[Element]:
+    """The tracked changes to a paragraph's mark (w:ins, w:del, w:moveFrom, w:moveTo in w:pPr/w:rPr)."""
+    marks = paragraph.find("w:pPr/w:rPr", NS)
+    return [] if marks is None else [mark for mark in marks if mark.tag in DELETED_MARKS | INSERTED_MARKS]
+
+
+def joined_paragraph(children: list[Element], index: int) -> int | None:
+    """Where Word's accepted view joins ``children[index]``: the index of the next paragraph in
+    the same container when this one is a paragraph whose mark is a tracked deletion, else None.
+
+    Only markers without text (comment ranges, bookmarks, proofing marks) may sit between
+    them; anything else (a table, a content control, a block-level tracked change, an
+    equation, or the container's end) ends the chain, so a join never crosses a container.
+    """
+    if children[index].tag != w("p") or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index])):
+        return None
+    for following in range(index + 1, len(children)):
+        tag = children[following].tag
+        if tag == w("p"):
+            return following
+        if tag not in JOIN_TRANSPARENT:
+            return None
+    return None
+
+
+def represented_marks(container: Element) -> Iterator[Element]:
+    """The paragraph-mark changes among ``container``'s paragraphs that prose applies: every
+    inserted mark, which starts a paragraph as prose does, and each deleted mark that joins
+    its paragraph to the next."""
+    children = list(container)
+    for index, child in enumerate(children):
+        if child.tag == w("p"):
+            joined = joined_paragraph(children, index) is not None
+            yield from (mark for mark in mark_revisions(child) if joined or mark.tag in INSERTED_MARKS)
 
 
 # An image's (alt text, alt title), each whitespace-normalised and "" when absent.
@@ -1382,11 +1426,27 @@ class Reader:
             style_id = attr(based, "val") if based is not None else ""
         return properties, attr(style, "val") if style is not None else ""
 
-    def paragraph(self, node: Element) -> str:
-        text, boxes = self.anchor_boxes(node)
-        self.emit("", " ")  # a paragraph boundary is a space in comment anchors
+    def paragraph(self, nodes: list[Element]) -> str:
+        """One paragraph as Word's accepted view shows it.
+
+        ``nodes`` is a w:p, or a chain of them whose marks but the last's are tracked
+        deletions (see joined_paragraph), with any markers between them. A chain reads as
+        one paragraph: its text joined with nothing in between, as Word joins it, then the
+        blocks each paragraph anchors, in order. The last paragraph keeps its mark, so its
+        properties decide the heading or list rendering.
+        """
+        texts: list[str] = []
+        boxes: list[Element | str] = []
+        for node in nodes:
+            if node.tag == w("p"):
+                text, anchored = self.anchor_boxes(node)
+                texts.append(text)
+                boxes.extend(anchored)
+            elif node.tag in COMMENT_MARKERS:
+                self.comment_marker(node)
+        self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.
-        own = self.paragraph_text(node, text)
+        own = self.paragraph_text(nodes[-1], "".join(texts))
         return "\n\n".join(part for part in (own, *(self.anchored_block(box) for box in boxes)) if part)
 
     def paragraph_text(self, node: Element, text: str) -> str:
@@ -1521,9 +1581,16 @@ class Reader:
 
     def blocks(self, node: Element) -> str:
         parts = []
-        for child in node:
+        children = list(node)
+        index = 0
+        while index < len(children):
+            first, child = index, children[index]
+            # A paragraph whose mark is a tracked deletion runs on into the next one.
+            while (joined := joined_paragraph(children, index)) is not None:
+                index = joined
+            index += 1
             if child.tag == w("p"):
-                value = self.paragraph(child)
+                value = self.paragraph(children[first:index])
             elif child.tag == w("tbl"):
                 value = self.table(child)
             elif child.tag in {w("sectPr"), w("tcPr"), w("trPr"), w("tblPr"), w("tblGrid"), w("sdtPr"), w("sdtEndPr")}:
@@ -1610,8 +1677,13 @@ class Reader:
                 elif child.tag in FORM_DATA:
                     visit_form(child)
 
+        # Paragraph-mark changes prose applies (see represented_marks); found per container, so
+        # before the paragraphs holding them are visited.
+        represented: set[Element] = set()
+
         def visit(node: Element, math: bool = False) -> None:
             local = node.tag.rsplit("}", 1)[-1]
+            represented.update(represented_marks(node))
             # Math is rendered as linear text, which warns for math elements it does not know.
             math = math or node.tag in EQUATIONS
             if node.tag == w("ffData"):
@@ -1619,6 +1691,7 @@ class Reader:
                 return
             if node.tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
                 # Only the copy holding the rendered text box is read.
+                represented.update(represented_marks(branch))
                 for child in branch:
                     visit(child, math)
                 return
@@ -1633,6 +1706,7 @@ class Reader:
                 boxes = self.text_boxes(node)
                 if boxes:
                     for box in boxes:
+                        represented.update(represented_marks(box))
                         for child in box:
                             visit(child)
                     return
@@ -1644,7 +1718,9 @@ class Reader:
                     name = descendant.tag.rsplit("}", 1)[-1]
                     if name in {"vanish", "webHidden", "specVanish"}:
                         self.warn("Hidden text is included; visibility formatting is not applied.")
-                    if name.endswith("Change") or name in {"ins", "del", "cellIns", "cellDel", "cellMerge"}:
+                    if descendant in represented:
+                        continue
+                    if name.endswith("Change") or name in {"ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel", "cellMerge"}:
                         self.warn("Tracked formatting or structure changes are not fully represented; inspect the DOCX.")
                 return
             if not node.tag.startswith("{" + W + "}") and not (math and node.tag.startswith("{" + M + "}")):

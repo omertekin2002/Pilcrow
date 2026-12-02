@@ -623,6 +623,8 @@ the job summary; see [Review report in the job summary](#review-report-in-the-jo
 See [coverage, normalization, and backlog](docs/limitations.md). The prose retains
 common headings, list indentation, tables, notes, headers, and footers. Tracked
 insertions/move destinations are included and deletions/move sources omitted.
+A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
+shows it once accepted, with the last paragraph's heading or list rendering.
 List bullet/number formats are recorded in metadata, so changing them makes
 companions stale; the counters themselves are not shown in prose, and numbered
 headings are not compared.
@@ -855,6 +857,17 @@ because their prose now shows each Symbol-font character as its Unicode letter
 the generic `Unsupported Word construct sym` warning is gone. Run `pilcrow export`
 and commit the refreshed companions. The symbol's `objects` entry is unchanged,
 and documents without a `w:sym` are unaffected.
+
+Upgrading from a version that ignored tracked changes to paragraph marks:
+documents in which a reviewer joined two paragraphs with Track Changes on (a
+deleted paragraph mark) report stale companions once, because their prose now
+shows the joined paragraph as Word does when the change is accepted, with no space
+at the join and the last paragraph's heading or list rendering, and comment anchors
+across the join lose their space. Documents with tracked paragraph-mark changes
+also lose the `Tracked formatting or structure changes …` warning where the
+change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
+commit the refreshed companions. Documents without tracked paragraph-mark changes
+are unaffected.
 
 Run the generated-fixture suite:
 

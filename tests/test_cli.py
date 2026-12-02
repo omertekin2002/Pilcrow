@@ -4453,5 +4453,222 @@ class NestedFieldTests(unittest.TestCase):
         })
 
 
+TRACKED_FORMATTING = "Tracked formatting or structure changes are not fully represented; inspect the DOCX."
+
+
+def mark(kind: str = "del") -> str:
+    """A paragraph mark's run properties recording a tracked ``kind`` change to the mark."""
+    return f'<w:rPr><w:{kind} w:id="90" w:author="Ada" w:date="2026-01-01T00:00:00Z"/></w:rPr>'
+
+
+def marked(text: str, kind: str = "del", properties: str = "") -> str:
+    """A paragraph whose mark is a tracked change: del and moveFrom join it to the next paragraph,
+    ins and moveTo start it as a new paragraph."""
+    return paragraph(text, f"<w:pPr>{properties}{mark(kind)}</w:pPr>")
+
+
+class TrackedParagraphMarkTests(unittest.TestCase):
+    """Tracked changes to paragraph marks are applied in prose, as in Word's accepted view (#90)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-paragraph-marks-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_a_deleted_mark_joins_the_next_paragraph_with_no_space(self) -> None:
+        for kind in ("del", "moveFrom"):
+            with self.subTest(kind=kind):
+                prose, meta = self.extract(marked("The first half ends here", kind)
+                                           + paragraph("and the second half follows."))
+                self.assertEqual(prose, "The first half ends hereand the second half follows.\n")
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+                # Paragraph-mark changes add no review entries.
+                self.assertFalse(meta.get("review"), meta)
+
+    def test_a_chain_of_deleted_marks_is_one_paragraph(self) -> None:
+        body = marked("One, ") + marked("two, ", "moveFrom") + paragraph("three.") + paragraph("Four.")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "One, two, three.\n\nFour.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_markers_between_the_paragraphs_do_not_stop_the_join(self) -> None:
+        body = marked("Joined ") + '<w:bookmarkStart w:id="0" w:name="here"/><w:proofErr w:type="spellStart"/>' \
+            + paragraph("text.")
+        self.assertEqual(self.extract(body)[0], "Joined text.\n")
+
+    def test_a_deleted_heading_reads_as_the_body_paragraph_it_joins(self) -> None:
+        heading = ('<w:p><w:pPr><w:pStyle w:val="Heading1"/>' + mark() + '</w:pPr>'
+                   '<w:del w:id="91" w:author="Ada"><w:r><w:delText>Old heading</w:delText></w:r></w:del></w:p>')
+        prose, meta = self.extract(heading + paragraph("Body text."))
+        self.assertEqual(prose, "Body text.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # The joined paragraph takes the last paragraph's rendering, heading or not.
+        prose, _ = self.extract(marked("Lead ") + paragraph("in.", '<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'))
+        self.assertEqual(prose, "## Lead in.\n")
+
+    def test_a_joined_list_item_takes_the_last_paragraphs_list_rendering(self) -> None:
+        extra = {"word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        prose, meta = self.extract(marked("Item ", properties=numbered) + paragraph("then text."),
+                                   extra=extra, relationships=NUMBERING_REL)
+        self.assertEqual(prose, "Item then text.\n")
+        self.assertEqual(meta["lists"], [])
+        prose, meta = self.extract(marked("Text ") + list_item("then item.", "1"), extra=extra, relationships=NUMBERING_REL)
+        self.assertEqual(prose, "- Text then item.\n")
+        self.assertIn(LIST_NOTE, meta["warnings"])
+
+    def test_a_comment_anchor_has_no_space_at_a_joined_boundary(self) -> None:
+        def anchor(first: str) -> str:
+            body = first.replace("<w:r>", start("1") + "<w:r>", 1) + f'<w:p>{run("second")}{end("1")}</w:p>'
+            _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+            (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+            return str(comment["anchor"])
+
+        self.assertEqual(anchor(marked("first")), "firstsecond")
+        self.assertEqual(anchor(paragraph("first")), "first second")
+
+    def test_a_comment_range_starting_between_joined_paragraphs(self) -> None:
+        body = marked("first ") + start("1") + f'<w:p>{run("second")}{end("1")}</w:p>'
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+        self.assertEqual(prose, "first second\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "second")
+
+    def test_a_text_box_in_a_joined_paragraph_follows_the_joined_paragraph(self) -> None:
+        first = (f'<w:p><w:pPr>{mark()}</w:pPr>{run("Anchor ")}'
+                 f'<w:r>{modern_text_box(paragraph("Inside the box."))}</w:r></w:p>')
+        prose, meta = self.extract(first + paragraph("and tail.") + paragraph("Next."))
+        self.assertEqual(prose, "Anchor and tail.\n\n[Text box]\n\nInside the box.\n\n[/Text box]\n\nNext.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_paragraphs_join_inside_a_cell_and_a_text_box(self) -> None:
+        cell = f'<w:tbl><w:tr><w:tc>{marked("Cell ")}{paragraph("text.")}</w:tc></w:tr></w:tbl>'
+        prose, meta = self.extract(cell)
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        prose, meta = self.extract(anchored("Box:", modern_text_box(marked("Boxed ") + paragraph("text."))))
+        self.assertEqual(prose, "Box:\n\n[Text box]\n\nBoxed text.\n\n[/Text box]\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_mark_is_never_joined_across_a_container(self) -> None:
+        sdt = f"<w:sdt><w:sdtPr/><w:sdtContent>{paragraph('Controlled.')}</w:sdtContent></w:sdt>"
+        inserted = f'<w:ins w:id="92" w:author="Ada">{paragraph("Inserted.")}</w:ins>'
+        cases = {
+            "end of a cell": (f'<w:tbl><w:tr><w:tc>{marked("Cell.")}</w:tc><w:tc>{paragraph("Next cell.")}</w:tc>'
+                              "</w:tr></w:tbl>",
+                              "[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[Cell]\n\nNext cell.\n\n[/Row]\n\n[/Table]\n"),
+            "before a table": (marked("Before.") + f'<w:tbl><w:tr><w:tc>{paragraph("Cell.")}</w:tc></w:tr></w:tbl>',
+                               "Before.\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[/Row]\n\n[/Table]\n"),
+            "end of the story": (paragraph("First.") + marked("Last.") + "<w:sectPr/>", "First.\n\nLast.\n"),
+            "before a content control": (marked("Before.") + sdt, "Before.\n\nControlled.\n"),
+            "before a block-level insertion": (marked("Before.") + inserted, "Before.\n\nInserted.\n"),
+            "before an equation": (marked("Before.") + equation("x"), "Before.\n\n[Math: x]\n"),
+        }
+        for case, (body, expected) in cases.items():
+            for kind in ("del", "moveFrom"):
+                with self.subTest(case=case, kind=kind):
+                    prose, meta = self.extract(body.replace(mark(), mark(kind)))
+                    self.assertEqual(prose, expected)
+                    self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_inserted_marks_do_not_warn_but_formatting_changes_do(self) -> None:
+        for kind in ("ins", "moveTo"):
+            with self.subTest(kind=kind):
+                prose, meta = self.extract(paragraph("Old paragraph.") + marked("New paragraph.", kind)
+                                           + paragraph("Last."))
+                self.assertEqual(prose, "Old paragraph.\n\nNew paragraph.\n\nLast.\n")
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+                self.assertFalse(meta.get("review"), meta)
+        changes = {
+            "rPrChange": paragraph("Text.", '<w:pPr><w:rPr><w:b/><w:rPrChange w:id="93" w:author="Ada"><w:rPr/>'
+                                            "</w:rPrChange></w:rPr></w:pPr>"),
+            "pPrChange": paragraph("Text.", '<w:pPr><w:jc w:val="center"/><w:pPrChange w:id="94" w:author="Ada">'
+                                            '<w:pPr/></w:pPrChange></w:pPr>'),
+            "inserted mark with rPrChange": paragraph("Text.", '<w:pPr><w:rPr><w:ins w:id="95" w:author="Ada"/><w:b/>'
+                                                               '<w:rPrChange w:id="96" w:author="Ada"><w:rPr/>'
+                                                               "</w:rPrChange></w:rPr></w:pPr>"),
+        }
+        for case, body in changes.items():
+            with self.subTest(case=case):
+                self.assertIn(TRACKED_FORMATTING, self.extract(body + paragraph("Next."))[1]["warnings"])
+
+    def test_an_inserted_and_deleted_mark_joins(self) -> None:
+        both = paragraph("Split ", '<w:pPr><w:rPr><w:ins w:id="97" w:author="Ada"/>'
+                                   '<w:del w:id="98" w:author="Bo"/></w:rPr></w:pPr>')
+        prose, meta = self.extract(both + paragraph("and rejoined."))
+        self.assertEqual(prose, "Split and rejoined.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # Not joinable: the deletion still warns, though the insertion alone would not.
+        _, meta = self.extract(paragraph("Before.") + both)
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_paragraph_still_drops_out(self) -> None:
+        deleted = (f'<w:p><w:pPr>{mark()}</w:pPr><w:del w:id="99" w:author="Ada"><w:r><w:delText>Gone.</w:delText>'
+                   "</w:r></w:del></w:p>")
+        prose, meta = self.extract(paragraph("Kept.") + deleted + paragraph("Also kept."))
+        self.assertEqual(prose, "Kept.\n\nAlso kept.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertEqual([entry["kind"] for entry in meta["review"]], ["del"])
+
+    def test_notes_and_headers_join_within_their_own_story(self) -> None:
+        header = f'<w:hdr xmlns:w="{W}">{marked("Head ")}{paragraph("line.")}</w:hdr>'
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{marked("Note ")}{paragraph("text.")}'
+                     f'</w:footnote><w:footnote w:id="2">{marked("Last note.")}</w:footnote></w:footnotes>')
+        body = (f'<w:p>{run("Body")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/footnotes.xml": footnotes},
+                                   relationships=rel("headerRef", "header", "header1.xml")
+                                   + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertIn("[^footnote-1]:\n\nNote text.\n", prose)
+        self.assertIn("[^footnote-2]:\n\nLast note.\n", prose)
+        self.assertIn("## Header (word/header1.xml)\n\nHead line.\n", prose)
+        # The second note's mark has no paragraph to join in its own note.
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_documents_without_paragraph_mark_changes_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #90: headings, a list, a table with two
+        # paragraphs in a cell, a comment over a paragraph boundary, tracked text and a deleted
+        # block, a run and a paragraph formatting change, a text box, a content control, an
+        # equation, a footnote and a header.
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Head")}{paragraph("Second head line")}</w:hdr>'
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+                     f'{run(" A note.")}</w:p>{paragraph("More note.")}</w:footnote></w:footnotes>')
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented start")}</w:p><w:p>{run("and end.")}{end("1")}</w:p>'
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+                + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + f'<w:del w:id="7" w:author="Ada">{paragraph("Deleted block.")}</w:del>'
+                + paragraph("Bold now.", '<w:pPr><w:rPr><w:b/><w:rPrChange w:id="8" w:author="Ada"><w:rPr/>'
+                                         "</w:rPrChange></w:rPr></w:pPr>")
+                + paragraph("Centred.", '<w:pPr><w:jc w:val="center"/><w:pPrChange w:id="9" w:author="Ada">'
+                                        "<w:pPr/></w:pPrChange></w:pPr>")
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + paragraph("Cell two.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.") + paragraph("Inside two.")))
+                + f"<w:sdt><w:sdtPr/><w:sdtContent>{paragraph('Controlled.')}</w:sdtContent></w:sdt>"
+                + equation("y") + paragraph("After math.")
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        relationships = (COMMENTS_REL + NUMBERING_REL + rel("headerRef", "header", "header1.xml")
+                         + rel("footnotes", "footnotes", "footnotes.xml"))
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/header1.xml": header,
+                 "word/footnotes.xml": footnotes,
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "2b4006aa365ce5c87deb08d8a464a62cbc67f2fcc4f7006a61dfc44d1275b909",
+            ".meta.json": "9df7a5cc86711b00244e59d288f6607ca01f7eb3acfdd333bc1263d1b1799ed9",
+        })
+
+
 if __name__ == "__main__":
     unittest.main()
