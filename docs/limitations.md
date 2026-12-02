@@ -33,11 +33,15 @@ Tracked text inclusion is an **accept-insertions/omit-deletions view**, not Word
 complete Accept All Changes implementation. Paragraph-mark deletion across a
 table or other container, list/table revisions, tracked formatting, moves expressed in unusual structures, and nesting
 can differ from Word's result. These constructs are reported where detected;
-review them in Word. Deleted table rows are omitted. Comment text is plain text;
+review them in Word. Deleted table rows (`w:trPr/w:del`) are omitted from prose, and the tracked
+changes inside them are recorded in review metadata like any other; only a deleted row holding visible
+text outside a tracked deletion, which drops out of prose without a review entry, warns (tracked
+paragraph-mark changes inside a deleted row, which Word writes with it, do not). Inserted rows
+(`w:trPr/w:ins`) are shown. Comment text is plain text;
 hyperlinks/fields inside comments are not separately interpreted.
 
 Hidden text is included and triggers a visibility warning; formatting is not used
-to decide what Word would display. Unknown Word/XML constructs trigger conservative warnings; a comment's `w:annotationRef` mark is known and does not, nor do ruby (`w:ruby`, `w:rt`, `w:rubyBase`, `w:rubyPr`), positional tabs (`w:ptab`), bidirectional runs (`w:dir`, `w:bdo`), or a table row's property exceptions (`w:tblPrEx`), which hold properties only, like `w:trPr`. Extra package parts
+to decide what Word would display. Unknown Word/XML constructs trigger conservative warnings; a comment's `w:annotationRef` mark is known and does not, nor do ruby (`w:ruby`, `w:rt`, `w:rubyBase`, `w:rubyPr`), positional tabs (`w:ptab`), bidirectional runs (`w:dir`, `w:bdo`), a table row's property exceptions (`w:tblPrEx`), which hold properties only, like `w:trPr`, a tracked deletion's field code (`w:delInstrText`), which is not part of the accepted view and is not recorded in field metadata, or a tracked row insertion or deletion (`w:ins`, `w:del` in `w:trPr`); tracked row formatting (`w:trPrChange`) and tracked cell insertions, deletions and merges (`w:cellIns`, `w:cellDel`, `w:cellMerge`) still warn. Extra package parts
 are listed as unrendered; their bytes are not hashed. Media parts hashed as images
 (see below) are not listed; media nothing references still is. Some save-only parts
 (`docProps`, settings, font tables, theme) are deliberately ignored. Numbering

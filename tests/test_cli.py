@@ -4711,6 +4711,161 @@ def claim(text: str, *refs: str, kind: str = "footnote") -> str:
     return f"<w:p>{run(text)}{''.join(note_ref(r, kind) for r in refs)}</w:p>"
 
 
+TABLE_STRUCTURE = "Tracked table structure changes are only partially represented; inspect the DOCX."
+
+
+def tracked_row(kind: str, cells: str, author: str = "Rev") -> str:
+    """A table row whose w:trPr records it as a tracked ``kind`` (ins or del)."""
+    return f'<w:tr><w:trPr><w:{kind} w:id="80" w:author="{author}"/></w:trPr>{cells}</w:tr>'
+
+
+def deleted(text: str, author: str = "Rev") -> str:
+    return f'<w:del w:id="81" w:author="{author}"><w:r><w:delText>{escape(text)}</w:delText></w:r></w:del>'
+
+
+def zotero_deletion(display: str = "(Smith 2020)") -> str:
+    """A Zotero citation field deleted with Track Changes on: its code is w:delInstrText."""
+    return ('<w:del w:id="82" w:author="Rev"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            '<w:r><w:delInstrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {} </w:delInstrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            f'<w:r><w:delText>{escape(display)}</w:delText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+
+
+class TrackedRowAndFieldDeletionTests(unittest.TestCase):
+    """Tracked row insertions and deletions and tracked field deletions (#94)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-tracked-rows-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def table(self, *rows: str) -> str:
+        return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{''.join(rows)}</w:tbl>"
+
+    KEPT_ROW = "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[/Table]\n"
+
+    def test_a_deleted_rows_tracked_deletion_is_recorded(self) -> None:
+        prose, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{deleted('B')}</w:p></w:tc>")))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertEqual(meta["review"], [{"kind": "del", "author": "Rev", "text": "B", "part": "word/document.xml"}])
+        self.assertEqual(meta["fields"], [])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_deleted_rows_deleted_paragraph_marks_do_not_warn(self) -> None:
+        # As Word writes a deleted row: each cell paragraph's mark is a tracked deletion too.
+        cells = "".join(f'<w:tc><w:p><w:pPr>{mark()}</w:pPr>{deleted(text)}</w:p></w:tc>' for text in ("B", "C"))
+        prose, meta = self.extract(self.table(tracked_row("del", cells)))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertEqual([(e["kind"], e["text"]) for e in meta["review"]], [("del", "B"), ("del", "C")])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        # The same marks in a row that is not deleted still warn: they have no paragraph to join.
+        _, meta = self.extract(self.table(f"<w:tr>{cells}</w:tr>"))
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_rows_changes_are_recorded_in_document_order(self) -> None:
+        cells = (f"<w:tc><w:p>{deleted('one', 'Ada')}</w:p></w:tc>"
+                 f'<w:tc><w:p><w:moveFrom w:id="83" w:author="Bo"><w:r><w:delText>two</w:delText></w:r></w:moveFrom>'
+                 f"</w:p><w:tbl><w:tr><w:tc><w:p>{deleted('three', 'Cy')}</w:p></w:tc></w:tr></w:tbl><w:p/></w:tc>")
+        body = (f'<w:p>{run("Before.")}{deleted(" gone", "Ann")}</w:p>' + self.table(tracked_row("del", cells))
+                + f'<w:p><w:ins w:id="84" w:author="Dee">{run("After.")}</w:ins></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Before.\n\n" + self.KEPT_ROW + "\nAfter.\n")
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [
+            ("del", "Ann", "gone"), ("del", "Ada", "one"), ("moveFrom", "Bo", "two"), ("del", "Cy", "three"),
+            ("ins", "Dee", "After.")])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_row_with_text_outside_a_deletion_still_warns(self) -> None:
+        rows = {
+            "plain text": f"<w:tc>{paragraph('Untracked.')}</w:tc>",
+            "beside a deletion": f"<w:tc><w:p>{deleted('B')}{run('Untracked.')}</w:p></w:tc>",
+            "an insertion": f'<w:tc><w:p><w:ins w:id="85" w:author="Ada">{run("New.")}</w:ins></w:p></w:tc>',
+            "a symbol": '<w:tc><w:p><w:r><w:sym w:font="Symbol" w:char="F061"/></w:r></w:p></w:tc>',
+        }
+        for case, cells in rows.items():
+            with self.subTest(case=case):
+                prose, meta = self.extract(self.table(tracked_row("del", cells)))
+                self.assertEqual(prose, self.KEPT_ROW)
+                self.assertIn(TABLE_STRUCTURE, meta["warnings"])
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # The insertion inside the deleted row is still recorded, as it is anywhere else.
+        _, meta = self.extract(self.table(tracked_row("del", rows["an insertion"])))
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [("ins", "Ada", "New.")])
+        # Whitespace, empty cells and paragraph marks are not visible text.
+        _, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{run(' ')}</w:p></w:tc><w:tc><w:p/></w:tc>")))
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual(meta["review"], [])
+
+    def test_a_comment_in_a_deleted_row_keeps_its_anchor(self) -> None:
+        cells = f"<w:tc><w:p>{start('1')}{deleted('B')}{end('1')}</w:p></w:tc>"
+        _, meta = self.extract(self.table(tracked_row("del", cells)),
+                               extra={"word/comments.xml": comments_part({"1": "Why?"})}, relationships=COMMENTS_REL)
+        comments = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual([(c["text"], c["anchor"]) for c in comments], [("Why?", "")])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+
+    def test_an_inserted_row_does_not_warn(self) -> None:
+        cells = f'<w:tc><w:p><w:ins w:id="86" w:author="Rev">{run("B")}</w:ins></w:p></w:tc>'
+        prose, meta = self.extract(self.table(tracked_row("ins", cells)))
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[Row]\n\n[Cell]\n\nB\n\n"
+                                "[/Row]\n\n[/Table]\n")
+        self.assertEqual(meta["review"], [{"kind": "ins", "author": "Rev", "text": "B", "part": "word/document.xml"}])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_tracked_field_deletion_does_not_warn(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("See ")}{zotero_deletion()}{run("here.")}</w:p>')
+        self.assertEqual(prose, "See here.\n")
+        self.assertEqual(meta["fields"], [])
+        self.assertEqual(meta["review"], [{"kind": "del", "author": "Rev", "text": "(Smith 2020)",
+                                           "part": "word/document.xml"}])
+        self.assertEqual(generic_warnings(meta), [])
+        self.assertFalse([w for w in meta["warnings"] if "delInstrText" in w], meta["warnings"])
+
+    def test_row_formatting_and_cell_changes_still_warn(self) -> None:
+        changes = {
+            "trPrChange": ('<w:tr><w:trPr><w:cantSplit/><w:trPrChange w:id="87" w:author="Rev"><w:trPr/>'
+                           f"</w:trPrChange></w:trPr><w:tc>{paragraph('B')}</w:tc></w:tr>"),
+            "trPrChange in an inserted row": tracked_row("ins", f"<w:tc>{paragraph('B')}</w:tc>").replace(
+                "</w:trPr>", '<w:trPrChange w:id="88" w:author="Rev"><w:trPr/></w:trPrChange></w:trPr>'),
+        }
+        for kind in ("cellIns", "cellDel", "cellMerge"):
+            changes[kind] = (f'<w:tr><w:tc><w:tcPr><w:{kind} w:id="89" w:author="Rev"/></w:tcPr>'
+                             f"{paragraph('B')}</w:tc></w:tr>")
+        for case, row in changes.items():
+            with self.subTest(case=case):
+                self.assertIn(TRACKED_FORMATTING, self.extract(self.table(row))[1]["warnings"])
+
+    def test_documents_without_tracked_rows_or_field_deletions_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #94: tracked insertion, deletion and move,
+        # a field, and a table with row and cell properties.
+        body = (f'<w:p>{run("Kept ")}<w:ins w:id="1" w:author="Ada">{run("added")}</w:ins>{deleted(" gone", "Ben")}</w:p>'
+                + '<w:p><w:moveFrom w:id="2" w:author="Cy"><w:r><w:delText>moved</w:delText></w:r></w:moveFrom>'
+                + '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                + f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("3")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+                + '<w:tbl><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/></w:tcPr>'
+                + f'<w:p><w:del w:id="3" w:author="Dee"><w:r><w:delText>cell</w:delText></w:r></w:del>{run("Cell.")}</w:p>'
+                + "</w:tc></w:tr></w:tbl>")
+        make_docx(self.path, body)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "affcf24405c7a5e27255db51b83f5c8a52066ab600f5061a922c40062a2e55aa",
+            ".meta.json": "9ad1d6c4614d2549c70dec8cffdfee336fda075f312da74e242cf7010b2a23ff",
+        })
+
+
 class NoteTests(unittest.TestCase):
     """Footnotes and endnotes shown after their reference, without their raw IDs (#92)."""
 

@@ -514,6 +514,18 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.section(report, "Tracked changes"),
                          ['+ added tracked insertion by Ben: "Inserted words."'])
 
+    def test_a_tracked_row_deletion_is_listed(self) -> None:
+        def table(second: str) -> str:
+            return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{second}</w:tbl>"
+
+        make_docx(self.old, table(f"<w:tr><w:tc>{paragraph('B')}</w:tc></w:tr>"))
+        make_docx(self.new, table('<w:tr><w:trPr><w:del w:id="1" w:author="Rev"/></w:trPr><w:tc><w:p>'
+                                  '<w:del w:id="2" w:author="Rev"><w:r><w:delText>B</w:delText></w:r></w:del>'
+                                  "</w:p></w:tc></w:tr>"))
+        report = self.review()
+        self.assertIn("\n-[Row]\n-\n-[Cell]\n-\n-B\n", report)
+        self.assertEqual(self.section(report, "Tracked changes"), ['+ added tracked deletion by Rev: "B"'])
+
     def test_hyperlink_target_change(self) -> None:
         body = '<w:p><w:hyperlink r:id="link"><w:r><w:t>Visible label</w:t></w:r></w:hyperlink></w:p>'
         for path, target in ((self.old, "https://example.invalid/first"), (self.new, "https://example.invalid/second")):

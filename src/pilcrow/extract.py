@@ -516,6 +516,13 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     return None
 
 
+def row_marks(row: Element) -> list[Element]:
+    """A table row's tracked insertion or deletion (w:ins, w:del in w:trPr): prose shows an
+    inserted row and leaves a deleted one out, recording the tracked changes inside either."""
+    props = row.find("w:trPr", NS)
+    return [] if props is None else [mark for mark in props if mark.tag in {w("ins"), w("del")}]
+
+
 def represented_marks(container: Element) -> Iterator[Element]:
     """The paragraph-mark changes among ``container``'s paragraphs that prose applies: every
     inserted mark, which starts a paragraph as prose does, and each deleted mark that joins
@@ -1698,9 +1705,9 @@ class Reader:
         lines = ["[Table]"]
         # Explicit cells avoid Markdown pipe escaping and ambiguity for multi-paragraph cells.
         for row in self.table_items(node, "tr"):
-            if row.find("w:trPr/w:del", NS) is not None:
-                self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
-                self.skip_markers(row)
+            if any(mark.tag == w("del") for mark in row_marks(row)):
+                if self.deleted_content(row):
+                    self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
                 continue
             lines.append("[Row]")
             for cell in self.table_items(row, "tc"):
@@ -1716,9 +1723,43 @@ class Reader:
         lines.append("[/Table]")
         return "\n\n".join(lines)
 
+    def deleted_content(self, node: Element) -> bool:
+        """Read content prose leaves out, such as a deleted table row: record its tracked changes
+        as inline() does and track its comment markers and note references as skip_markers()
+        does. Return whether it holds visible content outside a tracked deletion, which drops out
+        of prose without a review entry."""
+        visible = False
+        for child in node:
+            tag, local = child.tag, child.tag.rsplit("}", 1)[-1]
+            if tag in DELETED_MARKS:
+                self.inline(child)  # records the deletion and skips its markers
+                continue
+            if tag in INSERTED_MARKS:
+                self.review.append({"kind": local, "author": attr(child, "author"),
+                                    "text": self.raw_text(child), "part": self.part})
+            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr", "tblPrEx"}:
+                continue  # properties, including the row's own tracked mark
+            if tag in COMMENT_MARKERS:
+                self.comment_marker(child)
+            elif tag in NOTE_REFERENCES:
+                self.unshown_notes.add(note_key(child))
+                visible = True
+            elif tag == w("t"):
+                visible = visible or bool((child.text or "").strip())
+            elif tag == f"{{{MC}}}AlternateContent":
+                branch = self.branch(child)
+                if branch is None:
+                    self.skip_markers(child)
+                visible = self.deleted_content(branch) if branch is not None else True
+                continue
+            elif tag in EQUATIONS or local in {"sym", "drawing", "pict", "object", "altChunk"}:
+                visible = True
+            visible = self.deleted_content(child) or visible
+        return visible
+
     def audit(self, tree: Element) -> None:
         # This small allowlist is intentionally conservative: unknown constructs warn.
-        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
+        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText delInstrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
             for child in node:
                 if child.tag not in FORM_DATA[node.tag]:
@@ -1733,6 +1774,12 @@ class Reader:
         def visit(node: Element, math: bool = False) -> None:
             local = node.tag.rsplit("}", 1)[-1]
             represented.update(represented_marks(node))
+            if node.tag == w("tr"):
+                marks = row_marks(node)  # prose shows inserted rows and omits deleted ones
+                represented.update(marks)
+                if any(mark.tag == w("del") for mark in marks):
+                    # Word marks a deleted row's paragraph marks deleted too; the whole row is omitted.
+                    represented.update(m for paragraph in node.iter(w("p")) for m in mark_revisions(paragraph))
             # Math is rendered as linear text, which warns for math elements it does not know.
             math = math or node.tag in EQUATIONS
             if node.tag == w("ffData"):
