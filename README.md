@@ -552,7 +552,10 @@ with as many new lines as old ones, and only when, for every pair, at least half
 of the two sentences' words and punctuation match. Otherwise, and whenever a
 sentence has more than 200 words or already contains `[-`, `-]`, `{+` or `+}`,
 the whole old and new lines are shown as `-` and `+`, exactly as without the
-flag. Dropping the added words and the brackets gives the old sentence back
+flag. With the flag, lines that start with a typed paragraph number (`12.`,
+`2.3.`, `IV.`) are lined up as if their numbers matched, so inserting a clause
+shows one added clause and each renumbered clause as `~ [-2-]{+3+}. Term.`; lines
+without one line up exactly as without the flag. Dropping the added words and the brackets gives the old sentence back
 exactly; dropping the removed words and the braces gives the new one. Without
 `--word-diff` the report is unchanged, and the flag changes no exit code,
 companion, `textconv` output, or Action job summary. The Action has its own

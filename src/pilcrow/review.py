@@ -13,9 +13,10 @@ import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .extract import Extraction
+from .prose import PARAGRAPH_NUMBER
 
 MAX_DIFF_LINES = 2000
 MAX_TEXT = 80
@@ -30,6 +31,7 @@ TRACKED = {"ins": "tracked insertion", "del": "tracked deletion",
 Entry = dict[str, Any]
 # (old entry, new entry, old position, new position) -> a "~ ..." line, or None if not one change.
 Change = Callable[[Entry, Entry, int, int], str | None]
+Opcode = tuple[Literal["replace", "delete", "insert", "equal"], int, int, int, int]
 
 
 def canonical(entry: Any) -> str:
@@ -141,6 +143,49 @@ def paired(olds: list[str], news: list[str], shown: int | None = None) -> list[s
             for n, (a, b) in enumerate(zip(olds, news, strict=True))]
 
 
+# A prose line that starts with a typed paragraph number, after any indentation and list or
+# heading marker: "12. The Customer pays.", "  - 2.3. Scope", "# IV. Results".
+NUMBERED_LINE = re.compile(r"(\s*(?:-\s|#+\s)?)" + PARAGRAPH_NUMBER.pattern)
+
+
+def number_key(line: str) -> str:
+    """``line`` with its typed paragraph number replaced by NUL, which prose never contains."""
+    match = NUMBERED_LINE.match(line)
+    return line if match is None else f"{match[1]}\0{line[match.end():]}"
+
+
+class NumberedLines(difflib.SequenceMatcher[str]):
+    """Aligns prose lines as if their typed paragraph numbers were equal, so inserting a clause
+    pairs each renumbered clause with itself instead of with the clause that took its number.
+
+    A line whose text matched but whose number changed is a one-line replacement. Lines without
+    a typed number are aligned exactly as ``difflib.SequenceMatcher(None, old, new)`` aligns them.
+    """
+
+    def __init__(self, old: list[str], new: list[str]) -> None:
+        super().__init__(None, [number_key(line) for line in old], [number_key(line) for line in new])
+        self.old, self.new = old, new
+
+    def get_opcodes(self) -> list[Opcode]:
+        codes: list[Opcode] = []
+        for tag, i1, i2, j1, j2 in super().get_opcodes():
+            if tag != "equal":
+                codes.append((tag, i1, i2, j1, j2))
+                continue
+            # Split the matched run into runs of identical lines and of renumbered ones. A
+            # renumbered run never merges with a replaced block before it, so it stays 1:1.
+            first = len(codes)
+            for offset in range(i2 - i1):
+                same = self.old[i1 + offset] == self.new[j1 + offset]
+                kind: Literal["equal", "replace"] = "equal" if same else "replace"
+                if len(codes) > first and codes[-1][0] == kind:
+                    previous = codes[-1]
+                    codes[-1] = (kind, previous[1], i1 + offset + 1, previous[3], j1 + offset + 1)
+                else:
+                    codes.append((kind, i1 + offset, i1 + offset + 1, j1 + offset, j1 + offset + 1))
+        return codes
+
+
 def span(start: int, stop: int) -> str:
     """A unified diff hunk range, as difflib writes it."""
     length = stop - start
@@ -150,9 +195,12 @@ def span(start: int, stop: int) -> str:
 
 
 def word_diff(old: list[str], new: list[str]) -> list[str]:
-    """The unified diff of difflib.unified_diff, with each pairable replaced block as marked lines."""
+    """The unified diff of difflib.unified_diff, with each pairable replaced block as marked lines.
+
+    Lines are aligned by ``NumberedLines``, so a renumbered clause is one marked line.
+    """
     lines = ["--- OLD", "+++ NEW"]
-    for group in difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(3):
+    for group in NumberedLines(old, new).get_grouped_opcodes(3):
         first, last = group[0], group[-1]
         lines.append(f"@@ -{span(first[1], last[2])} +{span(first[3], last[4])} @@")
         for tag, i1, i2, j1, j2 in group:
