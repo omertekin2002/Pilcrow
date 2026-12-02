@@ -11,9 +11,10 @@ NUMBER_ABBREVIATIONS = frozenset(
     "approx ca ch chap sec secs art arts para paras fn nos "
     "jan feb mar apr jun jul aug sep sept oct nov dec".split()
 )
-# A caption number from a SEQ field or a chapter number from a STYLEREF field, shown in place of
-# its digits, so "Ch. [SEQ]" and "Ch. [STYLEREF]" stay one sentence like "Ch. 3".
-NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]")
+# A caption number from a SEQ field, a chapter number from a STYLEREF field or a paragraph number
+# from a LISTNUM or AUTONUM field, shown in place of its digits, so "Ch. [SEQ]", "Ch. [STYLEREF]"
+# and "Art. [LISTNUM]" stay one sentence like "Ch. 3".
+NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]")
 # Split only after terminal punctuation followed by whitespace. Keep closing quotes
 # and reference brackets with the sentence. Decimal points have no following space.
 BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')

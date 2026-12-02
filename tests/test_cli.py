@@ -443,6 +443,18 @@ def chapter_docx(path: Path, chapters: list[tuple[str, list[str]]], *, first: in
               relationships=relationships)
 
 
+LISTNUM_CLAUSE = r" LISTNUM NumberDefault \l 1 "
+
+
+def clause_docx(path: Path, clauses: list[str], *, instruction: str = LISTNUM_CLAUSE, suffix: str = ")",
+                first: int = 1, label: str = "") -> None:
+    """The #109 reproduction: one paragraph per clause, starting with ``label`` and a field
+    { ``instruction`` } whose cached result is its number from ``first`` followed by ``suffix``
+    (1), 2), … for LISTNUM NumberDefault; pass "." for AUTONUM), then the clause's text."""
+    make_docx(path, "".join("<w:p>" + run(label) + complex_field(code(instruction), run(f"{number}{suffix}"))
+                            + run(f" {clause}") + "</w:p>" for number, clause in enumerate(clauses, start=first)))
+
+
 def locked_field(parts: str, result: str, lock: str = "1") -> str:
     """A complex field locked against updates (w:fldLock on its begin)."""
     return (f'<w:r><w:fldChar w:fldCharType="begin" w:fldLock="{lock}"/></w:r>' + parts + field_char("separate")
@@ -462,6 +474,9 @@ SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because W
                   "caption is inserted; their values are not compared.")
 STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
                        "them when a heading is inserted; their values are not compared.")
+LISTNUM_FIELD_NOTE = ("Automatic paragraph numbers from LISTNUM and AUTONUM fields are shown as [LISTNUM], "
+                      "[AUTONUM], …, because Word renumbers them when a paragraph is inserted; their values "
+                      "are not compared.")
 
 
 def make_docx(
@@ -5464,6 +5479,159 @@ class StylerefFieldTests(unittest.TestCase):
         })
 
 
+def saved_number_body() -> str:
+    """LISTNUM and AUTONUM fields that keep their saved number (#109): LISTNUM with a \\s start-at
+    switch (complex and w:fldSimple, any case), and locked LISTNUM and AUTONUM fields."""
+    locked_simple = '<w:fldSimple w:instr=" AUTONUMLGL " w:fldLock="true"><w:r><w:t>4.</w:t></w:r></w:fldSimple>'
+    return ("<w:p>" + complex_field(code(r" LISTNUM NumberDefault \l 1 \s 5 "), run("5)")) + run(" The term is one year.") + "</w:p>"
+            + "<w:p>" + run("Art. ") + '<w:fldSimple w:instr=" LISTNUM LegalDefault \\S6 "><w:r><w:t>6.</w:t></w:r></w:fldSimple>'
+            + run(" Notices go by post.") + "</w:p>"
+            + "<w:p>" + locked_field(code(" LISTNUM "), run("2)")) + run(" Fees apply.") + "</w:p>"
+            + "<w:p>" + locked_field(code(r" AUTONUM \s : "), run("3:")) + run(" English law applies.") + "</w:p>"
+            + "<w:p>" + locked_simple + run(" Disputes go to arbitration.") + "</w:p>")
+
+
+class ListnumFieldTests(unittest.TestCase):
+    """Automatic paragraph numbers from LISTNUM and AUTONUM fields read as [LISTNUM], [AUTONUM], …
+    (#109), because Word renumbers them when a paragraph is inserted; a LISTNUM with a \\s start-at
+    switch and a locked field keep their saved result."""
+
+    OLD = ["The tenant pays rent monthly.", "The landlord repairs the roof.", "Notices go by post.",
+           "English law applies."]
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-listnum-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "lease.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        cases = [(LISTNUM_CLAUSE, ")", "[LISTNUM]", r"LISTNUM NumberDefault \l 1"), (" AUTONUM ", ".", "[AUTONUM]", "AUTONUM"),
+                 (" AUTONUMLGL ", ".", "[AUTONUMLGL]", "AUTONUMLGL"), (" AUTONUMOUT ", ".", "[AUTONUMOUT]", "AUTONUMOUT")]
+        for instruction, suffix, token, recorded in cases:
+            with self.subTest(instruction):
+                clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix)
+                result = extract(self.path)
+                self.assertEqual(result.prose, "".join(f"{token} {clause}\n\n" for clause in self.OLD)[:-1])
+                self.assertEqual(result.metadata["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+                self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+                # Field metadata records instructions, not results, so it is what it was before #109.
+                self.assertEqual(result.metadata["fields"], [field_entry(recorded)] * 4)
+
+    def test_renumbered_clauses_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        for instruction, suffix in ((LISTNUM_CLAUSE, ")"), (" AUTONUM ", "."), (r" LISTNUM LegalDefault ", ".")):
+            with self.subTest(instruction):
+                clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix, label="Clause ")
+                before = extract(self.path).outputs()
+                for first in (2, 9):
+                    clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix, label="Clause ", first=first)
+                    self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_switches_that_do_not_fix_the_number_read_as_the_token(self) -> None:
+        instructions = [(" LISTNUM ", "[LISTNUM]"), (r" LISTNUM LegalDefault \l 2 ", "[LISTNUM]"),
+                        (r' LISTNUM "My \s list" ', "[LISTNUM]"), (r' listnum NumberDefault \l "\s 3" ', "[LISTNUM]"),
+                        (r" LISTNUM \* MERGEFORMAT ", "[LISTNUM]"), (r" AUTONUM \s . ", "[AUTONUM]"),
+                        (r" AUTONUM \e ", "[AUTONUM]"), (r" autonumlgl \e \s : ", "[AUTONUMLGL]"),
+                        (r" AutoNumOut \s 5 ", "[AUTONUMOUT]")]
+        quote = {'"': "&quot;"}
+        body = "".join("<w:p>" + run("Art. ") + complex_field(code(instruction), run("3.")) + "</w:p>"
+                       + "<w:p>" + run("Art. ") + '<w:fldSimple w:instr="' + escape(instruction, quote) + '">'
+                       + "<w:r><w:t>3.</w:t></w:r></w:fldSimple></w:p>" for instruction, _ in instructions)
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(f"Art. {token}" for _, token in instructions for _ in range(2)) + "\n")
+        self.assertEqual(meta["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]][:2], ["LISTNUM", "LISTNUM"])
+
+    def test_a_start_at_switch_and_a_locked_field_keep_the_saved_text(self) -> None:
+        body = saved_number_body() + ("<w:p>" + locked_field(code(" AUTONUM "), run("7."), lock="0")
+                                      + run(" Unlocked by an explicit false.") + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "5) The term is one year.\n\nArt. 6.\nNotices go by post.\n\n2) Fees apply.\n\n"
+                                "3: English law applies.\n\n4. Disputes go to arbitration.\n\n"
+                                "[AUTONUM] Unlocked by an explicit false.\n")
+        self.assertIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+
+    def test_saved_text_fields_add_no_note(self) -> None:
+        _, meta = self.extract(saved_number_body())
+        self.assertNotIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_listnum_nested_in_a_code_or_a_hidden_result_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" AUTONUM "><w:r><w:t>1.</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(" LISTNUM "), run("2)")) + code(' = "2)" "two" "other" '),
+                               run("two"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' = "1." "a" "b" '), run("a"))
+        in_date = complex_field(code(" DATE "), run("Clause ") + complex_field(code(" LISTNUM "), run("3)")))
+        prose, meta = self.extract(f'<w:p>{run("Clause: ")}{nested}</w:p><w:p>{simple_nested}</w:p>'
+                                   f'<w:p>{run("On ")}{in_date}</w:p>')
+        self.assertEqual(prose, "Clause: two\n\na\n\nOn [DATE]\n")
+        self.assertNotIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["LISTNUM", "IF", "AUTONUM", "IF", "LISTNUM", "DATE"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            listnum = complex_field(code(LISTNUM_CLAUSE), run(f"{number})"))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Clause ")}{listnum}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" AUTONUM "><w:r><w:t>{number}.</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> AUTONUMLGL </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}.</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" LISTNUM "), deleted("1)", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number + ")")}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Art. ")}{listnum}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Art. ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Clause ")}{refreshed}</w:p>')
+
+        commented = complex_field(code(" AUTONUMOUT "), run("9."))
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Art. ")}'
+                    f'{commented}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Art. [LISTNUM]\n\nClause [LISTNUM]\n\nArt. [AUTONUM]\n\nOld gone\n\n"
+                                "Clause [LISTNUM]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Art. [LISTNUM]", "Compare Art. [AUTONUMOUT]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Clause [LISTNUM]"), ("ins", "[AUTONUM]"), ("del", "[AUTONUMLGL]"), ("del", ""),
+                          ("ins", "")])
+        self.assertEqual(meta["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_a_token_in_a_comment_alone_reads_as_the_token(self) -> None:
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("See ")}'
+                    f'{complex_field(code(" LISTNUM "), run("3)"))}</w:p></w:comment></w:comments>')
+        _, meta = self.extract(f'<w:p>{start("1")}{run("Rent.")}{end("1")}</w:p>',
+                               extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["text"], "See [LISTNUM]")
+
+    def test_documents_whose_numbers_keep_their_saved_text_keep_their_companions(self) -> None:
+        # Pinned from the stack before #109: a \s start-at LISTNUM and locked LISTNUM/AUTONUM fields.
+        make_docx(self.path, saved_number_body())
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "dc9b36da1ca46ef7f5cd912676ed78c6aa851dccbc68f32b44b210b2080b3d90",
+            ".meta.json": "4c46cd48585af504fac1bedc0bbe327fc177d35548463672a25dc33abdf639f0",
+        })
+
 def unnumbered_body() -> str:
     """Prose with no typed paragraph number at a line start (#107): numbers mid-line, years,
     single-letter labels, ")"-labels, Word list numbering and a table, around ordinary sentences."""
@@ -5512,11 +5680,20 @@ class TypedParagraphNumberTests(unittest.TestCase):
         self.assertEqual(self.prose(body), "Recitals.\n2. The parties agree.\n")
 
     def test_an_autonum_result_stays_with_its_text(self) -> None:
-        autonum = complex_field(code(" AUTONUM "), run("1."))
-        simple = '<w:fldSimple w:instr=" AUTONUM "><w:r><w:t>2.</w:t></w:r></w:fldSimple>'
+        # A locked AUTONUM keeps its saved "1." (an unlocked one reads [AUTONUM] since #109).
+        autonum = locked_field(code(" AUTONUM "), run("1."))
+        simple = '<w:fldSimple w:instr=" AUTONUM " w:fldLock="1"><w:r><w:t>2.</w:t></w:r></w:fldSimple>'
         body = (f"<w:p>{autonum}{run(' The term is one year.')}</w:p>"
                 f"<w:p>{simple}{run(' Notices go by post. They are in writing.')}</w:p>")
         self.assertEqual(self.prose(body), "1. The term is one year.\n\n2. Notices go by post.\nThey are in writing.\n")
+
+    def test_an_automatic_number_token_stays_with_its_text(self) -> None:
+        # Issue #109: an unlocked LISTNUM or AUTONUM reads as its token, on the line with its clause.
+        body = "".join(f"<w:p>{complex_field(code(instruction), run(result))}{run(' The term is one year. It renews.')}</w:p>"
+                       for instruction, result in ((" AUTONUM ", "1."), (LISTNUM_CLAUSE, "2)"), (" AUTONUMLGL ", "3.")))
+        self.assertEqual(self.prose(body), "[AUTONUM] The term is one year.\nIt renews.\n\n"
+                                           "[LISTNUM] The term is one year.\nIt renews.\n\n"
+                                           "[AUTONUMLGL] The term is one year.\nIt renews.\n")
 
     def test_documents_without_a_leading_number_label_keep_their_companions(self) -> None:
         # Pinned from the stack before #107.
