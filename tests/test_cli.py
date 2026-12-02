@@ -390,6 +390,22 @@ def field_entry(instruction: str, part: str = "word/document.xml") -> dict[str, 
             "part": part}
 
 
+def volatile_docx(path: Path, date: str = "1 December 2026", ref_page: str = "3", pages: str = "12", *,
+                  date_format: str = "d MMMM yyyy", page_command: str = "PAGE") -> None:
+    """The #96 reproduction: a DATE and a PAGEREF in the body, and a footer reading
+    Page { PAGE } of { NUMPAGES } (PAGE as a w:fldSimple), with the given cached results."""
+    date_code, ref_code = code(' DATE \\@ "' + date_format + '" '), code(r" PAGEREF _Ref1 \h ")
+    body = (f'<w:p>{run("Signed on ")}{complex_field(date_code, run(date))}{run(".")}</w:p>'
+            f'<w:p>{run("See section 2 on page ")}{complex_field(ref_code, run(ref_page))}{run(".")}</w:p>'
+            '<w:sectPr><w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+    footer = (f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}<w:fldSimple w:instr=" {page_command} "><w:r><w:t>1</w:t></w:r>'
+              f'</w:fldSimple>{run(" of ")}{complex_field(code(" NUMPAGES "), run(pages))}</w:p></w:ftr>')
+    make_docx(path, body, extra={"word/footer1.xml": footer}, relationships=rel("footerRef", "footer", "footer1.xml"))
+
+
+VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
+                       "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
+                       "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
 
@@ -1680,6 +1696,7 @@ class CLITests(unittest.TestCase):
             "warnings": [
                 "Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).",
                 "Formatting and page layout are not compared; unchanged prose is not an identical document.",
+                VOLATILE_FIELD_NOTE,
             ],
             "review": [], "hyperlinks": [], "lists": [], "list_runs": [], "images": [],
             "fields": [
@@ -3408,7 +3425,8 @@ class FormFieldTextTests(unittest.TestCase):
         self.assertEqual(prose, "I agree ☒.\nPayment is due.\nNet 30 days.\n")
 
     def test_documents_without_a_legacy_checkbox_or_dropdown_keep_their_companions(self) -> None:
-        # Pinned from the companions Pilcrow wrote before legacy form fields had prose.
+        # Pinned from the companions Pilcrow wrote before legacy form fields had prose, re-pinned
+        # when its PAGE field's result became [PAGE] (#96).
         text_input = form_field("FORMTEXT", '<w:textInput><w:default w:val="0"/></w:textInput>', "1200", name="Rent")
         body = (paragraph("Lease terms. The Tenant pays rent monthly.")
                 + f"<w:p>{run('Rent: ')}{text_input}{run(' per month.')}</w:p>"
@@ -3425,8 +3443,8 @@ class FormFieldTextTests(unittest.TestCase):
                   relationships=COMMENTS_REL)
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "57ed66ef6405337e2e77262ab0da133145cd90dbabfd4f18192a9b247b870b2b",
-            ".meta.json": "8d178635a167aecf5bd847062d4421072f5341c4a7aaf6edb693b5887dcfa412",
+            ".prose.md": "d7c7aa5dfcc99ed84bffb708326983cb3e6de44dcab482de4ed0bc1c4cc509bf",
+            ".meta.json": "1e298a830183ead7399d966f37aa6591371d85f45e2cf805b01dfc93bf91f33b",
         })
 
 
@@ -4329,7 +4347,7 @@ class NestedFieldTests(unittest.TestCase):
         entry = run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3"))
         toc = complex_field(code(r' TOC \o "1-3" '), entry)
         prose, meta = self.extract(f"<w:p>{toc}</w:p>")
-        self.assertEqual(prose, "Introduction 3\n")
+        self.assertEqual(prose, "Introduction [PAGEREF]\n")
         self.assertEqual([field["command"] for field in meta["fields"]], ["PAGEREF", "TOC"])
 
     def test_everything_inside_a_nested_field_is_hidden(self) -> None:
@@ -4361,7 +4379,7 @@ class NestedFieldTests(unittest.TestCase):
         body = (f'<w:p>{run("Anchor ")}<w:r>{modern_text_box(boxed)}</w:r>{field_char("begin")}{code(" IF ")}</w:p>'
                 + "<w:p>" + code(' "a" "b" ') + f'{field_char("separate")}{run("b")}{field_char("end")}</w:p>')
         prose, meta = self.extract(body)
-        self.assertIn("Box page 7", prose)
+        self.assertIn("Box page [PAGE]", prose)
         self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
 
     def test_an_unclosed_field_in_a_text_box_ends_with_the_box(self) -> None:
@@ -4375,7 +4393,7 @@ class NestedFieldTests(unittest.TestCase):
                 f'<w:p>{complex_field(code(" IF ") + hidden_box, run("shown"))}</w:p>'
                 f'<w:p>{run("Later page ")}{page}</w:p>')
         prose, meta = self.extract(body)
-        self.assertIn("Body page 5\n\nshown\n\nLater page 5\n", prose)
+        self.assertIn("Body page [PAGE]\n\nshown\n\nLater page [PAGE]\n", prose)
         self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
         self.assertEqual([field["command"] for field in meta["fields"]],
                          ["PAGE", "IF", "PAGE", "PAGE", "IF", "QUOTE", "IF", "PAGE"])
@@ -4390,7 +4408,7 @@ class NestedFieldTests(unittest.TestCase):
     def test_stray_text_in_a_top_level_field_code_still_renders(self) -> None:
         # Malformed: a text run in a field's code part. It renders as before.
         prose, _ = self.extract(f'<w:p>{complex_field(code(" PAGE ") + run("stray "), run("3"))}</w:p>')
-        self.assertEqual(prose, "stray 3\n")
+        self.assertEqual(prose, "stray [PAGE]\n")
 
     def test_an_unclosed_field_hides_only_its_nested_code_fields(self) -> None:
         unclosed = field_char("begin") + code(" IF ") + complex_field(code(" PAGE "), run("1")) + field_char("separate")
@@ -4433,7 +4451,8 @@ class NestedFieldTests(unittest.TestCase):
         self.assertEqual(prose, "Terms apply.\nContinued on next page\n\nSee Continued on next page\n")
 
     def test_documents_without_nested_code_fields_keep_their_companions(self) -> None:
-        # Pins the companions, from before nested code fields were hidden, of fields that are not
+        # Pins the companions, from before nested code fields were hidden (re-pinned when the
+        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96), of fields that are not
         # nested in a code: a PAGE field, a TOC with a PAGEREF in its result, stray code text, a
         # simple field, a form checkbox, and an unclosed field, in the body and a footer.
         footer = f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{complex_field(code(" PAGE "), run("2"))}</w:p></w:ftr>'
@@ -4451,8 +4470,8 @@ class NestedFieldTests(unittest.TestCase):
                   relationships=rel("footerRef", "footer", "footer1.xml"))
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "afe36b3bc152947d3efaeb464a8b4ca1a930ece3532f94a875a8585323553676",
-            ".meta.json": "f08393b4c52d2cd52031e73ea92e5efb1c7737628d008bcd2425fc427e817176",
+            ".prose.md": "dc35baf0115d8059836a0b96de47f5212d4af945626c0d608a4d01371619c9d7",
+            ".meta.json": "a9a6faf3e19be17aad1c82e5b5deab53d8a38e117766b2a767b78d831bf6e7ab",
         })
 
 
@@ -4852,7 +4871,8 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
                 self.assertIn(TRACKED_FORMATTING, self.extract(self.table(row))[1]["warnings"])
 
     def test_documents_without_tracked_rows_or_field_deletions_keep_their_companions(self) -> None:
-        # Pinned from the companions Pilcrow wrote before #94: tracked insertion, deletion and move,
+        # Pinned from the companions Pilcrow wrote before #94 (re-pinned when the PAGE field's result
+        # became [PAGE], #96): tracked insertion, deletion and move,
         # a field, and a table with row and cell properties.
         body = (f'<w:p>{run("Kept ")}<w:ins w:id="1" w:author="Ada">{run("added")}</w:ins>{deleted(" gone", "Ben")}</w:p>'
                 + '<w:p><w:moveFrom w:id="2" w:author="Cy"><w:r><w:delText>moved</w:delText></w:r></w:moveFrom>'
@@ -4863,8 +4883,170 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
                 + "</w:tc></w:tr></w:tbl>")
         make_docx(self.path, body)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "affcf24405c7a5e27255db51b83f5c8a52066ab600f5061a922c40062a2e55aa",
-            ".meta.json": "9ad1d6c4614d2549c70dec8cffdfee336fda075f312da74e242cf7010b2a23ff",
+            ".prose.md": "0344655025588fb7764c432af45842d3d5d0bdd31f97ba46cc6833d963910bbc",
+            ".meta.json": "f424c6f8c1edd7446015dce07aa09a3b5aba73a1548c0b3778e5ff62167a08f4",
+        })
+
+
+class VolatileFieldTests(unittest.TestCase):
+    """Dates, page numbers and document statistics from fields read as [DATE], [PAGE], … (#96),
+    because Word and LibreOffice recompute them on open, print or save."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-volatile-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        volatile_docx(self.path)
+        result = extract(self.path)
+        self.assertEqual(result.prose, "Signed on [DATE].\n\nSee section 2 on page [PAGEREF].\n\n"
+                                       "## Footer (word/footer1.xml)\n\nPage [PAGE] of [NUMPAGES]\n")
+        self.assertIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        self.assertEqual(result.metadata["fields"], [
+            field_entry('DATE \\@ "d MMMM yyyy"'), field_entry(r"PAGEREF _Ref1 \h"),
+            field_entry("PAGE", "word/footer1.xml"), field_entry("NUMPAGES", "word/footer1.xml")])
+
+    def test_refreshed_results_leave_companions_byte_identical(self) -> None:
+        # What a re-open the next day plus one added page does to the cached results, and what a
+        # LibreOffice save without edits does to the DATE and NUMPAGES results.
+        from pilcrow.extract import extract
+
+        volatile_docx(self.path)
+        before = extract(self.path).outputs()
+        for date, ref_page, pages in (("2 December 2026", "4", "13"), ("2 December 2026", "3", "1")):
+            volatile_docx(self.path, date, ref_page, pages)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_every_volatile_command_reads_as_its_token(self) -> None:
+        commands = ("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE NUMPAGES SECTIONPAGES SECTION PAGEREF "
+                    "NUMWORDS NUMCHARS FILESIZE").split()
+        body = "".join("<w:p>" + complex_field(code(f" {command} "), run("42")) + "</w:p>" for command in commands)
+        prose, _ = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(f"[{command}]" for command in commands) + "\n")
+
+    def test_commands_match_case_insensitively_and_the_token_is_uppercase(self) -> None:
+        merge = complex_field(code(r" Page \* MERGEFORMAT "), run("2"))
+        body = (f'<w:p>{run("A ")}{complex_field(code(" page "), run("1"))}</w:p>'
+                f'<w:p>{run("B ")}{merge}</w:p>'
+                f'<w:p>{run("C ")}<w:fldSimple w:instr=" date &quot;yyyy&quot; "><w:r><w:t>2026</w:t></w:r></w:fldSimple></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "A [PAGE]\n\nB [PAGE]\n\nC [DATE]\n")
+        # Metadata keeps the command as written.
+        self.assertEqual([field["command"] for field in meta["fields"]], ["page", "Page", "date"])
+
+    def test_non_volatile_results_still_render(self) -> None:
+        body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
+                "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
+                "</w:fldSimple></w:p>"
+                "<w:p>" + complex_field(code(" CREATEDATE "), run("1 May 2020")) + "</w:p>"
+                "<w:p>" + complex_field(code(" FILENAME "), run("essay.docx")) + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "See section 2\n\nFigure 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_tocs_entries_render_and_only_its_page_numbers_are_tokens(self) -> None:
+        entries = "".join(
+            "<w:p>" + run(title) + "<w:r><w:tab/></w:r>" + complex_field(code(f" PAGEREF {bookmark} \\h "), run(page))
+            + "</w:p>" for title, bookmark, page in (("Introduction", "_Toc1", "1"), ("Method", "_Toc2", "4")))
+        body = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \h ') + field_char("separate") + "</w:p>"
+                + entries + "<w:p>" + field_char("end") + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Introduction [PAGEREF]\n\nMethod [PAGEREF]\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGEREF", "PAGEREF", "TOC"])
+
+    def test_everything_in_a_volatile_result_is_hidden_behind_the_token(self) -> None:
+        result = run("1") + "<w:r><w:br/><w:tab/></w:r>" + symbol() + complex_field(code(" QUOTE "), run("x"))
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{complex_field(code(" PAGE "), result)}{run(" end")}</w:p>')
+        self.assertEqual(prose, "Page [PAGE] end\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["QUOTE", "PAGE"])
+
+    def test_a_volatile_field_without_a_separate_shows_nothing(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{field_char("begin")}{code(" PAGE ")}{field_char("end")}</w:p>')
+        self.assertEqual(prose, "Page\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_volatile_field_nested_in_a_code_or_deleted_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Terms. ")}{continued()}</w:p><w:p>{nested}</w:p>')
+        self.assertEqual(prose, "Terms.\nContinued on next page\n\nb\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        deleted_field = ('<w:del w:id="7" w:author="Ada"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                         '<w:r><w:delInstrText xml:space="preserve"> DATE </w:delInstrText></w:r>'
+                         '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>1 May</w:delText></w:r>'
+                         '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+        prose, meta = self.extract(f'<w:p>{run("Dated ")}{deleted_field}{run("today")}</w:p>')
+        self.assertEqual(prose, "Dated today\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        # The deletion's own text reads as prose would have shown it.
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"]], [("del", "[DATE]")])
+
+    def test_comment_anchors_and_tracked_change_text_use_the_token(self) -> None:
+        def body(date: str) -> str:
+            inserted = (f'<w:ins w:id="5" w:author="Ada">{run("Signed ")}'
+                        f'{complex_field(code(" DATE "), run(date))}</w:ins>')
+            # A refreshed result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" PAGE "), deleted("1", "Ben")
+                                      + f'<w:ins w:id="6" w:author="Ben">{run(date[:1])}</w:ins>')
+            simple = (f'<w:ins w:id="8" w:author="Cy"><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>{date[:1]}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            # The same inside a simple field's result.
+            simple_refreshed = ('<w:fldSimple w:instr=" SECTIONPAGES ">' + deleted("1", "Dee")
+                                + f'<w:ins w:id="9" w:author="Dee">{run(date[:1])}</w:ins></w:fldSimple>')
+            return (f'<w:p>{start("1")}{run("On ")}{complex_field(code(" DATE "), run(date))}{end("1")}</w:p>'
+                    f'<w:p>{inserted}</w:p><w:p>{run("Page ")}{refreshed}{run(" of ")}{simple}</w:p>'
+                    f'<w:p>{run("Section pages ")}{simple_refreshed}</w:p>')
+
+        extra = {"word/comments.xml": comments_part({"1": "Check the date."})}
+        prose, meta = self.extract(body("1 May 2026"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "On [DATE]\n\nSigned [DATE]\n\nPage [PAGE] of [NUMPAGES]\n\nSection pages [SECTIONPAGES]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "On [DATE]")
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Signed [DATE]"), ("del", ""), ("ins", ""), ("ins", "[NUMPAGES]"), ("del", ""), ("ins", "")])
+        from pilcrow.extract import extract
+
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("2 June 2026"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_a_volatile_field_in_a_comment_reads_as_its_token(self) -> None:
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Seen on ")}'
+                    f'{complex_field(code(" DATE "), run("1 May"))}</w:p></w:comment></w:comments>')
+        _, meta = self.extract(f'<w:p>{start("1")}{run("Text")}{end("1")}</w:p>',
+                               extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["text"], "Seen on [DATE]")
+
+    def test_documents_without_volatile_fields_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #96: REF, SEQ, a citation, a TOC
+        # whose entries carry no page numbers, a hyperlink field, a comment over a field and
+        # tracked changes around one.
+        toc = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \n ') + field_char("separate")
+               + run("Introduction") + "</w:p><w:p>" + run("Method") + field_char("end") + "</w:p>")
+        link = complex_field(code(' HYPERLINK "https://example.invalid" '), run("site"))
+        body = ("<w:p>" + start("1") + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + end("1")
+                + "</w:p><w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
+                "</w:fldSimple></w:p>" + toc + "<w:p>" + link + "</w:p>"
+                '<w:p><w:ins w:id="5" w:author="Ada">' + complex_field(code(" CREATEDATE "), run("1 May 2020"))
+                + "</w:ins>" + deleted(" old", "Ben") + "</w:p>")
+        make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                  relationships=COMMENTS_REL)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "9b2e69c63b6f49d3eeb1c31194531034d4ddffe6c4fbe22d6e5b4e923ffaad4b",
+            ".meta.json": "0a4f0875f4c6b24768131dba000c83a26e995197289e3500476a6b8b7a0ce5bc",
         })
 
 
