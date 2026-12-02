@@ -132,6 +132,16 @@ SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because W
 STYLEREF_NUMBER_SWITCHES = frozenset({"\\n", "\\r", "\\w", "\\s"})
 STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
                        "them when a heading is inserted; their values are not compared.")
+# Automatic paragraph numbers: Word renumbers every later LISTNUM and AUTONUM field as soon as a
+# paragraph holding one is inserted, so prose shows [LISTNUM], [AUTONUM], [AUTONUMLGL] or
+# [AUTONUMOUT] in place of their result, unless the field is locked or (LISTNUM only) fixes its
+# number with a \s start-at switch. AUTONUM's switches (\s separator, \e) never fix the number.
+AUTONUM_FIELDS = frozenset({"AUTONUM", "AUTONUMLGL", "AUTONUMOUT"})
+LISTNUM_FIELD_NOTE = ("Automatic paragraph numbers from LISTNUM and AUTONUM fields are shown as [LISTNUM], "
+                      "[AUTONUM], …, because Word renumbers them when a paragraph is inserted; their values "
+                      "are not compared.")
+FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE, "[LISTNUM]": LISTNUM_FIELD_NOTE,
+                     **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
@@ -252,10 +262,16 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
     otherwise a locked SEQ field or one with a \\r reset keeps its saved result (None), because
     Word does not renumber it. An unlocked STYLEREF field with an unquoted paragraph-number switch
     (\\n, \\r, \\w or \\s) gives [STYLEREF]; one without (the heading's text) keeps its result.
+    An unlocked LISTNUM field gives [LISTNUM] unless an unquoted \\s start-at switch fixes its
+    number, and an unlocked AUTONUM, AUTONUMLGL or AUTONUMOUT field always gives its token.
     """
     command = field_command(instruction).upper()
+    if command in AUTONUM_FIELDS:
+        return None if locked else f"[{command}]"
     switches = ({word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
-                if command in {"SEQ", "STYLEREF"} else set())
+                if command in {"SEQ", "STYLEREF", "LISTNUM"} else set())
+    if command == "LISTNUM":
+        return None if locked or any(re.fullmatch(r"\\s[0-9]*", switch) for switch in switches) else "[LISTNUM]"
     if command == "STYLEREF":
         return None if locked or not switches & STYLEREF_NUMBER_SWITCHES else "[STYLEREF]"
     if command == "SEQ":
@@ -656,7 +672,8 @@ class OpenField:
     code: bool = True
     # A volatile field past its separate: its result is hidden behind its token.
     volatile: bool = False
-    # Locked against updates (w:fldLock on its begin), so a SEQ or STYLEREF field keeps its saved result.
+    # Locked against updates (w:fldLock on its begin), so a SEQ, STYLEREF, LISTNUM or
+    # AUTONUM field keeps its saved result.
     locked: bool = False
 
 
@@ -1496,7 +1513,7 @@ class Reader:
         if not token:
             return ""
         if not self.hiding() and not self.unselected:
-            self.warn({"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE}.get(token, VOLATILE_FIELD_NOTE))
+            self.warn(FIELD_TOKEN_NOTES.get(token, VOLATILE_FIELD_NOTE))
         return self.emit(token)
 
     def note_reference(self, node: Element) -> str:

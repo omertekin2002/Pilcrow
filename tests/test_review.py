@@ -20,6 +20,7 @@ try:
     from .test_cli import (
         COMMENTS_EXT_REL,
         COMMENTS_REL,
+        LISTNUM_CLAUSE,
         NUMBERING_REL,
         OBJECT_BODY,
         OBJECT_RELS,
@@ -34,6 +35,7 @@ try:
         chart_parts,
         checkbox,
         claim,
+        clause_docx,
         code,
         comments_extended,
         comments_part,
@@ -72,6 +74,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
     from test_cli import (  # type: ignore[no-redef]
         COMMENTS_EXT_REL,
         COMMENTS_REL,
+        LISTNUM_CLAUSE,
         NUMBERING_REL,
         OBJECT_BODY,
         OBJECT_RELS,
@@ -86,6 +89,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         chart_parts,
         checkbox,
         claim,
+        clause_docx,
         code,
         comments_extended,
         comments_part,
@@ -1009,10 +1013,58 @@ class ReviewTests(unittest.TestCase):
         clauses(self.old, old)
         clauses(self.new, ["The Customer pays monthly.", *old])
         self.assertEqual(self.section(self.review(), "Fields"), ["+ added field 3 (AUTONUM) in word/document.xml"])
+        # Since #109 the number reads [AUTONUM], so the later clauses are unchanged lines.
         result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
         self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose")[3:], [
-            "+1. The Customer pays monthly.", "+", "~ [-1-]{+2+}. The term is one year.", " ",
-            "~ [-2-]{+3+}. Notices go by post."])
+            "+[AUTONUM] The Customer pays monthly.", "+", " [AUTONUM] The term is one year.", " ",
+            " [AUTONUM] Notices go by post."])
+
+    def test_inserting_an_automatic_number_clause_adds_one_clause_line(self) -> None:
+        # The #109 reproduction: one clause inserted in front of four numbered by LISTNUM or AUTONUM fields.
+        old = ["The tenant pays rent monthly.", "The landlord repairs the roof.", "Notices go by post.",
+               "English law applies."]
+        cases = [(LISTNUM_CLAUSE, ")", "[LISTNUM]", "", "LISTNUM"), (" AUTONUM ", ".", "[AUTONUM]", "", "AUTONUM"),
+                 (" AUTONUMLGL ", ".", "[AUTONUMLGL]", "", "AUTONUMLGL"),
+                 (" LISTNUM LegalDefault ", ".", "[LISTNUM]", "Clause ", "LISTNUM")]
+        for instruction, suffix, token, label, command in cases:
+            with self.subTest(instruction=instruction, label=label):
+                clause_docx(self.old, old, instruction=instruction, suffix=suffix, label=label)
+                clause_docx(self.new, ["Definitions apply throughout.", *old], instruction=instruction, suffix=suffix,
+                            label=label)
+                report = self.review()
+                prose = report.split("\n\nFields:")[0]
+                diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+                self.assertEqual(diff, [f"+{label}{token} Definitions apply throughout.", "+"])
+                self.assertEqual(self.section(report, "Fields"), [f"+ added field 5 ({command}) in word/document.xml"])
+                marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+                self.assertEqual(self.section(marked, "Prose")[3:], [
+                    f"+{label}{token} Definitions apply throughout.", "+", f" {label}{token} {old[0]}", " ",
+                    f" {label}{token} {old[1]}"])
+
+    def test_renumbered_automatic_numbers_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        clauses = ["The tenant pays rent monthly.", "Notices go by post."]
+        clause_docx(self.old, clauses)
+        clause_docx(self.new, clauses, first=4)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "lease.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_listnum_start_at_switch_keeps_its_number_and_makes_check_stale(self) -> None:
+        clauses = ["The tenant pays rent monthly."]
+        clause_docx(self.old, clauses)
+        clause_docx(self.new, clauses, instruction=r" LISTNUM NumberDefault \l 1 \s 5 ", first=5)
+        report = self.review()
+        self.assertIn("-[LISTNUM] The tenant pays rent monthly.\n+5) The tenant pays rent monthly.", report)
+        self.assertEqual(self.section(report, "Fields"),
+                         ["~ field 1 (LISTNUM) in word/document.xml: instruction changed"])
+        source = self.root / "lease.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
 
     def test_renumbered_captions_are_not_prose_changes_and_check_stays_fresh(self) -> None:
         caption_docx(self.old, ["Setup", "Method", "Results"])

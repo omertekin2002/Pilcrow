@@ -103,9 +103,9 @@ def reference_sentences(text: str, *, paragraph_numbers: bool = True) -> list[st
                           or (re.fullmatch(r"approx|ca|chap|ch|secs?|arts?|paras?|fn|nos|"
                                            r"jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec",
                                            token[1], re.IGNORECASE)
-                              # Issue #100: a [SEQ] caption number joins like a digit, and
-                              # issue #103: so does a [STYLEREF] chapter number.
-                              and re.match(r"\d|\[SEQ\]|\[STYLEREF\]", suffix))):
+                              # Issue #100: a [SEQ] caption number joins like a digit, as do
+                              # issue #103's [STYLEREF] and issue #109's [LISTNUM] and [AUTONUM…].
+                              and re.match(r"\d|\[(?:SEQ|STYLEREF|LISTNUM|AUTONUM(?:LGL|OUT)?)\]", suffix))):
                 continue
             result.append(line[start: end].strip())
             start = end
@@ -178,6 +178,13 @@ EXPECTED = {
     "See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF]. Next.": ["See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF].", "Next."],
     "Figure [STYLEREF]-[SEQ]: Setup. As Chap. [DATE] shows. See Ch. [STYLE] next.": [
         "Figure [STYLEREF]-[SEQ]: Setup.", "As Chap.", "[DATE] shows.", "See Ch.", "[STYLE] next."],
+    # Issue #109: a paragraph number from a LISTNUM or AUTONUM field joins the same way, and a
+    # token at a line start stays on the line with its clause.
+    "See Art. [LISTNUM] for details.": ["See Art. [LISTNUM] for details."],
+    "Under Para. [AUTONUM] and art. [AUTONUMLGL]. Next.": ["Under Para. [AUTONUM] and art. [AUTONUMLGL].", "Next."],
+    "See Sec. [AUTONUMOUT] now. See Art. [LISTNUMS] next.": ["See Sec. [AUTONUMOUT] now.", "See Art.", "[LISTNUMS] next."],
+    "[LISTNUM] The tenant pays. Rent is due.": ["[LISTNUM] The tenant pays.", "Rent is due."],
+    "Clause [AUTONUM] The term is one year.": ["Clause [AUTONUM] The term is one year."],
     **{text: [text] for text in NUMBERED},
     # Issue #107: only the line's first boundary, and only after a number label; later ones split as before.
     "12. The Customer shall pay. Late fees apply.": ["12. The Customer shall pay.", "Late fees apply."],
@@ -276,7 +283,8 @@ FRAGMENTS = [
     "Ω", "Жук", "日本", "snake_case", "a.b", "...", "", "“", "”", "‘", "’", "\"", "'", "(", ")",
     "[", "]", "[1]", "cf", "Cf", "VIZ", "approx", "ca", "Ch", "chap", "Sec", "secs", "Art",
     "arts", "para", "Paras", "fn", "nos", "Jan", "sept", "Sep", "DEC", "May", "Inc", "Ph.D",
-    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]", "[STYLEREF]",
+    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]", "[STYLEREF]", "[LISTNUM]",
+    "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]",
     "12", "4.2.1", "1234", "IV", "xii", "XL", "IIII", "MD", "CV", "Mix", "(1", "[ii", "((2",
 ]
 PUNCTUATION = ["", "", ".", ".", ".", "!", "?", "...", "?!", ".”", ".’", '."', ".'", ".)", ".]",

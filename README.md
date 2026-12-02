@@ -745,7 +745,13 @@ show as `[STYLEREF]` the same way, so the caption reads
 `Figure [STYLEREF]-[SEQ]: Results.` and one new chapter doesn't change every
 later caption. Only a `STYLEREF` with a paragraph-number switch (`\n`, `\r`, `\w`
 or `\s`) does; one that shows a heading's text, or a locked one, keeps its saved
-result. Cross-references (`REF`, `NOTEREF`) keep their
+result. Automatic paragraph numbers from `LISTNUM`, `AUTONUM`, `AUTONUMLGL` and
+`AUTONUMOUT` fields, common in contracts, show as `[LISTNUM]`, `[AUTONUM]`,
+`[AUTONUMLGL]` and `[AUTONUMOUT]` the same way, so a clause reads
+`[LISTNUM] The tenant pays rent monthly.` and one clause inserted in front adds
+one clause line instead of changing every later one. A `LISTNUM` with a `\s`
+start-at switch, or a locked field, keeps its saved result, because Word doesn't
+renumber it. Cross-references (`REF`, `NOTEREF`) keep their
 saved text, so a reference that now points at another figure still shows as a
 prose change. Other fields (`CREATEDATE`, citations, a table of contents' entry
 text) keep their saved result too.
@@ -926,6 +932,14 @@ because their prose, comment anchors and tracked-change text now show
 `[STYLEREF]` in place of the chapter number, and a coverage warning says so. Run
 `pilcrow export` and commit the refreshed companions. Field metadata is
 unchanged, and other documents are unaffected.
+
+Upgrading from a version that showed automatic paragraph numbers: documents with
+unlocked `LISTNUM` (without a `\s` start-at switch), `AUTONUM`, `AUTONUMLGL` or
+`AUTONUMOUT` fields report stale companions once, because their prose, comment
+anchors and tracked-change text now show `[LISTNUM]`, `[AUTONUM]`, … in place of
+the number, and a coverage warning says so. Run `pilcrow export` and commit the
+refreshed companions. Field metadata is unchanged, and other documents are
+unaffected.
 
 Upgrading from a version that showed headers and footers by part name
 (`## Header (word/header1.xml)`) at the end of prose: documents with a header or
