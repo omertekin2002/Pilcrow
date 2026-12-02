@@ -176,7 +176,10 @@ class SafetyLimitTests(LimitTestCase):
     def test_parsed_parts_over_64_mib_in_total_are_rejected(self) -> None:
         headers = {f"word/header{n}.xml": header(f"Header {n}.") for n in range(5)}
         rels = "".join(HEADER_REL.format(rid=f"h{n}", R=R, target=f"header{n}.xml") for n in range(5))
-        make_docx(self.root / "essay.docx", paragraph("Prose."), extra=headers, relationships=rels)
+        # Five sections, each showing its own header, so every header part is parsed.
+        body = "".join(f'<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="h{n}"/></w:sectPr></w:pPr></w:p>'
+                       for n in range(4)) + paragraph("Prose.") + '<w:sectPr><w:headerReference w:type="default" r:id="h4"/></w:sectPr>'
+        make_docx(self.root / "essay.docx", body, extra=headers, relationships=rels)
         # Each header declares 15 MiB: under the per-part cap, 75 MiB together.
         declare_sizes(self.root / "essay.docx", dict.fromkeys(headers, 15 * MIB))
         self.rejected("cannot parse word/header", "64 MiB total")

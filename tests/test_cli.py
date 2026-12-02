@@ -403,6 +403,10 @@ def volatile_docx(path: Path, date: str = "1 December 2026", ref_page: str = "3"
     make_docx(path, body, extra={"word/footer1.xml": footer}, relationships=rel("footerRef", "footer", "footer1.xml"))
 
 
+HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
+                      "that uses them, each part once, without part names; first-page and even-page ones Word "
+                      "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
+                      "ones are left out and not compared.")
 VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
                        "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
                        "their values are not compared.")
@@ -1351,7 +1355,7 @@ class CLITests(unittest.TestCase):
                 {"level": 0, "format": "bullet", "text": "•", "start": 1},
                 {"level": 1, "format": "bullet", "text": "o", "start": 1},
             ]},
-            {"list": 3, "part": "word/header1.xml",
+            {"list": 3, "part": "header",
              "levels": [{"level": 0, "format": "bullet", "text": "•", "start": 1}]},
         ])
         self.assertNotIn("word/numbering.xml", self.exported()[1].decode("utf-8"))
@@ -1360,8 +1364,8 @@ class CLITests(unittest.TestCase):
             {"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
             {"list": 2, "part": "word/document.xml", "level": 1, "items": 1},
             {"list": 1, "part": "word/document.xml", "level": 0, "items": 1},
-            {"list": 1, "part": "word/header1.xml", "level": 0, "items": 1},
-            {"list": 3, "part": "word/header1.xml", "level": 0, "items": 1},
+            {"list": 1, "part": "header", "level": 0, "items": 1},
+            {"list": 3, "part": "header", "level": 0, "items": 1},
         ])
 
     def test_list_in_a_text_box_counts_after_its_anchoring_item(self) -> None:
@@ -1727,7 +1731,7 @@ class CLITests(unittest.TestCase):
         # Like every field, one inside a tracked deletion is not recorded; an insertion's is.
         self.assertEqual(meta["fields"], [
             checkbox_entry(True, "InBox"), checkbox_entry(True, "Inserted"),
-            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "word/header1.xml"),
+            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "header"),
         ])
 
     def test_recorded_form_data_no_longer_warns_but_text_inputs_still_do(self) -> None:
@@ -1896,12 +1900,12 @@ class CLITests(unittest.TestCase):
             prose,
         )
         self.assertIn("Two boxes.\n\n[Text box]\n\nFirst.\n\n[/Text box]\n\n[Text box]\n\nSecond.\n\n[/Text box]", prose)
-        self.assertIn("## Header (word/header1.xml)\n\nHeader anchor.\n\n[Text box]\n\nHeader box.\n\n[/Text box]", prose)
+        self.assertIn("[Header]\n\nHeader anchor.\n\n[Text box]\n\nHeader box.\n\n[/Text box]\n\n[/Header]\n\n[Table]", prose)
         for text in ("Cell box.", "Outer box.", "Inner box.", "First.", "Second.", "Header box."):
             self.assertEqual(prose.count(text), 1, text)
         self.assertEqual(prose.count("[Text box]"), prose.count("[/Text box]"))
         self.assertNotIn("Unsupported", prose)
-        self.assert_only_text_box_warning(meta, "Headers and footers are shown by part; page/section placement is not reconstructed.")
+        self.assert_only_text_box_warning(meta, HEADER_FOOTER_NOTE)
 
     def test_shapes_without_text_keep_placeholders(self) -> None:
         picture = f'<w:drawing><wp:inline xmlns:wp="{WP}"><a:graphic xmlns:a="{A}"><a:graphicData uri="{PIC}"><pic:pic xmlns:pic="{PIC}"/></a:graphicData></a:graphic></wp:inline></w:drawing>'
@@ -1989,7 +1993,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["images"], [
             image_entry(media["body"]), image_entry(media["boxed"]), image_entry(media["legacy"]),
             image_entry(media["choice"]), image_entry(media["note"], "word/footnotes.xml"),
-            image_entry(media["logo"], "word/header1.xml"),
+            image_entry(media["logo"], "header"),
         ])
         self.assertIn("[Text box]\n\nBoxed caption.\n\n[Unsupported drawing]\n\n[/Text box]", prose)
         self.assertIn("Legacy:[Unsupported pict]", prose)
@@ -2216,7 +2220,7 @@ class CLITests(unittest.TestCase):
                                       relationships=f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>')
         self.assertEqual(meta["objects"], [
             wordart_entry("One"), {"kind": "symbol", "part": "word/document.xml", "font": "Symbol", "char": "F061"},
-            wordart_entry("Two"), wordart_entry("Head", "word/header1.xml")])
+            wordart_entry("Two"), wordart_entry("Head", "header")])
 
     def export_objects(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
         make_docx(self.root / "essay.docx", body, **options)
@@ -2287,7 +2291,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["objects"], [
             equation_entry(simple_form("b")), equation_entry(simple_form("t")), equation_entry(para_form),
             equation_entry(simple_form("f"), "word/footnotes.xml"),
-            equation_entry(simple_form("h"), "word/header1.xml"),
+            equation_entry(simple_form("h"), "header"),
         ])
 
     def test_equation_fingerprint_is_the_accepted_view_without_formatting(self) -> None:
@@ -2443,7 +2447,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["objects"], [
             chart_entry("<bodyChart/>"),
             chart_entry("<footnoteChart/>", "word/footnotes.xml"),
-            chart_entry("<headerChart/>", "word/header1.xml"),
+            chart_entry("<headerChart/>", "header"),
         ])
         self.assertFalse([wn for wn in meta["warnings"] if "Unrendered package part" in wn], meta["warnings"])
 
@@ -3603,9 +3607,9 @@ class DiagramTextTests(unittest.TestCase):
         prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/_rels/header1.xml.rels": header_rels,
                                                 "word/diagrams/data2.xml": head},
                                    relationships=DIAGRAM_RELS + rel("headerRef", "header", "header1.xml"))
-        self.assertEqual(prose, f"Box:\n\n[Text box]\n\nInside:\n\n{PLAN_BLOCK}\n\n[/Text box]\n\n"
-                                "## Header (word/header1.xml)\n\nHead:\n\n[Diagram]\n\n- Header node\n\n[/Diagram]\n")
-        self.assertEqual(meta["objects"], [part_entry("diagram", PLAN), part_entry("diagram", head, "word/header1.xml")])
+        self.assertEqual(prose, "[Header]\n\nHead:\n\n[Diagram]\n\n- Header node\n\n[/Diagram]\n\n[/Header]\n\n"
+                                f"Box:\n\n[Text box]\n\nInside:\n\n{PLAN_BLOCK}\n\n[/Text box]\n")
+        self.assertEqual(meta["objects"], [part_entry("diagram", PLAN), part_entry("diagram", head, "header")])
         # A diagram in a tracked deletion is not in the accepted view.
         deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="Ada"><w:r>{smartart("dgmData")}</w:r></w:del></w:p>'
         prose, meta = self.extract(deleted)
@@ -3662,8 +3666,8 @@ class DiagramTextTests(unittest.TestCase):
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Metadata re-pinned when charts got a canonical hash and recognised drawings stopped
             # warning about their wrapper markup (#77); the prose did not move.
-            ".prose.md": "9dd8a49a3e1c9cd1144c4f59d06efe69f57863f75c10c91243551b2e9b38a85c",
-            ".meta.json": "c8579c093e2c769931af6894ebb3c6a06ff29d990d6f1125aa63f7f35af121f6",
+            ".prose.md": "c8140aed0d7bee651fabc1c6db5c6eb41251637293e7c53ea5b78126886e4c55",
+            ".meta.json": "6d3bf1992632c68f4da73fbb946dee6e112f53503cf71b68d51e324bd7e8a30f",
         })
 
 
@@ -3872,11 +3876,11 @@ class ChartTextTests(unittest.TestCase):
         prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/_rels/header1.xml.rels": header_rels,
                                                 "word/charts/chart2.xml": sales, **diagram_parts(PLAN)},
                                    relationships=CHART_REL + DIAGRAM_RELS + rel("headerRef", "header", "header1.xml"))
-        self.assertEqual(prose, f"Box:\n\n[Text box]\n\nInside:\n\n{QUARTERLY_BLOCK}\n\n[/Text box]\n\n"
-                                f"Both:\n\n{PLAN_BLOCK}\n\n{QUARTERLY_BLOCK}\n\n"
-                                "## Header (word/header1.xml)\n\nHead:\n\n[Chart]\n\nSeries: Header sales\n\n[/Chart]\n")
+        self.assertEqual(prose, "[Header]\n\nHead:\n\n[Chart]\n\nSeries: Header sales\n\n[/Chart]\n\n[/Header]\n\n"
+                                f"Box:\n\n[Text box]\n\nInside:\n\n{QUARTERLY_BLOCK}\n\n[/Text box]\n\n"
+                                f"Both:\n\n{PLAN_BLOCK}\n\n{QUARTERLY_BLOCK}\n")
         self.assertEqual(meta["objects"], [chart_entry(quarterly()), part_entry("diagram", PLAN),
-                                           chart_entry(quarterly()), chart_entry(sales, "word/header1.xml")])
+                                           chart_entry(quarterly()), chart_entry(sales, "header")])
         self.assertEqual([wn for wn in meta["warnings"] if "[Chart]" in wn or "[Diagram]" in wn], [CHART_NOTE, DIAGRAM_NOTE])
         # A chart in a tracked deletion is not in the accepted view.
         deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="Ada"><w:r>{chart("chart")}</w:r></w:del></w:p>'
@@ -4120,14 +4124,14 @@ class RecognisedConstructTests(unittest.TestCase):
             # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
             # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
             # moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "934df8e4a6a7fb8bec7442805026892c044f7c237ccda670cc63244ac4109b06",
-            ".meta.json": "bb435469dac9132a09dc04680fba372f13ce815b1b6cac095a2af372314bf63b",
+            ".prose.md": "034e30114ba99aa59a0dbc5c7c02ed5fb7f825769d2453fe4c518b1c459897a9",
+            ".meta.json": "0787d74eea5de9be0d93fd8caea271cda1540cc88a06c0e0bd16b21ff077c3fd",
         })
         # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
         # when notes moved after their reference without their ID (#92).
         self.assertEqual(outputs(""), {
-            ".prose.md": "399acb7b38da4352e8d5e2384ee046be44231e3f11105b2086fcffca95c35e79",
-            ".meta.json": "712f6e72bc3e69b0c14f98a45b72adadf67be5a2eded93a77f13b61f2218661f",
+            ".prose.md": "261197fdc77c6ecbe8d1520de2b961b092a5ede7fb82b3c22f5ed5142f94b1c5",
+            ".meta.json": "5881ea00c1e671c24207735d3e083613a0da08220feb3f4d85fb15496baa7ea3",
         })
 
 
@@ -4314,8 +4318,8 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "5c54fba52d9eaaf8c39c6d317cf0bd9529527cece3b0f535ec1e22637e6754d3",
-            ".meta.json": "004d3e6fee5bb5c3f6fe83fbd8cbfea9e2078ce4557dcef92711199ae1a76139",
+            ".prose.md": "4035c4503242ea34755a123f02f5ebac89334e3a7745b87a3bb661ced8cf901c",
+            ".meta.json": "76795be19c8062de342e13c4dd9af297986fdaae607cc48d1657002c021fd114",
         })
 
 
@@ -4434,9 +4438,9 @@ class NestedFieldTests(unittest.TestCase):
                 '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/>'
                 '<w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
         prose, meta = self.extract(body, extra=extra, relationships=relationships)
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
-                                "## Footer (word/footer1.xml)\n\nPage Continued on next page\n\n"
-                                "## Header (word/header1.xml)\n\nContinued on next page\n")
+        self.assertEqual(prose, "[Header]\n\nContinued on next page\n\n[/Header]\n\n"
+                                "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
+                                "[Footer]\n\nPage Continued on next page\n\n[/Footer]\n")
         self.assertEqual(len(meta["fields"]), 9)
 
     def test_a_comment_anchor_and_hyperlink_leave_out_the_hidden_text(self) -> None:
@@ -4470,8 +4474,8 @@ class NestedFieldTests(unittest.TestCase):
                   relationships=rel("footerRef", "footer", "footer1.xml"))
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "dc35baf0115d8059836a0b96de47f5212d4af945626c0d608a4d01371619c9d7",
-            ".meta.json": "a9a6faf3e19be17aad1c82e5b5deab53d8a38e117766b2a767b78d831bf6e7ab",
+            ".prose.md": "9913bd52dfa03b24e47d7288d54dd91d29c1b763a915d72931c73855de733adc",
+            ".meta.json": "b9104e8177a4c20de2d929a74007c3c05fe7ef1daa2a4f3394c33406a7002e4f",
         })
 
 
@@ -4652,7 +4656,7 @@ class TrackedParagraphMarkTests(unittest.TestCase):
                                    + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertIn("Body[^footnote]\n\n[Footnote]\n\nNote text.\n\n[/Footnote]\n", prose)
         self.assertIn("## Unreferenced notes\n\n[Footnote]\n\nLast note.\n\n[/Footnote]\n", prose)
-        self.assertIn("## Header (word/header1.xml)\n\nHead line.\n", prose)
+        self.assertIn("[Header]\n\nHead line.\n\n[/Header]\n", prose)
         # The second note's mark has no paragraph to join in its own note.
         self.assertIn(TRACKED_FORMATTING, meta["warnings"])
 
@@ -4688,8 +4692,8 @@ class TrackedParagraphMarkTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=relationships)
         self.assertEqual(extract_outputs(self.path), {
             # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "fe182749aec990b4f8b160eefa549f84888d000d14d74315d21bc7f72287ffb3",
-            ".meta.json": "9df7a5cc86711b00244e59d288f6607ca01f7eb3acfdd333bc1263d1b1799ed9",
+            ".prose.md": "4978b958a535b2d23ffc05146d07fd84bf3411e09c072d91aeb7c7adc0271bf2",
+            ".meta.json": "9f6f8a6133dc8486618c559d06294233b9cc7988737be5fe7357f959348e5869",
         })
 
 
@@ -4910,11 +4914,11 @@ class VolatileFieldTests(unittest.TestCase):
         volatile_docx(self.path)
         result = extract(self.path)
         self.assertEqual(result.prose, "Signed on [DATE].\n\nSee section 2 on page [PAGEREF].\n\n"
-                                       "## Footer (word/footer1.xml)\n\nPage [PAGE] of [NUMPAGES]\n")
+                                       "[Footer]\n\nPage [PAGE] of [NUMPAGES]\n\n[/Footer]\n")
         self.assertIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
         self.assertEqual(result.metadata["fields"], [
             field_entry('DATE \\@ "d MMMM yyyy"'), field_entry(r"PAGEREF _Ref1 \h"),
-            field_entry("PAGE", "word/footer1.xml"), field_entry("NUMPAGES", "word/footer1.xml")])
+            field_entry("PAGE", "footer"), field_entry("NUMPAGES", "footer")])
 
     def test_refreshed_results_leave_companions_byte_identical(self) -> None:
         # What a re-open the next day plus one added page does to the cached results, and what a
@@ -5194,8 +5198,280 @@ class NoteTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL
                   + rel("headerRef", "header", "header1.xml") + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "0c73bd678814435e6119e4528ff77cc9b291c518c472901abb0454cc968b745f",
-            ".meta.json": "301c6d21cff97d61d6ded596308b57ac964ef51c5a6220ce17e8177fcac9fdce",
+            ".prose.md": "6eaca7313f4f7a48a548b9717acb3512888069b4f2a0fc5771b5b126697c5c29",
+            ".meta.json": "c26a802c2ca31c3ca7a48ba565dfb16458bd2a2b7ac86b1f63cbc7d71fe826b9",
+        })
+
+
+def hf_part(kind: str, *paragraphs: str) -> str:
+    """A header (hdr) or footer (ftr) part holding ``paragraphs`` (XML)."""
+    return f'<w:{kind} xmlns:w="{W}" xmlns:r="{R}">{"".join(paragraphs)}</w:{kind}>'
+
+
+def sect_pr(*refs: tuple[str, str, str], title: bool = False) -> str:
+    """A w:sectPr with (header|footer, type, rId) references, and w:titlePg when ``title``."""
+    return ("<w:sectPr>" + "".join(f'<w:{kind}Reference w:type="{ref_type}" r:id="{rid}"/>' for kind, ref_type, rid in refs)
+            + ("<w:titlePg/>" if title else "") + "</w:sectPr>")
+
+
+def section_end(text: str, *refs: tuple[str, str, str], title: bool = False, runs: str = "") -> str:
+    """A paragraph ending a section: its text, then its w:sectPr in w:pPr."""
+    return f"<w:p><w:pPr>{sect_pr(*refs, title=title)}</w:pPr>{run(text)}{runs}</w:p>"
+
+
+SETTINGS_REL = rel("settings", "settings", "settings.xml")
+
+
+def settings(even: str | None = None) -> str:
+    """word/settings.xml, with w:evenAndOddHeaders (``""`` for no w:val) unless ``even`` is None."""
+    flag = "" if even is None else ("<w:evenAndOddHeaders/>" if even == "" else f'<w:evenAndOddHeaders w:val="{even}"/>')
+    return f'<w:settings xmlns:w="{W}">{flag}<w:defaultTabStop w:val="720"/></w:settings>'
+
+
+class HeaderFooterTests(unittest.TestCase):
+    """Headers and footers show with the section that uses them, without part names (#98)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-headers-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def extraction(self, body: str, parts: dict[str, str], *, extra: dict[str, str] | None = None,
+                   relationships: str = "", name: str = "essay.docx") -> Any:
+        """Extract a DOCX whose header and footer ``parts`` (``word/header1.xml``: XML) are related
+        to the document by their file name as relationship ID (``header1``)."""
+        from pilcrow.extract import extract
+
+        rels = "".join(rel(Path(part).stem, "header" if "header" in part else "footer", Path(part).name)
+                       for part in parts)
+        path = self.root / name
+        make_docx(path, body, extra={**parts, **(extra or {})}, relationships=rels + relationships)
+        return extract(path)
+
+    def extract(self, body: str, parts: dict[str, str], **kwargs: Any) -> tuple[str, dict[str, Any]]:
+        result = self.extraction(body, parts, **kwargs)
+        return result.prose, result.metadata
+
+    def assert_no_part_names(self, *results: Any) -> None:
+        for result in results:
+            for text in (result.prose, json.dumps(result.metadata)):
+                self.assertNotIn("word/header", text)
+                self.assertNotIn("word/footer", text)
+
+    def test_a_libreoffice_save_without_edits_changes_nothing(self) -> None:
+        # The #98 reproduction: LibreOffice writes the default header and footer as the
+        # second of three parts each, an empty even-page part first and a copy as the
+        # first-page part, without w:titlePg or w:evenAndOddHeaders, so Word shows only the
+        # default pair.
+        from pilcrow.review import review
+
+        head = paragraph("Running head")
+        foot = (f'<w:p>{run("Page ")}<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>'
+                + paragraph("Confidential footer"))
+        body = paragraph("Body text.")
+        word = self.extraction(
+            body + sect_pr(("header", "default", "header1"), ("footer", "default", "footer1")),
+            {"word/header1.xml": hf_part("hdr", head), "word/footer1.xml": hf_part("ftr", foot)}, name="word.docx")
+        libreoffice = self.extraction(
+            body + sect_pr(("header", "even", "header1"), ("header", "default", "header2"), ("header", "first", "header3"),
+                           ("footer", "even", "footer1"), ("footer", "default", "footer2"), ("footer", "first", "footer3")),
+            {"word/header1.xml": hf_part("hdr", "<w:p/>"), "word/header2.xml": hf_part("hdr", head),
+             "word/header3.xml": hf_part("hdr", head), "word/footer1.xml": hf_part("ftr", "<w:p/>"),
+             "word/footer2.xml": hf_part("ftr", foot), "word/footer3.xml": hf_part("ftr", foot)},
+            extra={"word/settings.xml": settings()}, relationships=SETTINGS_REL, name="lo.docx")
+        self.assertEqual(word.prose, "[Header]\n\nRunning head\n\n[/Header]\n\nBody text.\n\n"
+                                     "[Footer]\n\nPage [PAGE]\n\nConfidential footer\n\n[/Footer]\n")
+        self.assertEqual(libreoffice.outputs(), word.outputs())
+        report, changed = review(word, libreoffice)
+        self.assertFalse(changed, report)
+        self.assertTrue(report.startswith("Prose: no changes\n"), report)
+        self.assertEqual(word.metadata["fields"], [field_entry("PAGE", "footer")])
+        self.assertIn(HEADER_FOOTER_NOTE, word.metadata["warnings"])
+        self.assert_no_part_names(word, libreoffice)
+
+    def test_a_new_first_section_adds_only_its_own_text_and_header(self) -> None:
+        # The #98 reproduction: a Preface section inserted first takes header1.xml, and the
+        # chapters' headers move to header2.xml and header3.xml.
+        from pilcrow.review import review
+
+        def chapters(first: int) -> str:
+            return (section_end("Chapter A text.", ("header", "default", f"header{first}"))
+                    + paragraph("Chapter B text.") + sect_pr(("header", "default", f"header{first + 1}")))
+
+        before = self.extraction(chapters(1), {"word/header1.xml": hf_part("hdr", paragraph("Chapter A head")),
+                                               "word/header2.xml": hf_part("hdr", paragraph("Chapter B head"))},
+                                 name="before.docx")
+        after = self.extraction(section_end("Preface text.", ("header", "default", "header1")) + chapters(2),
+                                {"word/header1.xml": hf_part("hdr", paragraph("Preface head")),
+                                 "word/header2.xml": hf_part("hdr", paragraph("Chapter A head")),
+                                 "word/header3.xml": hf_part("hdr", paragraph("Chapter B head"))}, name="after.docx")
+        self.assertEqual(before.prose, "[Header]\n\nChapter A head\n\n[/Header]\n\nChapter A text.\n\n"
+                                       "[Header]\n\nChapter B head\n\n[/Header]\n\nChapter B text.\n")
+        self.assertEqual(after.prose, "[Header]\n\nPreface head\n\n[/Header]\n\nPreface text.\n\n" + before.prose)
+        report, changed = review(before, after)
+        self.assertTrue(changed)
+        diff = report.split("\n\n", 1)[0].splitlines()[1:]
+        # Only the new section's lines are added; the chapters' headers are unchanged context.
+        self.assertEqual([line for line in diff if line[:1] in "+-~" and line[1:].strip()
+                          and not line.startswith(("+++", "---"))],
+                         ["+[Header]", "+Preface head", "+[/Header]", "+Preface text."], report)
+        self.assert_no_part_names(before, after)
+
+    def test_first_page_headers_show_only_with_different_first_page(self) -> None:
+        def prose(first_text: str, *, title: bool) -> tuple[str, dict[str, Any]]:
+            return self.extract(paragraph("Body.") + sect_pr(("header", "default", "header1"), ("header", "first", "header2"),
+                                                             ("footer", "first", "footer1"), title=title),
+                                {"word/header1.xml": hf_part("hdr", paragraph("Default head")),
+                                 "word/header2.xml": hf_part("hdr", paragraph(first_text)),
+                                 "word/footer1.xml": hf_part("ftr", paragraph("First foot"))})
+
+        off, meta = prose("First head", title=False)
+        self.assertEqual(off, "[Header]\n\nDefault head\n\n[/Header]\n\nBody.\n")
+        self.assertIn(HEADER_FOOTER_NOTE, meta["warnings"])
+        # Editing an inactive first-page header changes nothing; the coverage note discloses it.
+        self.assertEqual(prose("Edited first head", title=False), (off, meta))
+        on, _ = prose("First head", title=True)
+        self.assertEqual(on, "[Header]\n\nDefault head\n\n[/Header]\n\n[First-page header]\n\nFirst head\n\n"
+                             "[/First-page header]\n\nBody.\n\n[First-page footer]\n\nFirst foot\n\n[/First-page footer]\n")
+        self.assertEqual(prose("Edited first head", title=True)[0], on.replace("First head", "Edited first head"))
+        # w:titlePg w:val="0" is off.
+        self.assertEqual(self.extract(paragraph("Body.") + sect_pr(("header", "first", "header1")).replace(
+            "</w:sectPr>", '<w:titlePg w:val="0"/></w:sectPr>'), {"word/header1.xml": hf_part("hdr", paragraph("First"))})[0],
+            "Body.\n")
+
+    def test_even_page_headers_show_only_with_different_odd_and_even_pages(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Odd head")),
+                 "word/header2.xml": hf_part("hdr", paragraph("Even head"))}
+        body = paragraph("Body.") + sect_pr(("header", "even", "header2"), ("header", "default", "header1"))
+        for even, shown in ((None, False), ("", True), ("1", True), ("true", True), ("0", False), ("off", False)):
+            with self.subTest(even=even):
+                prose, _ = self.extract(body, parts, extra={"word/settings.xml": settings(even)}, relationships=SETTINGS_REL)
+                block = "[Even-page header]\n\nEven head\n\n[/Even-page header]\n\n" if shown else ""
+                self.assertEqual(prose, f"[Header]\n\nOdd head\n\n[/Header]\n\n{block}Body.\n")
+        # Without a settings part there are no even-page headers.
+        self.assertEqual(self.extract(body, parts)[0], "[Header]\n\nOdd head\n\n[/Header]\n\nBody.\n")
+
+    def test_sections_inherit_headers_and_a_shared_part_shows_once(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Head one")),
+                 "word/header2.xml": hf_part("hdr", paragraph("Head two")),
+                 "word/footer1.xml": hf_part("ftr", paragraph("Foot one"))}
+        # Section 2 has no references, so it inherits section 1's; section 3 names header1 again.
+        body = (section_end("One.", ("header", "default", "header1"), ("footer", "default", "footer1"))
+                + section_end("Two.") + paragraph("Three.") + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "Two.\n\nThree.\n")
+        # A section's own header shows at its start, after the previous section's footer.
+        body = (section_end("One.", ("header", "default", "header1"), ("footer", "default", "footer1"))
+                + section_end("Two.", ("header", "default", "header2")) + paragraph("Three.")
+                + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "[Header]\n\nHead two\n\n[/Header]\n\nTwo.\n\nThree.\n")
+        # An inherited first-page header shows where Different First Page turns it on.
+        body = (section_end("One.", ("header", "default", "header1"), ("header", "first", "header2"))
+                + paragraph("Two.") + sect_pr(title=True))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n"
+                                "[First-page header]\n\nHead two\n\n[/First-page header]\n\nTwo.\n")
+
+    def test_images_of_headers_word_does_not_show_are_left_out(self) -> None:
+        # An image only an inactive first-page header uses neither warns nor names its part, so
+        # adding, renaming or swapping it changes nothing; the active header's image is recorded.
+        def outputs(first: str, media: dict[str, str]) -> dict[str, bytes]:
+            rels = "".join(image_rel(Path(name).stem, "media/" + Path(name).name) for name in media)
+            return self.extraction(
+                paragraph("Body.") + sect_pr(("header", "default", "header1"), ("header", "first", "header2")),
+                {"word/header1.xml": hf_part("hdr", anchored("Logo:", picture("logo"))),
+                 "word/header2.xml": hf_part("hdr", first)},
+                extra={"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                       f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>',
+                       "word/_rels/header2.xml.rels": f'<Relationships xmlns="{PKG_R}">{rels}</Relationships>',
+                       **media}).outputs()
+
+        plain = outputs(paragraph("First"), {})
+        meta = json.loads(plain[".meta.json"])
+        self.assertEqual(meta["images"], [image_entry("logo", "header")])
+        self.assertFalse(any("Unrendered package part" in warning for warning in meta["warnings"]))
+        for name, data in (("word/media/seal.png", "seal"), ("word/media/renamed.png", "seal"),
+                           ("word/media/logo.png", "logo")):
+            with self.subTest(name=name):
+                rid = Path(name).stem
+                self.assertEqual(outputs(anchored("First", picture(rid)), {name: data}), plain)
+
+    def test_unreferenced_and_missing_references_show_nothing(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Orphan head"))}
+        prose, meta = self.extract(paragraph("Body.") + "<w:sectPr/>", parts)
+        self.assertEqual(prose, "Body.\n")
+        self.assertIn(HEADER_FOOTER_NOTE, meta["warnings"])
+        self.assertFalse(any("Unrendered package part" in warning for warning in meta["warnings"]))
+        # A reference to an unknown relationship shows no header.
+        prose, _ = self.extract(paragraph("Body.") + sect_pr(("header", "default", "nope")), parts)
+        self.assertEqual(prose, "Body.\n")
+        # A section break inside a content control still ends its section.
+        sdt = f'<w:sdt><w:sdtContent>{section_end("One.", ("header", "default", "header1"))}</w:sdtContent></w:sdt>'
+        prose, _ = self.extract(sdt + paragraph("Two.") + "<w:sectPr/>", parts)
+        self.assertEqual(prose, "[Header]\n\nOrphan head\n\n[/Header]\n\nOne.\n\nTwo.\n")
+
+    def test_footers_follow_the_notes_and_boxes_of_the_section_end(self) -> None:
+        parts = {"word/footer1.xml": hf_part("ftr", paragraph("Foot")),
+                 "word/footnotes.xml": notes_part(note("1", "A note.")),
+                 "word/header1.xml": hf_part("hdr", paragraph("Next head"))}
+        body = (section_end("End.", ("footer", "default", "footer1"),
+                            runs=note_ref("1") + f"<w:r>{vml_text_box(paragraph('Boxed.'))}</w:r>")
+                + paragraph("Next.") + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts, relationships=rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(prose, "End.[^footnote]\n\n[Footnote]\n\nA note.\n\n[/Footnote]\n\n[Text box]\n\nBoxed.\n\n"
+                                "[/Text box]\n\n[Footer]\n\nFoot\n\n[/Footer]\n\n[Header]\n\nNext head\n\n[/Header]\n\nNext.\n")
+
+    def test_tables_notes_fields_and_comments_in_headers_and_footers(self) -> None:
+        from pilcrow.review import review
+
+        def footer(field: str) -> str:
+            return hf_part("ftr", f'<w:p>{start("1")}{run("Signed")}{end("1")}{field}</w:p>')
+
+        header = hf_part("hdr", "<w:tbl><w:tr><w:tc>" + paragraph("Cell head") + "</w:tc></w:tr></w:tbl>"
+                         + claim("Noted head", "1"))
+        body = paragraph("Body.") + sect_pr(("header", "default", "header1"), ("footer", "default", "footer1"))
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/footnotes.xml": notes_part(note("1", "Head note."))}
+        relationships = COMMENTS_REL + rel("footnotes", "footnotes", "footnotes.xml")
+        before = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer("")},
+                                 extra=extra, relationships=relationships, name="before.docx")
+        quote = complex_field(code(' QUOTE "x" '), run("x"))
+        after = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer(quote)},
+                                extra=extra, relationships=relationships, name="after.docx")
+        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell head\n\n[/Row]\n\n[/Table]\n\n"
+                                       "Noted head[^footnote]\n\n[Footnote]\n\nHead note.\n\n[/Footnote]\n\n[/Header]\n\n"
+                                       "Body.\n\n[Footer]\n\nSigned\n\n[/Footer]\n")
+        comment = next(entry for entry in before.metadata["review"] if entry["kind"] == "comment")
+        self.assertEqual((comment["anchor"], comment["anchor_part"]), ("Signed", "footer"))
+        self.assertEqual(after.metadata["fields"], [field_entry('QUOTE "x"', "footer")])
+        report, changed = review(before, after)
+        self.assertTrue(changed)
+        self.assertIn('field 1 (QUOTE) in footer', report)
+        self.assert_no_part_names(before, after)
+
+    def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
+        # The NoteTests pin's document without its header, with section breaks: unchanged by #98.
+        path = self.root / "essay.docx"
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented text.")}{end("1")}</w:p>'
+                + section_end("Section end.")
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.")))
+                + equation("y") + paragraph("After math.") + claim("Claim.", "1")
+                + '<w:sectPr><w:titlePg/></w:sectPr>')
+        extra = {"word/comments.xml": comments_part({"1": "Check."}),
+                 "word/footnotes.xml": notes_part(note("1", "A note.")), "word/settings.xml": settings(""),
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL + SETTINGS_REL
+                  + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(extract_outputs(path), {
+            ".prose.md": "50efc00aaf1a8cd70261158fc136acfd4e3e9e1eaad8140e4d436c348bb7c40c",
+            ".meta.json": "c4979476aa2782fa5bb1b72fcb7e0e005417b9274db8ba5d6ae2476558b4a715",
         })
 
 

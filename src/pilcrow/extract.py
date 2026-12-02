@@ -105,6 +105,10 @@ UNREFERENCED_NOTE_NOTE = ("Some footnotes or endnotes are not referenced where t
                           "they are listed under Unreferenced notes at the end of prose.")
 UNCLOSED_COMMENT_NOTE = ("Some comment ranges are missing a start or an end; their anchors run "
                          "from the start or to the end of the story part.")
+HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
+                      "that uses them, each part once, without part names; first-page and even-page ones Word "
+                      "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
+                      "ones are left out and not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
 # Fields whose saved result Word and LibreOffice recompute without an edit (dates and times on
@@ -156,6 +160,12 @@ NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuation
 # Stands in for a note's block until every note is read. XML text cannot hold U+0000,
 # so no document text can look like one.
 NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
+# Stands in for the header and footer blocks at a section boundary until they are read.
+SECTION_PLACEHOLDER = re.compile("\x00s([0-9]+)\x00")
+# Header and footer reference types in the order a section's blocks show them.
+HEADER_FOOTER_TYPES = ("default", "first", "even")
+# Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
+SECTION_CONTAINERS = frozenset(map(w, ("sdt", "sdtContent", "customXml", "ins", "moveTo")))
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
@@ -492,6 +502,28 @@ def on_off(value: str) -> bool:
     return value.strip(" \t\r\n") in {"1", "true", "on"}
 
 
+def flag(node: Element | None) -> bool:
+    """Read an on/off property such as w:titlePg: present and on unless its w:val says otherwise."""
+    return node is not None and (node.get(w("val")) is None or on_off(attr(node, "val")))
+
+
+def header_footer_label(kind: str, ref_type: str) -> str:
+    """The label of a header or footer block, and its location in metadata: "header",
+    "first-page header", "even-page footer", …"""
+    return {"first": "first-page ", "even": "even-page "}.get(ref_type, "") + kind
+
+
+def section_breaks(node: Element) -> Iterator[tuple[Element, Element]]:
+    """Each body-level paragraph that ends a section, with its w:sectPr, in document order."""
+    for child in node:
+        if child.tag == w("p"):
+            sect = child.find("w:pPr/w:sectPr", NS)
+            if sect is not None:
+                yield child, sect
+        elif child.tag in SECTION_CONTAINERS:
+            yield from section_breaks(child)
+
+
 def number_id(value: str) -> str:
     """One spelling per numbering ID, so "1", "+1" and "01" name the same definition."""
     number = decimal(value)
@@ -685,6 +717,9 @@ class Reader:
         self.unshown_notes: set[tuple[str, str]] = set()
         # While a note's own text is read, a reference in it shows its marker only.
         self.in_note = False
+        # Body paragraph ending a section -> its section boundary's placeholder, for the
+        # boundaries that show header or footer blocks.
+        self.section_ends: dict[Element, str] = {}
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -1722,6 +1757,10 @@ class Reader:
             index += 1
             if child.tag == w("p"):
                 value = self.paragraph(children[first:index])
+                # A section's headers and footers follow the paragraph that ends it.
+                breaks = [self.section_ends[p] for p in children[first:index] if p in self.section_ends]
+                if breaks:
+                    value = "\n\n".join(part for part in (value, *breaks) if part)
             elif child.tag == w("tbl"):
                 value = self.table(child)
             elif child.tag in {w("sectPr"), w("tcPr"), w("trPr"), w("tblPr"), w("tblGrid"), w("sdtPr"), w("sdtEndPr")}:
@@ -1909,8 +1948,9 @@ class Reader:
         return bool(frames) and all(len(frame) and all(item.tag in RECOGNISED_GRAPHICS for item in frame)
                                     for frame in frames)
 
-    def render_part(self, part: str, tree: Element) -> str:
-        self.part, self.rels = part, self.relationships(part)
+    def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
+        """Render a story part; metadata records ``label`` as its location when given."""
+        self.part, self.rels = label or part, self.relationships(part)
         self.story, self.open_ranges = [], {}
         self.audit(tree)
         value = self.blocks(tree)
@@ -1925,6 +1965,81 @@ class Reader:
             self.warn("Unclosed field codes found; saved display text may be incomplete.")
             while len(self.field_stack) > base:
                 self.close_field()
+
+    def header_footer_plan(self, body: Element, main_rels: Relationships) -> list[list[tuple[str, str]]]:
+        """The header and footer blocks at each section boundary, as (label, part) in order.
+
+        Boundary 0 is the start of the body, boundary k the end of section k - 1 and the start
+        of section k, and the last boundary the end of the body. Only what Word shows counts: a
+        first-page reference needs w:titlePg, an even-page one w:evenAndOddHeaders; a section
+        without a reference of a type inherits the previous section's; and a part shows once,
+        where it first shows.
+        """
+        targets = {rid: target for rid, (kind, target, external) in main_rels.items()
+                   if kind in {"header", "footer"} and not external}
+        settings = next((target for kind, target, external in main_rels.values()
+                         if kind == "settings" and not external and target in self.names), None)
+        even = settings is not None and flag(self.xml(settings).find("w:evenAndOddHeaders", NS))
+        breaks = list(section_breaks(body))
+        sections: list[Element | None] = [sect for _, sect in breaks]
+        sections.append(body.find("w:sectPr", NS))
+        for paragraph, _ in breaks:
+            self.section_ends[paragraph] = ""
+        plan: list[list[tuple[str, str]]] = [[] for _ in range(len(sections) + 1)]
+        current: dict[tuple[str, str], str | None] = {}
+        shown: set[str] = set()
+        for index, sect in enumerate(sections):
+            if sect is not None:
+                for kind in ("header", "footer"):
+                    for ref in sect.findall(f"w:{kind}Reference", NS):
+                        ref_type = attr(ref, "type", "default")
+                        if ref_type in HEADER_FOOTER_TYPES:
+                            current[kind, ref_type] = targets.get(ref.get(f"{{{R}}}id"))
+            title = sect is not None and flag(sect.find("w:titlePg", NS))
+            active = {"default": True, "first": title, "even": even}
+            for kind, boundary in (("header", index), ("footer", index + 1)):
+                for ref_type in HEADER_FOOTER_TYPES:
+                    part = current.get((kind, ref_type))
+                    if active[ref_type] and part is not None and part not in shown:
+                        shown.add(part)
+                        plan[boundary].append((header_footer_label(kind, ref_type), part))
+        for boundary, (paragraph, _) in enumerate(breaks, start=1):
+            if plan[boundary]:
+                self.section_ends[paragraph] = f"\x00s{boundary}\x00"
+            else:
+                del self.section_ends[paragraph]
+        return plan
+
+    def linked_parts(self, part: str) -> list[str]:
+        """The package parts ``part`` relates to, without failing on relationships no rendered
+        story reads: an unreadable or escaping relationship simply links nowhere here."""
+        if part in self.part_rels:
+            return [target for _, target, external in self.part_rels[part].values() if not external]
+        path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+        if path not in self.names:
+            return []
+        try:
+            rels = self.xml(path)
+        except DocumentError:
+            return []
+        targets = []
+        for rel in rels:
+            if rel.get("TargetMode") != "External":
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
+                if not target.startswith("../"):
+                    targets.append(target)
+        return targets
+
+    def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
+        """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
+        seen: set[str] = set()
+        stack = [part for part in starts if part not in skip]
+        while stack:
+            part = stack.pop()
+            if part not in seen:
+                seen.add(part)
+                stack.extend(target for target in self.linked_parts(part) if target not in skip)
+        return seen
 
     def extract(self) -> Extraction:
         if "word/document.xml" not in self.names:
@@ -1960,9 +2075,16 @@ class Reader:
                     if node.tag == f"{{{W15}}}commentEx" and key:
                         extended.setdefault(key, node)
                 supported.add(target)
-        # All supported related stories are distinct; never combine headers with body prose.
+        # All supported related stories are distinct. Headers and footers are placed by section.
         stories = sorted({(kind, target) for kind, target, external in main_rels.values()
-                          if kind in {"footnotes", "endnotes", "comments", "header", "footer"} and not external})
+                          if kind in {"footnotes", "endnotes", "comments"} and not external})
+        header_footer_parts = sorted({target for kind, target, external in main_rels.values()
+                                      if kind in {"header", "footer"} and not external})
+        for part in header_footer_parts:
+            if part not in self.names:
+                raise DocumentError(f"missing related part {part}")
+            supported.add(part)
+        plan = self.header_footer_plan(body, main_rels) if header_footer_parts else []
         # Notes are indexed before any reference is read, so each reference knows its note.
         note_trees: dict[str, Element] = {}
         for kind, part in stories:
@@ -1973,6 +2095,10 @@ class Reader:
                     if attr(note, "type") not in NOTE_SEPARATORS:
                         self.notes.setdefault((kind[:-1], number_id(attr(note, "id"))), note)
         prose = [self.render_part("word/document.xml", body)]
+        if plan:
+            self.warn(HEADER_FOOTER_NOTE)
+            # The first section's headers open the prose; the last section's footers close the body.
+            prose = ["\x00s0\x00" if plan[0] else "", *prose, f"\x00s{len(plan) - 1}\x00" if plan[-1] else ""]
         # Each note's text as rendered, read where notes were always read so metadata keeps its
         # order, then placed after its reference; notes nothing references follow at the end.
         note_texts: dict[Element, tuple[str, str]] = {}
@@ -2003,9 +2129,15 @@ class Reader:
                         note_texts[note] = singular, self.render_part(part, note)
                     finally:
                         self.in_note = False
-            else:
-                prose.append(f"## {kind.title()} ({part})\n\n" + self.render_part(part, tree))
-                self.warn("Headers and footers are shown by part; page/section placement is not reconstructed.")
+        # Header and footer blocks, read in prose order once the body and notes are read.
+        sections: list[str] = []
+        for boundary in plan:
+            rendered: list[str] = []
+            for label, part in boundary:
+                text = self.render_part(part, self.xml(part), label)
+                marker = label[0].upper() + label[1:]
+                rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+            sections.append("\n\n".join(rendered))
         # A comment's position among all comments, by the paraId that w15:commentEx refers to.
         # Raw comment IDs and paraIds change when Word re-saves, so neither is recorded.
         positions: dict[str, int] = {}
@@ -2027,6 +2159,12 @@ class Reader:
                 self.warn(UNANCHORED_COMMENT_NOTE)
         supported.update(self.media)
         supported.update(self.chart_hashes)
+        # Parts only a header or footer Word does not show relates to (its images, charts, …)
+        # are left out with it, so they neither warn nor name their parts.
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        if unshown:
+            kept = self.reachable(["word/document.xml"], unshown)
+            supported.update(self.reachable(unshown, set()) - kept)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
@@ -2058,7 +2196,8 @@ class Reader:
         if self.objects:
             # Only when present, so documents without any of these objects keep their companions.
             metadata["objects"] = self.objects
-        text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], "\n\n".join(p for p in prose if p))
+        text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
+        text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
         return Extraction(text.rstrip() + "\n", metadata)
 
 
