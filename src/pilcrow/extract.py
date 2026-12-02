@@ -553,10 +553,13 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     the same container when this one is a paragraph whose mark is a tracked deletion, else None.
 
     Only markers without text (comment ranges, bookmarks, proofing marks) may sit between
-    them; anything else (a table, a content control, a block-level tracked change, an
-    equation, or the container's end) ends the chain, so a join never crosses a container.
+    them; a section break (w:pPr/w:sectPr) or anything else (a table, a content control, a
+    block-level tracked change, an equation, or the container's end) ends the chain, so a join
+    never crosses a section or container.
     """
-    if children[index].tag != w("p") or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index])):
+    if (children[index].tag != w("p")
+            or children[index].find("w:pPr/w:sectPr", NS) is not None
+            or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index]))):
         return None
     for following in range(index + 1, len(children)):
         tag = children[following].tag
@@ -785,13 +788,13 @@ class Reader:
         self.warnings.add(message)
 
     def raw_text(self, node: Element) -> str:
-        # The fields open where ``node`` is read, as one field standing for them all: whether
-        # ``node`` sits in a field's code or a hidden field, and whether in a volatile field's
-        # result, whose token is already prose.
-        outer = OpenField([], None, self.in_field_code(), code=False,
-                          volatile=self.volatile_simple > 0
-                          or any(field.volatile for field in self.field_stack[self.field_base:]))
-        return normalize(self.raw_pieces(node, [outer]))
+        # Start from a local copy of this story's open fields (after a sentinel for any enclosing
+        # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
+        # nested-code state without mutating self.field_stack.
+        fields = [OpenField([], None, self.hidden_simple > 0, code=False, volatile=self.volatile_simple > 0),
+                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile)
+                    for field in self.field_stack[self.field_base:])]
+        return normalize(self.raw_pieces(node, fields))
 
     def raw_pieces(self, node: Element, fields: list[OpenField]) -> str:
         """The text and deleted text in ``node``, tabs and line breaks as spaces and ruby as in
@@ -799,7 +802,7 @@ class Reader:
 
         Fields are read as in prose for volatile fields only: one shows its token, not its
         result, and none when nested in another field's code. ``fields`` holds the fields open
-        so far, innermost last, after the one standing for those open where reading began.
+        so far, innermost last, after a sentinel for any enclosing w:fldSimple.
         """
         hiding = any(field.volatile for field in fields)
         in_code = any(field.code or field.hidden for field in fields)
@@ -1864,7 +1867,9 @@ class Reader:
                 branch = self.branch(child)
                 if branch is None:
                     self.skip_markers(child)
-                visible = self.deleted_content(branch) if branch is not None else True
+                    visible = True
+                else:
+                    visible = self.deleted_content(branch) or visible
                 continue
             elif tag in EQUATIONS or local in {"sym", "noBreakHyphen", "softHyphen", "drawing", "pict", "object", "altChunk"}:
                 visible = True

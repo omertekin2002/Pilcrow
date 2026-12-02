@@ -4833,6 +4833,18 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
         self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
         self.assertEqual(meta["review"], [])
 
+    def test_a_deleted_rows_empty_alternate_content_does_not_clear_the_warning(self) -> None:
+        # Plain text before an AlternateContent whose chosen branch holds no visible text
+        # outside a deletion must keep the warning and still record the branch's deletion.
+        alt = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+               f'<w:txbxContent><w:p>{deleted("Box gone", "Ada")}</w:p></w:txbxContent>'
+               f"</mc:Choice></mc:AlternateContent>")
+        cells = f"<w:tc><w:p><w:r><w:t>Untracked.</w:t>{alt}</w:r></w:p></w:tc>"
+        prose, meta = self.extract(self.table(tracked_row("del", cells)))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [("del", "Ada", "Box gone")])
+
     def test_a_comment_in_a_deleted_row_keeps_its_anchor(self) -> None:
         cells = f"<w:tc><w:p>{start('1')}{deleted('B')}{end('1')}</w:p></w:tc>"
         _, meta = self.extract(self.table(tracked_row("del", cells)),
@@ -5023,6 +5035,26 @@ class VolatileFieldTests(unittest.TestCase):
 
         before = extract(self.path).outputs()
         make_docx(self.path, body("2 June 2026"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_tracked_changes_spanning_a_volatile_field_boundary_keep_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(date: str) -> str:
+            # Insertion starts in the field's code and contains its separate, cached result and end.
+            over_separate = (f'<w:p>{field_char("begin")}{code(" DATE ")}'
+                             f'<w:ins w:id="10" w:author="Ada">{field_char("separate")}{run(date)}{field_char("end")}</w:ins></w:p>')
+            # Insertion starts in the field's result, crosses its end, and adds text after it.
+            over_end = (f'<w:p>{field_char("begin")}{code(" DATE ")}{field_char("separate")}'
+                        f'<w:ins w:id="11" w:author="Ben">{run(date)}{field_char("end")}{run(" signed")}</w:ins></w:p>')
+            return over_separate + over_end
+
+        prose, meta = self.extract(body("1 May 2026"))
+        self.assertEqual(prose, "[DATE]\n\n[DATE] signed\n")
+        self.assertEqual([(entry["kind"], entry["author"], entry["text"]) for entry in meta["review"]],
+                         [("ins", "Ada", "[DATE]"), ("ins", "Ben", "signed")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("2 June 2026"))
         self.assertEqual(extract(self.path).outputs(), before)
 
     def test_a_volatile_field_in_a_comment_reads_as_its_token(self) -> None:
@@ -5450,6 +5482,15 @@ class HeaderFooterTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertIn('field 1 (QUOTE) in footer', report)
         self.assert_no_part_names(before, after)
+
+    def test_a_deleted_paragraph_mark_at_a_section_break_does_not_join_sections(self) -> None:
+        first = f'<w:p><w:pPr>{mark()}{sect_pr(("footer", "default", "footer1"))}</w:pPr>{run("Section one.")}</w:p>'
+        second = paragraph("Section two.") + sect_pr(("header", "default", "header1"))
+        prose, meta = self.extract(first + second, {"word/footer1.xml": hf_part("ftr", paragraph("Foot one")),
+                                                    "word/header1.xml": hf_part("hdr", paragraph("Head two"))})
+        self.assertEqual(prose, "Section one.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "[Header]\n\nHead two\n\n[/Header]\n\nSection two.\n")
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
 
     def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
         # The NoteTests pin's document without its header, with section breaks: unchanged by #98.
