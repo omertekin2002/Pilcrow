@@ -11,6 +11,9 @@ NUMBER_ABBREVIATIONS = frozenset(
     "approx ca ch chap sec secs art arts para paras fn nos "
     "jan feb mar apr jun jul aug sep sept oct nov dec".split()
 )
+# A caption number from a SEQ field, shown in place of its digits, so "Ch. [SEQ]" stays one
+# sentence like "Ch. 3".
+SEQ_TOKEN = "[SEQ]"
 # Split only after terminal punctuation followed by whitespace. Keep closing quotes
 # and reference brackets with the sentence. Decimal points have no following space.
 BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
@@ -54,7 +57,8 @@ def sentences(text: str) -> list[str]:
             if token:
                 lower = token.lower()
                 if (lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
-                        or (lower in NUMBER_ABBREVIATIONS and following.isdecimal())):
+                        or (lower in NUMBER_ABBREVIATIONS
+                            and (following.isdecimal() or line.startswith(SEQ_TOKEN, end)))):
                     continue
             result.append(line[start: end].strip())
             start = end

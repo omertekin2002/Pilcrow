@@ -727,9 +727,17 @@ Page numbers, dates, times and document statistics from fields (`PAGE`,
 [PAGEREF]`. Word and LibreOffice recompute these results on open, print or save,
 so a save without edits, or the same document opened the next day, would
 otherwise show prose changes nobody made. Their codes are still recorded, so
-changing a date's format switch makes companions stale. Other fields (`REF`,
-`SEQ`, `CREATEDATE`, citations, a table of contents' entry text) keep their
-saved result.
+changing a date's format switch makes companions stale.
+Caption numbers from `SEQ` fields show as `[SEQ]`, so a caption reads
+`Figure [SEQ]: Results.`: Word renumbers every later caption as soon as one is
+inserted, so one new early figure would otherwise change every later caption in
+the prose diff. A `SEQ` field with a `\h` switch shows nothing, as in Word,
+unless a `\*` format switch overrides it. A
+locked field, or one that resets its number with `\r`, keeps its saved result,
+because Word doesn't renumber it. Cross-references (`REF`, `NOTEREF`) keep their
+saved text, so a reference that now points at another figure still shows as a
+prose change. Other fields (`CREATEDATE`, citations, a table of contents' entry
+text) keep their saved result too.
 Legacy form fields (`FORMCHECKBOX`, `FORMDROPDOWN`), common in contract, HR, and
 government templates, keep their state outside the text: Word writes no display
 text for them. Each checkbox's checked state and each dropdown's entries and
@@ -892,6 +900,13 @@ once, because their prose, comment anchors and tracked-change text now show
 `[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
 so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
 unchanged, and documents without these fields are unaffected.
+
+Upgrading from a version that showed caption numbers: documents with `SEQ`
+fields (Word's captions, such as `Figure 1`) report stale companions once,
+because their prose, comment anchors and tracked-change text now show `[SEQ]` in
+place of the number, and a coverage warning says so. Run `pilcrow export` and
+commit the refreshed companions. Field metadata is unchanged, and documents
+without `SEQ` fields are unaffected.
 
 Upgrading from a version that showed headers and footers by part name
 (`## Header (word/header1.xml)`) at the end of prose: documents with a header or

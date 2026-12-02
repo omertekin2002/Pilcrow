@@ -28,6 +28,7 @@ try:
         abstract_num,
         alt_chunk,
         anchored,
+        caption_docx,
         chart,
         chart_parts,
         checkbox,
@@ -78,6 +79,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         abstract_num,
         alt_chunk,
         anchored,
+        caption_docx,
         chart,
         chart_parts,
         checkbox,
@@ -948,9 +950,9 @@ class ReviewTests(unittest.TestCase):
         self.pilcrow("check", source, code=1)
 
     def test_a_changed_non_volatile_result_is_still_a_prose_change(self) -> None:
-        def body(ref: str, seq: str, citation: str) -> str:
-            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Figure ")
-                    + complex_field(code(r" SEQ Figure \* ARABIC "), run(seq)) + run(" shows it ")
+        def body(ref: str, note: str, citation: str) -> str:
+            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Note ")
+                    + complex_field(code(r" NOTEREF _Ref2 \h "), run(note)) + run(" shows it ")
                     + '<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>'
                     + citation + "</w:t></w:r></w:fldSimple>" + run(".") + "</w:p>")
 
@@ -959,8 +961,42 @@ class ReviewTests(unittest.TestCase):
         report = self.review()
         self.assertIn("-See section 2.", report)
         self.assertIn("+See section 4.", report)
-        self.assertIn("+Figure 5 shows it (Jones, 2025).", report)
+        self.assertIn("+Note 5 shows it (Jones, 2025).", report)
         self.assertNotIn("Fields:", report)
+
+    def test_inserting_an_early_caption_adds_one_caption_line(self) -> None:
+        # The #100 reproduction: one figure inserted before three captioned ones.
+        caption_docx(self.old, ["Setup", "Method", "Results"])
+        caption_docx(self.new, ["Overview", "Setup", "Method", "Results"], ref="4")
+        report = self.review()
+        prose = report.split("\n\nFields:")[0]
+        diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+        # The cross-reference keeps its saved text, so its refreshed result is still one changed line.
+        self.assertEqual(diff, ["+Figure [SEQ]: Overview.", "+", "-As Figure 3 shows, the rate rises.",
+                                "+As Figure 4 shows, the rate rises."])
+        self.assertEqual(self.section(report, "Fields"), ["+ added field 4 (SEQ) in word/document.xml"])
+
+    def test_renumbered_captions_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        caption_docx(self.old, ["Setup", "Method", "Results"])
+        caption_docx(self.new, ["Setup", "Method", "Results"], numbers=["4", "5", "6"])
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_seq_fields_changed_code_is_named_and_makes_check_stale(self) -> None:
+        caption_docx(self.old, ["Setup"])
+        caption_docx(self.new, ["Setup"], identifier="Table")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"), ["~ field 1 (SEQ) in word/document.xml: instruction changed"])
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
 
     def test_long_repetitive_metadata_is_aligned_quickly(self) -> None:
         # 4,000 identical field records: unchanged ones must not be aligned pairwise.
