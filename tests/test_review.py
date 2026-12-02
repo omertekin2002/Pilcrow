@@ -31,8 +31,11 @@ try:
         chart,
         chart_parts,
         checkbox,
+        claim,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         crossed_chart,
         described_picture,
         dropdown,
@@ -43,6 +46,8 @@ try:
         level,
         list_item,
         make_docx,
+        marked,
+        noted_docx,
         num,
         numbering,
         object_parts,
@@ -58,6 +63,7 @@ try:
         start,
         symbol,
         vml_wordart,
+        volatile_docx,
     )
     from .test_textconv import tree
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
@@ -75,8 +81,11 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         chart,
         chart_parts,
         checkbox,
+        claim,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         crossed_chart,
         described_picture,
         dropdown,
@@ -87,6 +96,8 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         level,
         list_item,
         make_docx,
+        marked,
+        noted_docx,
         num,
         numbering,
         object_parts,
@@ -102,6 +113,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         start,
         symbol,
         vml_wordart,
+        volatile_docx,
     )
     from test_textconv import tree  # type: ignore[no-redef]
 
@@ -224,6 +236,36 @@ class ReviewTests(unittest.TestCase):
         # Paragraphs are separated by blank lines: 6001 diff lines in all, 2000 shown.
         self.assertEqual(len(prose), 2001)
         self.assertEqual(prose[-1], "… 4001 more diff lines omitted")
+
+    # Footnotes and endnotes
+
+    def test_renumbered_notes_are_no_change(self) -> None:
+        # LibreOffice renumbers Word's separators -1/0 and notes 1, 2 to 0/1 and 2, 3 on save.
+        for path, first in ((self.old, -1), (self.new, 0)):
+            ids = [str(first + 2), str(first + 3)]
+            noted_docx(path, claim("First claim.", ids[0]) + claim("Second claim.", ids[1], kind="endnote"),
+                       [(ids[0], "Smith 2020.")], [(ids[1], "Jones 2021.")], first=first)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+
+    def test_a_new_early_footnote_adds_only_its_sentence_and_block(self) -> None:
+        noted_docx(self.old, claim("First claim.", "1") + claim("Second claim.", "2"),
+                   [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        noted_docx(self.new, claim("New claim.", "1") + claim("First claim.", "2") + claim("Second claim.", "3"),
+                   [("1", "New early note."), ("2", "Smith 2020."), ("3", "Jones 2021.")])
+        prose = self.section(self.review(), "Prose")
+        changed = [line for line in prose[2:] if not line.startswith((" ", "@@"))]
+        self.assertEqual(changed, ["+New claim.[^footnote]", "+", "+[Footnote]", "+", "+New early note.", "+",
+                                   "+[/Footnote]", "+"])
+        for kept in ("First claim.[^footnote]", "Smith 2020.", "Second claim.[^footnote]", "Jones 2021."):
+            self.assertNotIn("-" + kept, prose)
+
+    def test_editing_a_note_changes_only_its_block(self) -> None:
+        body = claim("First claim.", "1") + claim("Second claim.", "2")
+        noted_docx(self.old, body, [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        noted_docx(self.new, body, [("1", "Smith 2020."), ("2", "Jones 2022.")])
+        prose = self.section(self.review(), "Prose")
+        self.assertEqual([line for line in prose[2:] if not line.startswith((" ", "@@"))],
+                         ["-Jones 2021.", "+Jones 2022."])
 
     # Comments
 
@@ -478,6 +520,18 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.section(report, "Tracked changes"),
                          ['+ added tracked insertion by Ben: "Inserted words."'])
 
+    def test_a_tracked_row_deletion_is_listed(self) -> None:
+        def table(second: str) -> str:
+            return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{second}</w:tbl>"
+
+        make_docx(self.old, table(f"<w:tr><w:tc>{paragraph('B')}</w:tc></w:tr>"))
+        make_docx(self.new, table('<w:tr><w:trPr><w:del w:id="1" w:author="Rev"/></w:trPr><w:tc><w:p>'
+                                  '<w:del w:id="2" w:author="Rev"><w:r><w:delText>B</w:delText></w:r></w:del>'
+                                  "</w:p></w:tc></w:tr>"))
+        report = self.review()
+        self.assertIn("\n-[Row]\n-\n-[Cell]\n-\n-B\n", report)
+        self.assertEqual(self.section(report, "Tracked changes"), ['+ added tracked deletion by Rev: "B"'])
+
     def test_hyperlink_target_change(self) -> None:
         body = '<w:p><w:hyperlink r:id="link"><w:r><w:t>Visible label</w:t></w:r></w:hyperlink></w:p>'
         for path, target in ((self.old, "https://example.invalid/first"), (self.new, "https://example.invalid/second")):
@@ -655,16 +709,22 @@ class ReviewTests(unittest.TestCase):
         write(self.new, "3")
         report = self.review()
         # The prose shows what changed inside the equation; the fingerprint says which one changed.
-        self.assertIn("\n-Energy: [Math: E=mc^2][Unsupported sym]\n+Energy: [Math: E=mc^3][Unsupported sym]\n", report)
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^3]α\n", report)
         self.assertEqual(self.section(report, "Equations and symbols"), ["~ equation 1 (word/document.xml) changed"])
         marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
-        self.assertIn("\n~ Energy: [Math: E=mc^[-2-]{+3+}][Unsupported sym]\n", marked)
+        self.assertIn("\n~ Energy: [Math: E=mc^[-2-]{+3+}]α\n", marked)
         self.assertIn("\nEquations and symbols:\n~ equation 1 (word/document.xml) changed\n", marked)
+        # A Symbol-font character's edit shows in the prose too (#88); the fingerprint line is as before.
         write(self.new, char="F062")
-        self.assertEqual(self.section(self.review(), "Equations and symbols"),
+        report = self.review()
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^2]β\n", report)
+        self.assertNotIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Equations and symbols"),
                          ["~ symbol 1 (word/document.xml): F061 (Symbol) → F062 (Symbol)"])
         write(self.new, font="Wingdings")
-        self.assertEqual(self.section(self.review(), "Equations and symbols"),
+        report = self.review()
+        self.assertIn("\n-Energy: [Math: E=mc^2]α\n+Energy: [Math: E=mc^2][Unsupported sym]\n", report)
+        self.assertEqual(self.section(report, "Equations and symbols"),
                          ["~ symbol 1 (word/document.xml): F061 (Symbol) → F061 (Wingdings)"])
         write(self.new)
         self.assertNotIn("Equations and symbols", self.review(code=0))
@@ -749,6 +809,16 @@ class ReviewTests(unittest.TestCase):
         make_docx(self.new, f"<w:p>{run('Read ')}{ruby('漢字', 'かんし')}{run(' here.')}</w:p>")
         report = self.review()
         self.assertIn("\n-Read 漢字(かんじ) here.\n+Read 漢字(かんし) here.\n", report)
+
+    def test_a_tracked_paragraph_join_shows_in_the_prose_diff(self) -> None:
+        # Both documents also hold a tracked new paragraph, so before #90 their companions were
+        # byte-identical and the join was a silent edit.
+        tail = marked("A tracked new paragraph.", "ins")
+        make_docx(self.old, paragraph("The first half ends here") + paragraph("and the second half follows.") + tail)
+        make_docx(self.new, marked("The first half ends here") + paragraph("and the second half follows.") + tail)
+        report = self.review()
+        self.assertIn("\n-The first half ends here\n-\n-and the second half follows.\n"
+                      "+The first half ends hereand the second half follows.\n", report)
 
     def test_a_save_that_renumbers_chart_axes_is_no_change(self) -> None:
         # LibreOffice gives every c:axId and c:crossAx a new random value on each save (#77).
@@ -858,6 +928,39 @@ class ReviewTests(unittest.TestCase):
                       warnings)
         footer = self.section(report, "Coverage warnings (either side)")
         self.assertEqual(len(footer), len(set(footer)))
+
+    def test_refreshed_dates_and_page_numbers_are_not_prose_changes(self) -> None:
+        # The #96 reproduction: re-opened the next day, with one page added.
+        volatile_docx(self.old)
+        volatile_docx(self.new, "2 December 2026", "4", "13")
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+
+    def test_a_volatile_fields_changed_code_is_named_and_makes_check_stale(self) -> None:
+        volatile_docx(self.old)
+        volatile_docx(self.new, "2026-12-02", date_format="yyyy-MM-dd")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"), ["~ field 1 (DATE) in word/document.xml: instruction changed"])
+        source = self.root / "essay.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
+
+    def test_a_changed_non_volatile_result_is_still_a_prose_change(self) -> None:
+        def body(ref: str, seq: str, citation: str) -> str:
+            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Figure ")
+                    + complex_field(code(r" SEQ Figure \* ARABIC "), run(seq)) + run(" shows it ")
+                    + '<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>'
+                    + citation + "</w:t></w:r></w:fldSimple>" + run(".") + "</w:p>")
+
+        make_docx(self.old, body("section 2", "3", "(Smith, 2024)"))
+        make_docx(self.new, body("section 4", "5", "(Jones, 2025)"))
+        report = self.review()
+        self.assertIn("-See section 2.", report)
+        self.assertIn("+See section 4.", report)
+        self.assertIn("+Figure 5 shows it (Jones, 2025).", report)
+        self.assertNotIn("Fields:", report)
 
     def test_long_repetitive_metadata_is_aligned_quickly(self) -> None:
         # 4,000 identical field records: unchanged ones must not be aligned pairwise.

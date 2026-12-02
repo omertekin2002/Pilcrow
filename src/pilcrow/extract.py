@@ -100,10 +100,25 @@ COMMENT_NOTE = ("Comment text, authors, anchored text, replies, and resolved sta
                 "dates and rich formatting are not compared.")
 UNANCHORED_COMMENT_NOTE = ("Some comments are not anchored in any rendered part; "
                            "their anchor is recorded as null.")
+MISSING_NOTE_NOTE = "Some footnote or endnote references have no matching note."
+UNREFERENCED_NOTE_NOTE = ("Some footnotes or endnotes are not referenced where the document shows them; "
+                          "they are listed under Unreferenced notes at the end of prose.")
 UNCLOSED_COMMENT_NOTE = ("Some comment ranges are missing a start or an end; their anchors run "
                          "from the start or to the end of the story part.")
+HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
+                      "that uses them, each part once, without part names; first-page and even-page ones Word "
+                      "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
+                      "ones are left out and not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
+# Fields whose saved result Word and LibreOffice recompute without an edit (dates and times on
+# open, print or save; page numbers and counts whenever pagination moves). Prose shows a
+# [COMMAND] token in place of their result, so a save without edits changes nothing.
+VOLATILE_FIELDS = frozenset("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE NUMPAGES SECTIONPAGES "
+                            "SECTION PAGEREF NUMWORDS NUMCHARS FILESIZE".split())
+VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
+                       "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
+                       "their values are not compared.")
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
 MIB = 1024 * 1024
@@ -129,8 +144,28 @@ def w(name: str) -> str:
 
 
 COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("commentReference")})
+# Tracked changes to a paragraph mark, in its run properties (w:pPr/w:rPr): a deleted mark
+# joins the paragraph to the next one, an inserted mark starts a new paragraph.
+DELETED_MARKS = frozenset({w("del"), w("moveFrom")})
+INSERTED_MARKS = frozenset({w("ins"), w("moveTo")})
+# Block-level markers with no text, which a paragraph joins over to the next paragraph.
+JOIN_TRANSPARENT = COMMENT_MARKERS | frozenset(map(w, (
+    "bookmarkStart bookmarkEnd permStart permEnd proofErr "
+    "moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd").split()))
 # Marks rendered as one space: tabs (w:ptab is the positional tab of Word's header and footer
 # layouts) and line breaks.
+NOTE_REFERENCES = frozenset({w("footnoteReference"), w("endnoteReference")})
+# Notes Word draws as separators between the text and the notes, not as notes.
+NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuationNotice"})
+# Stands in for a note's block until every note is read. XML text cannot hold U+0000,
+# so no document text can look like one.
+NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
+# Stands in for the header and footer blocks at a section boundary until they are read.
+SECTION_PLACEHOLDER = re.compile("\x00s([0-9]+)\x00")
+# Header and footer reference types in the order a section's blocks show them.
+HEADER_FOOTER_TYPES = ("default", "first", "even")
+# Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
+SECTION_CONTAINERS = frozenset(map(w, ("sdt", "sdtContent", "customXml", "ins", "moveTo")))
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
@@ -162,6 +197,19 @@ def om(name: str) -> str:
 MATH_NOTE = ("Equations are shown as linear [Math: …] text; layout, fonts and alignment are not compared, "
              "and equation fingerprints are in objects.")
 SYMBOL_WARNING = "Unsupported sym: content is not rendered in prose; inspect the DOCX in Word."
+SYMBOL_NOTE = "Symbol-font characters (w:sym) are shown as their Unicode equivalents; the font is recorded in metadata."
+# The Symbol font's characters by code, from the standard Adobe Symbol encoding. Codes whose only
+# Unicode equivalent is in the Private Use Area (the radical, arrow and integral extenders and
+# the bracket and brace pieces) are left out, and so are the unassigned ones: they keep the
+# [Unsupported sym] placeholder. The serif and sans serif ®, © and ™ are the same characters.
+SYMBOL_FONT: dict[int, str] = {
+    **dict(zip(range(0x20, 0x60), " !∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_", strict=True)),
+    **dict(zip(range(0x61, 0x7F), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼", strict=True)),
+    **dict(zip(range(0xA0, 0xBD), "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…", strict=True)),
+    **dict(zip(range(0xBF, 0xE6), "↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑", strict=True)),
+    0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
+}
+SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
 # An equation's text is held between these marks inside a paragraph until its sentences are split.
 # XML 1.0 text cannot contain either character, so document text never holds them.
 MATH_START, MATH_END = "\x01", "\x02"
@@ -174,6 +222,17 @@ MATH_STRUCTURES = frozenset(map(om, "f sSup sSub sSubSup sPre rad d nary func li
                                     "box borderBox phant eqArr".split()))
 # A single atom needs no parentheses as an argument: only letters, a number, or one character.
 MATH_ATOM = re.compile(r"[^\W\d_]+|[0-9]+(?:\.[0-9]+)?|.", re.DOTALL)
+
+
+def field_command(instruction: str) -> str:
+    """A field instruction's command: its first word, normalized, as recorded in metadata."""
+    return normalize(instruction).split(" ", 1)[0]
+
+
+def volatile_token(instruction: str) -> str | None:
+    """The prose token shown in place of a volatile field's result, such as [PAGE], else None."""
+    command = field_command(instruction).upper()
+    return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
 def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
@@ -409,6 +468,19 @@ def attr(node: Element, name: str, default: str = "") -> str:
     return node.get(w(name), default)
 
 
+def symbol_text(node: Element) -> str | None:
+    """A w:sym's character when its font is Symbol and its code is in SYMBOL_FONT, else None.
+
+    Word writes the code in the font's private range (F020-F0FF); the same code without
+    the F0 prefix (0020-00FF) is the same character.
+    """
+    code = attr(node, "char")
+    if attr(node, "font").casefold() != "symbol" or not SYMBOL_CODE.fullmatch(code):
+        return None
+    value = int(code, 16)
+    return SYMBOL_FONT.get(value - 0xF000 if 0xF020 <= value <= 0xF0FF else value)
+
+
 def decimal(value: str) -> int | None:
     """Read an ST_DecimalNumber (xsd:integer): a sign and leading zeroes are valid.
 
@@ -430,10 +502,90 @@ def on_off(value: str) -> bool:
     return value.strip(" \t\r\n") in {"1", "true", "on"}
 
 
+def flag(node: Element | None) -> bool:
+    """Read an on/off property such as w:titlePg: present and on unless its w:val says otherwise."""
+    return node is not None and (node.get(w("val")) is None or on_off(attr(node, "val")))
+
+
+def header_footer_label(kind: str, ref_type: str) -> str:
+    """The label of a header or footer block, and its location in metadata: "header",
+    "first-page header", "even-page footer", …"""
+    return {"first": "first-page ", "even": "even-page "}.get(ref_type, "") + kind
+
+
+def section_breaks(node: Element) -> Iterator[tuple[Element, Element]]:
+    """Each body-level paragraph that ends a section, with its w:sectPr, in document order."""
+    for child in node:
+        if child.tag == w("p"):
+            sect = child.find("w:pPr/w:sectPr", NS)
+            if sect is not None:
+                yield child, sect
+        elif child.tag in SECTION_CONTAINERS:
+            yield from section_breaks(child)
+
+
 def number_id(value: str) -> str:
     """One spelling per numbering ID, so "1", "+1" and "01" name the same definition."""
     number = decimal(value)
     return value if number is None else str(number)
+
+
+def note_key(reference: Element) -> tuple[str, str]:
+    """A footnote or endnote reference's note, as (kind, ID)."""
+    kind = "footnote" if reference.tag == w("footnoteReference") else "endnote"
+    return kind, number_id(attr(reference, "id"))
+
+
+def note_block(kind: str, text: str) -> str:
+    """A note's text between [Footnote] and [/Footnote] (or [Endnote]) markers."""
+    label = kind.title()
+    return "\n\n".join((f"[{label}]", text or "(empty)", f"[/{label}]"))
+
+
+def mark_revisions(paragraph: Element) -> list[Element]:
+    """The tracked changes to a paragraph's mark (w:ins, w:del, w:moveFrom, w:moveTo in w:pPr/w:rPr)."""
+    marks = paragraph.find("w:pPr/w:rPr", NS)
+    return [] if marks is None else [mark for mark in marks if mark.tag in DELETED_MARKS | INSERTED_MARKS]
+
+
+def joined_paragraph(children: list[Element], index: int) -> int | None:
+    """Where Word's accepted view joins ``children[index]``: the index of the next paragraph in
+    the same container when this one is a paragraph whose mark is a tracked deletion, else None.
+
+    Only markers without text (comment ranges, bookmarks, proofing marks) may sit between
+    them; a section break (w:pPr/w:sectPr) or anything else (a table, a content control, a
+    block-level tracked change, an equation, or the container's end) ends the chain, so a join
+    never crosses a section or container.
+    """
+    if (children[index].tag != w("p")
+            or children[index].find("w:pPr/w:sectPr", NS) is not None
+            or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index]))):
+        return None
+    for following in range(index + 1, len(children)):
+        tag = children[following].tag
+        if tag == w("p"):
+            return following
+        if tag not in JOIN_TRANSPARENT:
+            return None
+    return None
+
+
+def row_marks(row: Element) -> list[Element]:
+    """A table row's tracked insertion or deletion (w:ins, w:del in w:trPr): prose shows an
+    inserted row and leaves a deleted one out, recording the tracked changes inside either."""
+    props = row.find("w:trPr", NS)
+    return [] if props is None else [mark for mark in props if mark.tag in {w("ins"), w("del")}]
+
+
+def represented_marks(container: Element) -> Iterator[Element]:
+    """The paragraph-mark changes among ``container``'s paragraphs that prose applies: every
+    inserted mark, which starts a paragraph as prose does, and each deleted mark that joins
+    its paragraph to the next."""
+    children = list(container)
+    for index, child in enumerate(children):
+        if child.tag == w("p"):
+            joined = joined_paragraph(children, index) is not None
+            yield from (mark for mark in mark_revisions(child) if joined or mark.tag in INSERTED_MARKS)
 
 
 # An image's (alt text, alt title), each whitespace-normalised and "" when absent.
@@ -459,6 +611,20 @@ def alt_text(node: Element, inherited: AltText) -> AltText:
     if node.tag.startswith(f"{{{VML}}}") and "alt" in node.attrib:
         return normalize(node.get("alt", "")), ""
     return inherited
+
+
+@dataclass
+class OpenField:
+    """A complex field read up to its end: its instruction so far, the form state of a legacy
+    form field, whether its code part (begin to separate) is still being read, and whether it is
+    hidden, because it began inside another field's code or inside a hidden field, or because it
+    is a volatile field whose result its token replaces."""
+    instruction: list[str]
+    form: dict[str, Any] | None
+    hidden: bool
+    code: bool = True
+    # A volatile field past its separate: its result is hidden behind its token.
+    volatile: bool = False
 
 
 class DocumentError(ValueError):
@@ -504,8 +670,15 @@ class Reader:
         self.objects: list[dict[str, str | None]] = []
         # Inside an unselected mc:AlternateContent copy whose prose is still read.
         self.unselected = 0
-        # Open fields: instruction text so far, and the form state of a legacy form field.
-        self.field_stack: list[tuple[list[str], dict[str, Any] | None]] = []
+        # Open complex fields, innermost last.
+        self.field_stack: list[OpenField] = []
+        # Inside a w:fldSimple whose result is hidden, because it sits in another field's code.
+        self.hidden_simple = 0
+        # Inside a volatile w:fldSimple, whose result its token replaces.
+        self.volatile_simple = 0
+        # Open fields below this index belong to the story enclosing a text box being read,
+        # so they do not hide the box's own fields.
+        self.field_base = 0
         self.part = "word/document.xml"
         self.rels: Relationships = {}
         self.features: Counter[str] = Counter()
@@ -536,6 +709,20 @@ class Reader:
         self.parsed_bytes = 0
         # Story part -> its relationships, parsed once however many notes render from it.
         self.part_rels: dict[str, Relationships] = {}
+        # Footnote and endnote by (kind, ID), the first of each ID in part order, and the kinds
+        # that have a notes part. Raw note IDs only match references; they are never shown.
+        self.notes: dict[tuple[str, str], Element] = {}
+        self.note_kinds: set[str] = set()
+        # The notes shown after a reference, by (kind, ID), each -> its placeholder number, in
+        # reference order; and the notes referenced only where nothing shows (tracked deletions,
+        # fields nested in another field's code), which are not unreferenced.
+        self.note_refs: dict[tuple[str, str], int] = {}
+        self.unshown_notes: set[tuple[str, str]] = set()
+        # While a note's own text is read, a reference in it shows its marker only.
+        self.in_note = False
+        # Body paragraph ending a section -> its section boundary's placeholder, for the
+        # boundaries that show header or footer blocks.
+        self.section_ends: dict[Element, str] = {}
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -601,20 +788,57 @@ class Reader:
         self.warnings.add(message)
 
     def raw_text(self, node: Element) -> str:
-        return normalize(self.raw_pieces(node))
+        # Start from a local copy of this story's open fields (after a sentinel for any enclosing
+        # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
+        # nested-code state without mutating self.field_stack.
+        fields = [OpenField([], None, self.hidden_simple > 0, code=False, volatile=self.volatile_simple > 0),
+                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile)
+                    for field in self.field_stack[self.field_base:])]
+        return normalize(self.raw_pieces(node, fields))
 
-    def raw_pieces(self, node: Element) -> str:
+    def raw_pieces(self, node: Element, fields: list[OpenField]) -> str:
         """The text and deleted text in ``node``, tabs and line breaks as spaces and ruby as in
-        prose, reading only the rendered copy of a text box."""
+        prose, reading only the rendered copy of a text box.
+
+        Fields are read as in prose for volatile fields only: one shows its token, not its
+        result, and none when nested in another field's code. ``fields`` holds the fields open
+        so far, innermost last, after a sentinel for any enclosing w:fldSimple.
+        """
+        hiding = any(field.volatile for field in fields)
+        in_code = any(field.code or field.hidden for field in fields)
         if node.tag in {w("t"), w("delText")}:
-            return node.text or ""
+            return "" if hiding else node.text or ""
+        if node.tag == w("fldChar"):
+            kind = attr(node, "fldCharType")
+            if kind == "begin":
+                fields.append(OpenField([], None, in_code))
+            elif kind == "separate" and len(fields) > 1 and fields[-1].code:
+                field = fields[-1]
+                field.code = False
+                if (token := volatile_token("".join(field.instruction))) is not None:
+                    field.volatile = True
+                    return "" if hiding or field.hidden else token
+            elif kind == "end" and len(fields) > 1:
+                fields.pop()
+            return ""
+        if node.tag in {w("instrText"), w("delInstrText")}:
+            if len(fields) > 1 and fields[-1].code:
+                fields[-1].instruction.append(node.text or "")
+            return ""
+        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"))) is not None:
+            return "" if hiding or in_code else token
+        if hiding and node.tag in {w("sym"), w("ruby"), *SPACES}:
+            return ""
         if node.tag in SPACES:
             return " "
+        if node.tag == w("sym"):
+            return symbol_text(node) or ""
         if node.tag == w("ruby"):
             base, guide = ruby_parts(node)
-            return with_guide("".join(map(self.raw_pieces, base)), "".join(map(self.raw_pieces, guide)))
+            return with_guide("".join(self.raw_pieces(child, fields) for child in base),
+                              "".join(self.raw_pieces(child, fields) for child in guide))
         branch = self.branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
-        return "".join(self.raw_pieces(child) for child in (branch if branch is not None else node))
+        return "".join(self.raw_pieces(child, fields) for child in (branch if branch is not None else node))
 
     def branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent text box or equation to render, or None.
@@ -819,8 +1043,9 @@ class Reader:
         if tag in SPACES:
             return " "
         if tag == w("sym"):
-            self.warn(SYMBOL_WARNING)
-            return "[Unsupported sym]"
+            text = symbol_text(node)
+            self.warn(SYMBOL_WARNING if text is None else SYMBOL_NOTE)
+            return "[Unsupported sym]" if text is None else text
         if tag == f"{{{MC}}}AlternateContent":
             branch = self.image_branch(node)
             return "" if branch is None else "".join([self.math(child) for child in math_children(branch)])
@@ -870,8 +1095,28 @@ class Reader:
             return "; ".join(text for _, text in args.get("e", []))
         return math_arg(args, "e")  # m:box, m:borderBox, m:phant
 
+    def open_field(self) -> OpenField | None:
+        """The innermost field open in the story being read, if any."""
+        return self.field_stack[-1] if len(self.field_stack) > self.field_base else None
+
+    def hiding(self) -> bool:
+        """Whether text read now is inside a field nested in another field's code, which Word
+        never shows: only the outer field's result is visible."""
+        field = self.open_field()
+        return self.hidden_simple > 0 or (field is not None and field.hidden)
+
+    def in_field_code(self) -> bool:
+        """Whether a field beginning now is nested in another field's code, so its result is hidden."""
+        field = self.open_field()
+        return self.hiding() or (field is not None and field.code)
+
     def emit(self, text: str, anchored: str | None = None) -> str:
-        """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover."""
+        """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
+
+        Text inside a field nested in another field's code gives neither.
+        """
+        if self.hiding():
+            return ""
         if not self.unselected:
             self.story.append(text if anchored is None else anchored)
         return text
@@ -910,6 +1155,8 @@ class Reader:
         for descendant in node.iter():
             if descendant.tag in COMMENT_MARKERS:
                 self.comment_marker(descendant)
+            elif descendant.tag in NOTE_REFERENCES:
+                self.unshown_notes.add(note_key(descendant))
 
     def anchor(self, node: Element) -> tuple[str, list[str]]:
         """Read ``node`` inline and render the text boxes, charts and diagrams it anchors as separate blocks."""
@@ -1066,14 +1313,32 @@ class Reader:
         self.warn(TEXT_BOX_NOTE)
         # A text box is its own story: a range open around its anchor does not cover its
         # text, and a range inside it runs at most to the box's edges.
+        # Fields still open around its anchor do not hide its own fields either.
         outer = self.story, self.open_ranges, self.ruby_closes
+        fields = self.field_base, self.hidden_simple
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        self.field_base, self.hidden_simple = len(self.field_stack), 0
         try:
             value = self.blocks(box)
             self.close_open_ranges()
+            self.close_fields_from(self.field_base)
         finally:
             self.story, self.open_ranges, self.ruby_closes = outer
+            self.field_base, self.hidden_simple = fields
         return "\n\n".join(("[Text box]", value or "(empty)", "[/Text box]"))
+
+    def hidden_text_box(self, box: Element) -> None:
+        """Read a text box inside a hidden field, which shows nothing, for its metadata: its
+        fields, images and objects are recorded as in any text box."""
+        outer = self.story, self.open_ranges, self.ruby_closes
+        base = len(self.field_stack)
+        self.story, self.open_ranges, self.ruby_closes = [], {}, None
+        try:
+            self.blocks(box)
+            self.close_open_ranges()
+            self.close_fields_from(base)
+        finally:
+            self.story, self.open_ranges, self.ruby_closes = outer
 
     def inline(self, node: Element) -> str:
         tag = node.tag
@@ -1102,10 +1367,8 @@ class Reader:
             return self.emit("\u2011")
         if tag == w("softHyphen"):
             return self.emit("\u00ad")
-        if tag in {w("footnoteReference"), w("endnoteReference")}:
-            kind = "footnote" if tag == w("footnoteReference") else "endnote"
-            self.features[kind + " references"] += 1
-            return self.emit(f"[^{kind}-{attr(node, 'id')}]")
+        if tag in NOTE_REFERENCES:
+            return self.note_reference(node)
         if tag == w("hyperlink"):
             rid = node.get(f"{{{R}}}id")
             rel = self.rels.get(rid)
@@ -1121,21 +1384,39 @@ class Reader:
             if kind == "begin":
                 data = node.find("w:ffData", NS)
                 form = None if data is None else self.form_field(data)
-                self.field_stack.append(([], form))
+                self.field_stack.append(OpenField([], form, self.in_field_code()))
                 state = self.form_state(form)
+            elif kind == "separate" and self.field_stack:
+                field = self.field_stack[-1]
+                field.code = False
+                if (token := volatile_token("".join(field.instruction))) is not None:
+                    # The token stands for the result, which is hidden up to the field's end.
+                    state = self.volatile(token)
+                    field.hidden = field.volatile = True
             elif kind == "end" and self.field_stack:
                 self.close_field()
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
             return state
         if tag == w("instrText"):
             if self.field_stack:
-                self.field_stack[-1][0].append(node.text or "")
+                self.field_stack[-1].instruction.append(node.text or "")
             else:
                 self.record_field(node.text or "")
             return ""
         if tag == w("fldSimple"):
             self.record_field(attr(node, "instr"))
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
+            token = volatile_token(attr(node, "instr"))
+            if self.in_field_code() or token is not None:
+                shown = "" if token is None or self.in_field_code() else self.volatile(token)
+                volatile = int(token is not None)
+                self.hidden_simple += 1
+                self.volatile_simple += volatile
+                try:
+                    return shown + "".join(self.inline(child) for child in node)
+                finally:
+                    self.hidden_simple -= 1
+                    self.volatile_simple -= volatile
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
         if tag in EQUATIONS:
@@ -1147,11 +1428,22 @@ class Reader:
             self.record_images(node)
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
-        if tag in {w("drawing"), w("pict"), w("txbxContent")} and self.anchored and (boxes := self.text_boxes(node)):
+        if tag == w("sym") and (char := symbol_text(node)) is not None:
+            if not self.hiding():
+                self.warn(SYMBOL_NOTE)
+            return self.emit(char)
+        # Text boxes, charts and diagrams in a hidden field are not shown, like its other text;
+        # they keep their placeholder warnings, and the boxes are still read for their metadata.
+        hidden = self.hiding()
+        if hidden and tag in {w("drawing"), w("pict"), w("txbxContent")}:
+            for box in self.text_boxes(node):
+                self.hidden_text_box(box)
+        anchoring = bool(self.anchored) and not hidden
+        if tag in {w("drawing"), w("pict"), w("txbxContent")} and anchoring and (boxes := self.text_boxes(node)):
             self.anchored[-1].extend(boxes)
             if not self.unrendered_shape_parts(node, self.anchor_objects(node)):
                 return ""
-        elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and self.anchored
+        elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and anchoring
               and (rendered := self.anchor_objects(node)) and not self.unrendered_shape_parts(node, rendered)):
             return ""
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
@@ -1161,6 +1453,29 @@ class Reader:
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
+
+    def volatile(self, token: str) -> str:
+        """Prose for a volatile field's result: its token, with the coverage note when it shows."""
+        if not self.hiding() and not self.unselected:
+            self.warn(VOLATILE_FIELD_NOTE)
+        return self.emit(token)
+
+    def note_reference(self, node: Element) -> str:
+        """A footnote or endnote reference's marker, without its ID, which Word and LibreOffice
+        renumber on save; the first reference to a note also anchors the note's block."""
+        key = note_key(node)
+        kind = key[0]
+        self.features[kind + " references"] += 1
+        if self.hiding():
+            self.unshown_notes.add(key)
+            return ""
+        if key not in self.notes:
+            if kind in self.note_kinds:
+                self.warn(MISSING_NOTE_NOTE)
+        elif self.anchored and not self.in_note and key not in self.note_refs:
+            self.note_refs[key] = len(self.note_refs)
+            self.anchored[-1].append(f"\x00{self.note_refs[key]}\x00")
+        return self.emit(f"[^{kind}]")
 
     def ruby(self, node: Element) -> str:
         """Ruby as read: the base text, then its phonetic guide in parentheses (see with_guide);
@@ -1207,12 +1522,12 @@ class Reader:
         return frozenset(rendered)
 
     def close_field(self) -> None:
-        instruction, form = self.field_stack.pop()
-        self.record_field("".join(instruction), form)
+        field = self.field_stack.pop()
+        self.record_field("".join(field.instruction), field.form)
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
-        entry: dict[str, Any] = {"command": value.split(" ", 1)[0],
+        entry: dict[str, Any] = {"command": field_command(value),
                                  "sha256": hashlib.sha256(value.encode()).hexdigest(), "part": self.part}
         if form is not None:
             # Only for checkbox and dropdown form fields, so other fields keep their metadata.
@@ -1280,11 +1595,27 @@ class Reader:
             style_id = attr(based, "val") if based is not None else ""
         return properties, attr(style, "val") if style is not None else ""
 
-    def paragraph(self, node: Element) -> str:
-        text, boxes = self.anchor_boxes(node)
-        self.emit("", " ")  # a paragraph boundary is a space in comment anchors
+    def paragraph(self, nodes: list[Element]) -> str:
+        """One paragraph as Word's accepted view shows it.
+
+        ``nodes`` is a w:p, or a chain of them whose marks but the last's are tracked
+        deletions (see joined_paragraph), with any markers between them. A chain reads as
+        one paragraph: its text joined with nothing in between, as Word joins it, then the
+        blocks each paragraph anchors, in order. The last paragraph keeps its mark, so its
+        properties decide the heading or list rendering.
+        """
+        texts: list[str] = []
+        boxes: list[Element | str] = []
+        for node in nodes:
+            if node.tag == w("p"):
+                text, anchored = self.anchor_boxes(node)
+                texts.append(text)
+                boxes.extend(anchored)
+            elif node.tag in COMMENT_MARKERS:
+                self.comment_marker(node)
+        self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.
-        own = self.paragraph_text(node, text)
+        own = self.paragraph_text(nodes[-1], "".join(texts))
         return "\n\n".join(part for part in (own, *(self.anchored_block(box) for box in boxes)) if part)
 
     def paragraph_text(self, node: Element, text: str) -> str:
@@ -1419,9 +1750,20 @@ class Reader:
 
     def blocks(self, node: Element) -> str:
         parts = []
-        for child in node:
+        children = list(node)
+        index = 0
+        while index < len(children):
+            first, child = index, children[index]
+            # A paragraph whose mark is a tracked deletion runs on into the next one.
+            while (joined := joined_paragraph(children, index)) is not None:
+                index = joined
+            index += 1
             if child.tag == w("p"):
-                value = self.paragraph(child)
+                value = self.paragraph(children[first:index])
+                # A section's headers and footers follow the paragraph that ends it.
+                breaks = [self.section_ends[p] for p in children[first:index] if p in self.section_ends]
+                if breaks:
+                    value = "\n\n".join(part for part in (value, *breaks) if part)
             elif child.tag == w("tbl"):
                 value = self.table(child)
             elif child.tag in {w("sectPr"), w("tcPr"), w("trPr"), w("tblPr"), w("tblGrid"), w("sdtPr"), w("sdtEndPr")}:
@@ -1480,9 +1822,9 @@ class Reader:
         lines = ["[Table]"]
         # Explicit cells avoid Markdown pipe escaping and ambiguity for multi-paragraph cells.
         for row in self.table_items(node, "tr"):
-            if row.find("w:trPr/w:del", NS) is not None:
-                self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
-                self.skip_markers(row)
+            if any(mark.tag == w("del") for mark in row_marks(row)):
+                if self.deleted_content(row):
+                    self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
                 continue
             lines.append("[Row]")
             for cell in self.table_items(row, "tc"):
@@ -1498,9 +1840,45 @@ class Reader:
         lines.append("[/Table]")
         return "\n\n".join(lines)
 
+    def deleted_content(self, node: Element) -> bool:
+        """Read content prose leaves out, such as a deleted table row: record its tracked changes
+        as inline() does and track its comment markers and note references as skip_markers()
+        does. Return whether it holds visible content outside a tracked deletion, which drops out
+        of prose without a review entry."""
+        visible = False
+        for child in node:
+            tag, local = child.tag, child.tag.rsplit("}", 1)[-1]
+            if tag in DELETED_MARKS:
+                self.inline(child)  # records the deletion and skips its markers
+                continue
+            if tag in INSERTED_MARKS:
+                self.review.append({"kind": local, "author": attr(child, "author"),
+                                    "text": self.raw_text(child), "part": self.part})
+            if local.endswith("Pr") or local in {"tblGrid", "sdtEndPr", "tblPrEx"}:
+                continue  # properties, including the row's own tracked mark
+            if tag in COMMENT_MARKERS:
+                self.comment_marker(child)
+            elif tag in NOTE_REFERENCES:
+                self.unshown_notes.add(note_key(child))
+                visible = True
+            elif tag == w("t"):
+                visible = visible or bool((child.text or "").strip())
+            elif tag == f"{{{MC}}}AlternateContent":
+                branch = self.branch(child)
+                if branch is None:
+                    self.skip_markers(child)
+                    visible = True
+                else:
+                    visible = self.deleted_content(branch) or visible
+                continue
+            elif tag in EQUATIONS or local in {"sym", "noBreakHyphen", "softHyphen", "drawing", "pict", "object", "altChunk"}:
+                visible = True
+            visible = self.deleted_content(child) or visible
+        return visible
+
     def audit(self, tree: Element) -> None:
         # This small allowlist is intentionally conservative: unknown constructs warn.
-        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx".split())
+        known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText delInstrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
             for child in node:
                 if child.tag not in FORM_DATA[node.tag]:
@@ -1508,8 +1886,19 @@ class Reader:
                 elif child.tag in FORM_DATA:
                     visit_form(child)
 
+        # Paragraph-mark changes prose applies (see represented_marks); found per container, so
+        # before the paragraphs holding them are visited.
+        represented: set[Element] = set()
+
         def visit(node: Element, math: bool = False) -> None:
             local = node.tag.rsplit("}", 1)[-1]
+            represented.update(represented_marks(node))
+            if node.tag == w("tr"):
+                marks = row_marks(node)  # prose shows inserted rows and omits deleted ones
+                represented.update(marks)
+                if any(mark.tag == w("del") for mark in marks):
+                    # Word marks a deleted row's paragraph marks deleted too; the whole row is omitted.
+                    represented.update(m for paragraph in node.iter(w("p")) for m in mark_revisions(paragraph))
             # Math is rendered as linear text, which warns for math elements it does not know.
             math = math or node.tag in EQUATIONS
             if node.tag == w("ffData"):
@@ -1517,6 +1906,7 @@ class Reader:
                 return
             if node.tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
                 # Only the copy holding the rendered text box is read.
+                represented.update(represented_marks(branch))
                 for child in branch:
                     visit(child, math)
                 return
@@ -1531,6 +1921,7 @@ class Reader:
                 boxes = self.text_boxes(node)
                 if boxes:
                     for box in boxes:
+                        represented.update(represented_marks(box))
                         for child in box:
                             visit(child)
                     return
@@ -1542,7 +1933,9 @@ class Reader:
                     name = descendant.tag.rsplit("}", 1)[-1]
                     if name in {"vanish", "webHidden", "specVanish"}:
                         self.warn("Hidden text is included; visibility formatting is not applied.")
-                    if name.endswith("Change") or name in {"ins", "del", "cellIns", "cellDel", "cellMerge"}:
+                    if descendant in represented:
+                        continue
+                    if name.endswith("Change") or name in {"ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel", "cellMerge"}:
                         self.warn("Tracked formatting or structure changes are not fully represented; inspect the DOCX.")
                 return
             if not node.tag.startswith("{" + W + "}") and not (math and node.tag.startswith("{" + M + "}")):
@@ -1560,17 +1953,98 @@ class Reader:
         return bool(frames) and all(len(frame) and all(item.tag in RECOGNISED_GRAPHICS for item in frame)
                                     for frame in frames)
 
-    def render_part(self, part: str, tree: Element) -> str:
-        self.part, self.rels = part, self.relationships(part)
+    def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
+        """Render a story part; metadata records ``label`` as its location when given."""
+        self.part, self.rels = label or part, self.relationships(part)
         self.story, self.open_ranges = [], {}
         self.audit(tree)
         value = self.blocks(tree)
         self.close_open_ranges()
-        if self.field_stack:
-            self.warn("Unclosed field codes found; saved display text may be incomplete.")
-            while self.field_stack:
-                self.close_field()
+        self.close_fields_from(0)
         return value
+
+    def close_fields_from(self, base: int) -> None:
+        """Close, with a warning, the fields still open at the end of a story whose fields start
+        at ``base`` in the stack, so they do not run into the enclosing story."""
+        if len(self.field_stack) > base:
+            self.warn("Unclosed field codes found; saved display text may be incomplete.")
+            while len(self.field_stack) > base:
+                self.close_field()
+
+    def header_footer_plan(self, body: Element, main_rels: Relationships) -> list[list[tuple[str, str]]]:
+        """The header and footer blocks at each section boundary, as (label, part) in order.
+
+        Boundary 0 is the start of the body, boundary k the end of section k - 1 and the start
+        of section k, and the last boundary the end of the body. Only what Word shows counts: a
+        first-page reference needs w:titlePg, an even-page one w:evenAndOddHeaders; a section
+        without a reference of a type inherits the previous section's; and a part shows once,
+        where it first shows.
+        """
+        targets = {rid: target for rid, (kind, target, external) in main_rels.items()
+                   if kind in {"header", "footer"} and not external}
+        settings = next((target for kind, target, external in main_rels.values()
+                         if kind == "settings" and not external and target in self.names), None)
+        even = settings is not None and flag(self.xml(settings).find("w:evenAndOddHeaders", NS))
+        breaks = list(section_breaks(body))
+        sections: list[Element | None] = [sect for _, sect in breaks]
+        sections.append(body.find("w:sectPr", NS))
+        for paragraph, _ in breaks:
+            self.section_ends[paragraph] = ""
+        plan: list[list[tuple[str, str]]] = [[] for _ in range(len(sections) + 1)]
+        current: dict[tuple[str, str], str | None] = {}
+        shown: set[str] = set()
+        for index, sect in enumerate(sections):
+            if sect is not None:
+                for kind in ("header", "footer"):
+                    for ref in sect.findall(f"w:{kind}Reference", NS):
+                        ref_type = attr(ref, "type", "default")
+                        if ref_type in HEADER_FOOTER_TYPES:
+                            current[kind, ref_type] = targets.get(ref.get(f"{{{R}}}id"))
+            title = sect is not None and flag(sect.find("w:titlePg", NS))
+            active = {"default": True, "first": title, "even": even}
+            for kind, boundary in (("header", index), ("footer", index + 1)):
+                for ref_type in HEADER_FOOTER_TYPES:
+                    part = current.get((kind, ref_type))
+                    if active[ref_type] and part is not None and part not in shown:
+                        shown.add(part)
+                        plan[boundary].append((header_footer_label(kind, ref_type), part))
+        for boundary, (paragraph, _) in enumerate(breaks, start=1):
+            if plan[boundary]:
+                self.section_ends[paragraph] = f"\x00s{boundary}\x00"
+            else:
+                del self.section_ends[paragraph]
+        return plan
+
+    def linked_parts(self, part: str) -> list[str]:
+        """The package parts ``part`` relates to, without failing on relationships no rendered
+        story reads: an unreadable or escaping relationship simply links nowhere here."""
+        if part in self.part_rels:
+            return [target for _, target, external in self.part_rels[part].values() if not external]
+        path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+        if path not in self.names:
+            return []
+        try:
+            rels = self.xml(path)
+        except DocumentError:
+            return []
+        targets = []
+        for rel in rels:
+            if rel.get("TargetMode") != "External":
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
+                if not target.startswith("../"):
+                    targets.append(target)
+        return targets
+
+    def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
+        """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
+        seen: set[str] = set()
+        stack = [part for part in starts if part not in skip]
+        while stack:
+            part = stack.pop()
+            if part not in seen:
+                seen.add(part)
+                stack.extend(target for target in self.linked_parts(part) if target not in skip)
+        return seen
 
     def extract(self) -> Extraction:
         if "word/document.xml" not in self.names:
@@ -1606,10 +2080,33 @@ class Reader:
                     if node.tag == f"{{{W15}}}commentEx" and key:
                         extended.setdefault(key, node)
                 supported.add(target)
-        prose = [self.render_part("word/document.xml", body)]
-        # All supported related stories are distinct; never combine headers with body prose.
+        # All supported related stories are distinct. Headers and footers are placed by section.
         stories = sorted({(kind, target) for kind, target, external in main_rels.values()
-                          if kind in {"footnotes", "endnotes", "comments", "header", "footer"} and not external})
+                          if kind in {"footnotes", "endnotes", "comments"} and not external})
+        header_footer_parts = sorted({target for kind, target, external in main_rels.values()
+                                      if kind in {"header", "footer"} and not external})
+        for part in header_footer_parts:
+            if part not in self.names:
+                raise DocumentError(f"missing related part {part}")
+            supported.add(part)
+        plan = self.header_footer_plan(body, main_rels) if header_footer_parts else []
+        # Notes are indexed before any reference is read, so each reference knows its note.
+        note_trees: dict[str, Element] = {}
+        for kind, part in stories:
+            if kind in {"footnotes", "endnotes"} and part in self.names:
+                note_trees[part] = self.xml(part)
+                self.note_kinds.add(kind[:-1])
+                for note in note_trees[part]:
+                    if attr(note, "type") not in NOTE_SEPARATORS:
+                        self.notes.setdefault((kind[:-1], number_id(attr(note, "id"))), note)
+        prose = [self.render_part("word/document.xml", body)]
+        if plan:
+            self.warn(HEADER_FOOTER_NOTE)
+            # The first section's headers open the prose; the last section's footers close the body.
+            prose = ["\x00s0\x00" if plan[0] else "", *prose, f"\x00s{len(plan) - 1}\x00" if plan[-1] else ""]
+        # Each note's text as rendered, read where notes were always read so metadata keeps its
+        # order, then placed after its reference; notes nothing references follow at the end.
+        note_texts: dict[Element, tuple[str, str]] = {}
         # Comment entries keep their place in review; anchors and threads are filled in once
         # every story is read. Each is (comment ID, entry, paraId of its last paragraph).
         comments: list[tuple[str, dict[str, str | int | bool | None], str]] = []
@@ -1617,7 +2114,7 @@ class Reader:
             if part not in self.names:
                 raise DocumentError(f"missing related part {part}")
             supported.add(part)
-            tree = self.xml(part)
+            tree = note_trees[part] if part in note_trees else self.xml(part)
             if kind == "comments":
                 self.audit(tree)
                 for comment in tree:
@@ -1628,14 +2125,24 @@ class Reader:
                     comments.append((number_id(attr(comment, "id")), entry, self.last_paragraph_id(comment)))
                 self.warn(COMMENT_NOTE)
             elif kind in {"footnotes", "endnotes"}:
+                singular = kind[:-1]
                 for note in tree:
-                    if attr(note, "type") in {"separator", "continuationSeparator", "continuationNotice"}:
+                    if attr(note, "type") in NOTE_SEPARATORS:
                         continue
-                    singular = kind[:-1]
-                    prose.append(f"[^{singular}-{attr(note, 'id')}]:\n\n" + self.render_part(part, note))
-            else:
-                prose.append(f"## {kind.title()} ({part})\n\n" + self.render_part(part, tree))
-                self.warn("Headers and footers are shown by part; page/section placement is not reconstructed.")
+                    self.in_note = True
+                    try:
+                        note_texts[note] = singular, self.render_part(part, note)
+                    finally:
+                        self.in_note = False
+        # Header and footer blocks, read in prose order once the body and notes are read.
+        sections: list[str] = []
+        for boundary in plan:
+            rendered: list[str] = []
+            for label, part in boundary:
+                text = self.render_part(part, self.xml(part), label)
+                marker = label[0].upper() + label[1:]
+                rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+            sections.append("\n\n".join(rendered))
         # A comment's position among all comments, by the paraId that w15:commentEx refers to.
         # Raw comment IDs and paraIds change when Word re-saves, so neither is recorded.
         positions: dict[str, int] = {}
@@ -1657,12 +2164,27 @@ class Reader:
                 self.warn(UNANCHORED_COMMENT_NOTE)
         supported.update(self.media)
         supported.update(self.chart_hashes)
+        # Parts only a header or footer Word does not show relates to (its images, charts, …)
+        # are left out with it, so they neither warn nor name their parts.
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        if unshown:
+            kept = self.reachable(["word/document.xml"], unshown)
+            supported.update(self.reachable(unshown, set()) - kept)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
             if name in {"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml"} or name.startswith("word/theme/"):
                 continue
             self.warn(f"Unrendered package part: {name}; changes to its content are not compared.")
+        # A note no shown reference uses (a later note with the same ID never is) still shows,
+        # footnotes first, each in part order, so its text never disappears.
+        shown = {self.notes[key] for key in (*self.note_refs, *self.unshown_notes) if key in self.notes}
+        unreferenced = [note_block(kind, text) for order in ("footnote", "endnote")
+                        for note, (kind, text) in note_texts.items() if kind == order and note not in shown]
+        if unreferenced:
+            self.warn(UNREFERENCED_NOTE_NOTE)
+            prose.append("## Unreferenced notes\n\n" + "\n\n".join(unreferenced))
+        blocks = {index: note_block(*note_texts[self.notes[key]]) for key, index in self.note_refs.items()}
         if self.features["footnote references"] and not any(k == "footnotes" for k, _ in stories):
             self.warn("Footnote references have no related footnotes part.")
         if self.features["endnote references"] and not any(k == "endnotes" for k, _ in stories):
@@ -1679,7 +2201,9 @@ class Reader:
         if self.objects:
             # Only when present, so documents without any of these objects keep their companions.
             metadata["objects"] = self.objects
-        return Extraction("\n\n".join(p for p in prose if p).rstrip() + "\n", metadata)
+        text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
+        text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
+        return Extraction(text.rstrip() + "\n", metadata)
 
 
 def read_package(file: Path | BinaryIO) -> Extraction:

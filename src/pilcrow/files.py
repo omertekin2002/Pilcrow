@@ -157,32 +157,62 @@ def merge_base(root: Path, base: str, head: str) -> str | None:
     return found or None
 
 
-def changed(root: Path, base: str, head: str | None) -> list[tuple[str, str]]:
+LINK = "120000"  # Git's mode for a symlink
+ABSENT = "000000"  # Git's mode for a side with nothing at the path
+
+
+def changed(root: Path, base: str, head: str | None, links: list[str] | None = None) -> list[tuple[str, str]]:
     """(status letter, path relative to the root) of each eligible DOCX that differs, sorted by path.
 
     ``head`` None compares ``base`` with the work tree, where untracked documents
     that are not ignored are listed as added (A). Blobs for the listed paths are
     read with ``read_blob(root, ...)``, from the repository that listed them.
+
+    A symlink is never a document: a side where the path is a symlink counts as
+    having no document there, so a link on both sides is not listed, a file
+    replaced by a link is removed (D) and a link replaced by a file is added
+    (A). Each eligible path skipped on either side for being a link is appended,
+    sorted, to ``links`` if given.
     """
     # --relative limits the listing to the root and prints paths relative to it; no rename
-    # detection, so a renamed document is listed as removed and added.
+    # detection, so a renamed document is listed as removed and added. --raw gives each side's mode.
     if head is None:
         # --no-optional-locks: comparing with the work tree must not refresh the index.
-        output = git_output(root, "--no-optional-locks", "diff", "--no-ext-diff", "--name-status", "--no-renames",
+        output = git_output(root, "--no-optional-locks", "diff", "--no-ext-diff", "--raw", "--no-renames",
                             "--relative", "-z", base, "--", ".")
     else:
-        output = git_output(root, "diff", "--no-ext-diff", "--name-status", "--no-renames", "--relative", "-z",
+        output = git_output(root, "diff", "--no-ext-diff", "--raw", "--no-renames", "--relative", "-z",
                             base, head, "--", ".")
     fields = [os.fsdecode(f) for f in (output or b"").split(b"\0") if f]
-    statuses = {path: status[:1] for status, path in zip(fields[::2], fields[1::2], strict=True)}
+    statuses: dict[str, str] = {}
+    skipped: set[str] = set()
+    # Each record is ":OLDMODE NEWMODE OLDID NEWID STATUS" and then the path.
+    for record, path in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, new_mode, _, _, status = record.removeprefix(":").split(" ")
+        old_link = old_mode == LINK
+        # The work tree side, as Git saw it, is checked again on disk, lexically: the link itself, not its target.
+        new_link = new_mode == LINK or (head is None and new_mode != ABSENT and (root / path).is_symlink())
+        if not (old_link or new_link):
+            statuses[path] = status[:1]
+            continue
+        skipped.add(path)
+        if old_link and not new_link and new_mode != ABSENT:
+            statuses[path] = "A"
+        elif new_link and not old_link and old_mode != ABSENT:
+            statuses[path] = "D"
     if head is None:
         # ls-files prints paths relative to the directory it runs in, as --relative does above.
         untracked = git_output(root, "ls-files", "-z", "--others", "--exclude-standard", "--", ".")
         for raw in (untracked or b"").split(b"\0"):
             if raw:
                 path = os.fsdecode(raw)
+                if (root / path).is_symlink():  # no document on the work tree side; a removed one stays removed
+                    skipped.add(path)
+                    continue
                 # Removed from the index but still on disk: both sides exist, so it is a modification.
                 statuses[path] = "M" if statuses.get(path) == "D" else "A"
+    if links is not None:
+        links.extend(sorted(path for path in skipped if eligible(Path(path))))
     return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
 
 
@@ -201,12 +231,29 @@ def no_symlinks(path: Path, root: Path) -> None:
             raise ValueError(f"symlink paths are not supported: {current}")
 
 
-def discover(root: Path) -> list[Path]:
+def linked(path: Path, root: Path) -> bool:
+    """Whether ``path``, or a folder on it below ``root``, is a symlink, checked lexically."""
+    current = root
+    for component in path.relative_to(root).parts:
+        current = current / component
+        if current.is_symlink():
+            return True
+    return False
+
+
+def discover(root: Path, links: list[Path] | None = None) -> list[Path]:
+    """Every eligible DOCX within ``root``, sorted.
+
+    A symlink is never a document: an eligible path that is a symlink, or sits
+    under a symlinked folder, is left out and appended to ``links`` if given.
+    Symlinked folders are not walked into.
+    """
     probe = git(root, "rev-parse", "--is-inside-work-tree")
     has_git = any((p / ".git").exists() for p in (root, *root.parents))
     unavailable = "Git discovery unavailable in this repository; install/check Git or select explicit paths"
     if has_git and (probe is None or probe.returncode != 0):
         raise ValueError(unavailable)
+    skipped: list[Path] = []
     if probe and probe.returncode == 0 and probe.stdout.strip() == b"true":
         listing = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
         if listing is None:  # Git vanished after the probe above succeeded.
@@ -220,20 +267,32 @@ def discover(root: Path) -> list[Path]:
             if not eligible(path):
                 continue
             source = root / path
-            no_symlinks(source, root)
+            if linked(source, root):
+                skipped.append(source)
+                continue
             try:
                 source.stat()
             except FileNotFoundError:
                 continue
             selected.append(source)
-        return selected
-    paths: list[Path] = []
-    def onerror(error: OSError) -> None:
-        raise error
-    for directory, dirs, files in os.walk(root, onerror=onerror, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (Path(directory) / d).is_symlink())
-        paths.extend(Path(directory) / f for f in files if eligible(Path(f)))
-    return sorted(paths, key=str)
+    else:
+        selected = []
+        def onerror(error: OSError) -> None:
+            raise error
+        for directory, dirs, files in os.walk(root, onerror=onerror, followlinks=False):
+            folders = [d for d in dirs if d not in EXCLUDED]
+            # A symlink to a folder is listed with the folders; one named like a document is noted too.
+            skipped.extend(Path(directory) / d for d in folders if eligible(Path(d)) and (Path(directory) / d).is_symlink())
+            dirs[:] = sorted(d for d in folders if not (Path(directory) / d).is_symlink())
+            for name in files:
+                source = Path(directory) / name
+                if eligible(Path(name)):
+                    (skipped if source.is_symlink() else selected).append(source)
+        selected.sort(key=str)
+        skipped.sort(key=str)
+    if links is not None:
+        links.extend(skipped)
+    return selected
 
 
 def within(root: Path, path: Path) -> Path | None:
@@ -258,9 +317,14 @@ def within(root: Path, path: Path) -> Path | None:
     return None
 
 
-def select(root: Path, paths: Iterable[str], all_documents: bool) -> list[Path]:
+def select(root: Path, paths: Iterable[str], all_documents: bool, links: list[Path] | None = None) -> list[Path]:
+    """The documents to process: every one ``discover`` finds, or each of ``paths``.
+
+    With ``all_documents``, symlinks ``discover`` skipped are appended to ``links``.
+    Explicit paths are not checked for symlinks here; the caller rejects them.
+    """
     if all_documents:
-        return discover(root)
+        return discover(root, links)
     selected = []
     for raw in paths:
         path = Path(os.path.abspath(raw))  # lexical path: do not resolve a hidden symlink

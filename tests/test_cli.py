@@ -307,6 +307,10 @@ def energy_form(power: str = "2") -> list[Any]:
 
 MATH_NOTE = ("Equations are shown as linear [Math: …] text; layout, fonts and alignment are not compared, "
              "and equation fingerprints are in objects.")
+SYMBOL_NOTE = ("Symbol-font characters (w:sym) are shown as their Unicode equivalents; "
+               "the font is recorded in metadata.")
+SYMBOL_WARNING = "Unsupported sym: content is not rendered in prose; inspect the DOCX in Word."
+SYM_CONSTRUCT_WARNING = "Unsupported Word construct sym; its semantics are not fully compared."
 
 
 def image_rel(rid: str, target: str, *, external: bool = False) -> str:
@@ -358,6 +362,54 @@ def dropdown_form(entries: list[str], selected: str | None, name: str = "Drop1")
     return {"type": "dropdown", "name": name, "entries": entries, "selected": selected}
 
 
+def field_char(kind: str) -> str:
+    return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+
+def code(text: str) -> str:
+    return f'<w:r><w:instrText xml:space="preserve">{escape(text)}</w:instrText></w:r>'
+
+
+def complex_field(parts: str, result: str) -> str:
+    """A complex field whose code is ``parts`` (instrText runs and nested fields) and whose
+    displayed result is the runs ``result``."""
+    return field_char("begin") + parts + field_char("separate") + result + field_char("end")
+
+
+def continued(page: str = "1", pages: str = "3", *, display: str = "Continued on next page",
+              command: str = "PAGE") -> str:
+    """{ IF { PAGE } < { NUMPAGES } "Continued on next page" "" } with the inner fields' cached results."""
+    return complex_field(
+        code(" IF ") + complex_field(code(f" {command} "), run(page)) + code(" < ")
+        + complex_field(code(" NUMPAGES "), run(pages)) + code(' "Continued on next page" "" '),
+        run(display))
+
+
+def field_entry(instruction: str, part: str = "word/document.xml") -> dict[str, Any]:
+    return {"command": instruction.split(" ", 1)[0], "sha256": hashlib.sha256(instruction.encode()).hexdigest(),
+            "part": part}
+
+
+def volatile_docx(path: Path, date: str = "1 December 2026", ref_page: str = "3", pages: str = "12", *,
+                  date_format: str = "d MMMM yyyy", page_command: str = "PAGE") -> None:
+    """The #96 reproduction: a DATE and a PAGEREF in the body, and a footer reading
+    Page { PAGE } of { NUMPAGES } (PAGE as a w:fldSimple), with the given cached results."""
+    date_code, ref_code = code(' DATE \\@ "' + date_format + '" '), code(r" PAGEREF _Ref1 \h ")
+    body = (f'<w:p>{run("Signed on ")}{complex_field(date_code, run(date))}{run(".")}</w:p>'
+            f'<w:p>{run("See section 2 on page ")}{complex_field(ref_code, run(ref_page))}{run(".")}</w:p>'
+            '<w:sectPr><w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+    footer = (f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}<w:fldSimple w:instr=" {page_command} "><w:r><w:t>1</w:t></w:r>'
+              f'</w:fldSimple>{run(" of ")}{complex_field(code(" NUMPAGES "), run(pages))}</w:p></w:ftr>')
+    make_docx(path, body, extra={"word/footer1.xml": footer}, relationships=rel("footerRef", "footer", "footer1.xml"))
+
+
+HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
+                      "that uses them, each part once, without part names; first-page and even-page ones Word "
+                      "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
+                      "ones are left out and not compared.")
+VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
+                       "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
+                       "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
 
@@ -415,6 +467,13 @@ UNCLOSED_COMMENT_NOTE = (
     "Some comment ranges are missing a start or an end; their anchors run "
     "from the start or to the end of the story part."
 )
+
+
+def extract_outputs(path: Path) -> dict[str, str]:
+    """The SHA-256 of each companion Pilcrow writes for ``path``, read in process."""
+    from pilcrow.extract import extract
+
+    return {name: hashlib.sha256(data).hexdigest() for name, data in extract(path).outputs().items()}
 
 
 def run(text: str) -> str:
@@ -823,6 +882,67 @@ class CLITests(unittest.TestCase):
         self.cli("export", "--all", "--root", self.root)
         self.exported()
         self.exported("nested/another document.docx")
+
+    def link(self, path: Path, target: str | Path, folder: bool = False) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.symlink_to(target, target_is_directory=folder)
+        except OSError:
+            self.skipTest("symlink creation unavailable on this platform")
+        if (self.root / ".git").exists():
+            self.git("config", "core.symlinks", "true")  # Git for Windows may default to storing links as files
+
+    def assert_links_skipped(self, *names: str) -> None:
+        """export and check --all process essay.docx, write nothing for the links and note each one once."""
+        notes = "".join(f"note: skipped {name}: symlinks are not followed\n" for name in names)
+        for command in ("export", "check"):
+            with self.subTest(command=command):
+                result = self.cli(command, "--all", "--root", self.root)
+                self.assertTrue(result.stderr.startswith(notes), result.stderr)
+                self.assertEqual(result.stderr.count("note: "), len(names), result.stderr)
+                self.assertIn(" essay.docx: ", result.stdout)
+        self.exported()
+        written = sorted(p.relative_to(self.root / ".pilcrow").as_posix()
+                         for p in (self.root / ".pilcrow").rglob("*") if p.is_file())
+        self.assertEqual(written, ["essay.docx.meta.json", "essay.docx.prose.md"])
+
+    def test_all_skips_committed_docx_symlinks_with_a_note(self) -> None:
+        self.init_git()
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        self.link(self.root / "link.docx", "essay.docx")
+        self.link(self.root / "out.docx", self.root.parent / "elsewhere.docx")  # dangling, outside the root
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "links")
+        self.assert_links_skipped("link.docx", "out.docx")
+        # Named explicitly, a link is still an error.
+        for command in ("export", "check"):
+            result = self.cli(command, "link.docx", "--root", self.root, code=2)
+            self.assertIn("symlink paths are not supported", result.stderr)
+            self.assertNotIn("note: ", result.stderr)
+
+    def test_all_skips_untracked_docx_symlinks_and_ones_under_a_linked_folder(self) -> None:
+        self.init_git()
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        make_docx(self.root / "folder" / "tracked.docx", paragraph("Tracked."))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "documents")
+        self.link(self.root / "sub" / "l.docx", "../essay.docx")  # untracked, not ignored, in a subfolder
+        # A tracked folder replaced by a link in the work tree: Git still lists the tracked path below it.
+        (self.root / "folder" / "tracked.docx").unlink()
+        (self.root / "folder").rmdir()
+        (self.root / "real").mkdir()
+        (self.root / "real" / "notes.txt").write_text("Not a document.", encoding="utf-8")
+        self.link(self.root / "folder", "real", folder=True)
+        self.assert_links_skipped("folder/tracked.docx", "sub/l.docx")
+
+    def test_all_skips_docx_symlinks_outside_git(self) -> None:
+        make_docx(self.root / "essay.docx", paragraph("Real document."))
+        self.link(self.root / "link.docx", "essay.docx")
+        self.link(self.root / "nested" / "dangling.docx", "missing.docx")
+        (self.root / "folder").mkdir()
+        self.link(self.root / "folder.docx", "folder", folder=True)  # a linked folder named like a document
+        self.link(self.root / "linked", "nested", folder=True)  # other linked folders stay silently unwalked
+        self.assert_links_skipped("folder.docx", "link.docx", "nested/dangling.docx")
 
     def test_deleted_source_reports_orphans_without_deleting_them(self) -> None:
         source = self.root / "essay.docx"
@@ -1235,7 +1355,7 @@ class CLITests(unittest.TestCase):
                 {"level": 0, "format": "bullet", "text": "•", "start": 1},
                 {"level": 1, "format": "bullet", "text": "o", "start": 1},
             ]},
-            {"list": 3, "part": "word/header1.xml",
+            {"list": 3, "part": "header",
              "levels": [{"level": 0, "format": "bullet", "text": "•", "start": 1}]},
         ])
         self.assertNotIn("word/numbering.xml", self.exported()[1].decode("utf-8"))
@@ -1244,8 +1364,8 @@ class CLITests(unittest.TestCase):
             {"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
             {"list": 2, "part": "word/document.xml", "level": 1, "items": 1},
             {"list": 1, "part": "word/document.xml", "level": 0, "items": 1},
-            {"list": 1, "part": "word/header1.xml", "level": 0, "items": 1},
-            {"list": 3, "part": "word/header1.xml", "level": 0, "items": 1},
+            {"list": 1, "part": "header", "level": 0, "items": 1},
+            {"list": 3, "part": "header", "level": 0, "items": 1},
         ])
 
     def test_list_in_a_text_box_counts_after_its_anchoring_item(self) -> None:
@@ -1580,6 +1700,7 @@ class CLITests(unittest.TestCase):
             "warnings": [
                 "Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).",
                 "Formatting and page layout are not compared; unchanged prose is not an identical document.",
+                VOLATILE_FIELD_NOTE,
             ],
             "review": [], "hyperlinks": [], "lists": [], "list_runs": [], "images": [],
             "fields": [
@@ -1610,7 +1731,7 @@ class CLITests(unittest.TestCase):
         # Like every field, one inside a tracked deletion is not recorded; an insertion's is.
         self.assertEqual(meta["fields"], [
             checkbox_entry(True, "InBox"), checkbox_entry(True, "Inserted"),
-            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "word/header1.xml"),
+            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "header"),
         ])
 
     def test_recorded_form_data_no_longer_warns_but_text_inputs_still_do(self) -> None:
@@ -1628,6 +1749,46 @@ class CLITests(unittest.TestCase):
         self.assertIn(b"Rent: 1200", self.exported()[0])
         self.assertNotIn("form", meta["fields"][2])
         self.assertEqual([f.get("form", {}).get("type") for f in meta["fields"]], ["checkbox", "dropdown", None])
+
+    def test_nested_field_results_in_a_field_code_are_not_prose(self) -> None:
+        # Word shows only the outer field's result; the inner PAGE and NUMPAGES results are code.
+        source = self.root / "essay.docx"
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued("1", "3")}</w:p>')
+        self.cli("export", source, "--root", self.root)
+        before = self.exported()
+        self.assertEqual(before[0], b"Terms apply.\nContinued on next page\n")
+        self.assertEqual(json.loads(before[1])["fields"], [
+            field_entry("PAGE"), field_entry("NUMPAGES"), field_entry('IF < "Continued on next page" ""')])
+        # Word refreshing the inner results changes nothing a reader sees: companions stay byte-identical.
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued("2", "4")}</w:p>')
+        self.cli("check", source, "--root", self.root)
+        self.cli("export", source, "--root", self.root)
+        self.assertEqual(before, self.exported())
+
+    def test_review_ignores_nested_field_results_but_not_the_outer_result_or_codes(self) -> None:
+        old, new = self.root / "old.docx", self.root / "new.docx"
+        make_docx(old, f'<w:p>{run("Terms apply. ")}{continued("1", "3")}</w:p>')
+        make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4")}</w:p>')
+        result = self.cli("review", old, new)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Continued", result.stdout)
+        # The outer field's displayed result is prose, so changing it is a prose change.
+        make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4", display="")}</w:p>')
+        result = self.cli("review", old, new, code=1)
+        self.assertIn("-Continued on next page", result.stdout)
+        self.assertNotIn("13", result.stdout)
+
+    def test_changing_a_nested_field_code_is_stale_through_fields(self) -> None:
+        source = self.root / "essay.docx"
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued()}</w:p>')
+        self.cli("export", source, "--root", self.root)
+        before = self.exported()
+        make_docx(source, f'<w:p>{run("Terms apply. ")}{continued(command="SECTIONPAGES")}</w:p>')
+        self.cli("check", source, "--root", self.root, code=1)
+        self.cli("export", source, "--root", self.root)
+        after = self.exported()
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(json.loads(after[1])["fields"][0], field_entry("SECTIONPAGES"))
 
     def test_hyperlink_target_changes_are_metadata_changes(self) -> None:
         body = '<w:p><w:hyperlink r:id="link"><w:r><w:t>Visible link label</w:t></w:r></w:hyperlink></w:p>'
@@ -1739,12 +1900,12 @@ class CLITests(unittest.TestCase):
             prose,
         )
         self.assertIn("Two boxes.\n\n[Text box]\n\nFirst.\n\n[/Text box]\n\n[Text box]\n\nSecond.\n\n[/Text box]", prose)
-        self.assertIn("## Header (word/header1.xml)\n\nHeader anchor.\n\n[Text box]\n\nHeader box.\n\n[/Text box]", prose)
+        self.assertIn("[Header]\n\nHeader anchor.\n\n[Text box]\n\nHeader box.\n\n[/Text box]\n\n[/Header]\n\n[Table]", prose)
         for text in ("Cell box.", "Outer box.", "Inner box.", "First.", "Second.", "Header box."):
             self.assertEqual(prose.count(text), 1, text)
         self.assertEqual(prose.count("[Text box]"), prose.count("[/Text box]"))
         self.assertNotIn("Unsupported", prose)
-        self.assert_only_text_box_warning(meta, "Headers and footers are shown by part; page/section placement is not reconstructed.")
+        self.assert_only_text_box_warning(meta, HEADER_FOOTER_NOTE)
 
     def test_shapes_without_text_keep_placeholders(self) -> None:
         picture = f'<w:drawing><wp:inline xmlns:wp="{WP}"><a:graphic xmlns:a="{A}"><a:graphicData uri="{PIC}"><pic:pic xmlns:pic="{PIC}"/></a:graphicData></a:graphic></wp:inline></w:drawing>'
@@ -1832,7 +1993,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["images"], [
             image_entry(media["body"]), image_entry(media["boxed"]), image_entry(media["legacy"]),
             image_entry(media["choice"]), image_entry(media["note"], "word/footnotes.xml"),
-            image_entry(media["logo"], "word/header1.xml"),
+            image_entry(media["logo"], "header"),
         ])
         self.assertIn("[Text box]\n\nBoxed caption.\n\n[Unsupported drawing]\n\n[/Text box]", prose)
         self.assertIn("Legacy:[Unsupported pict]", prose)
@@ -2059,7 +2220,7 @@ class CLITests(unittest.TestCase):
                                       relationships=f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>')
         self.assertEqual(meta["objects"], [
             wordart_entry("One"), {"kind": "symbol", "part": "word/document.xml", "font": "Symbol", "char": "F061"},
-            wordart_entry("Two"), wordart_entry("Head", "word/header1.xml")])
+            wordart_entry("Two"), wordart_entry("Head", "header")])
 
     def export_objects(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
         make_docx(self.root / "essay.docx", body, **options)
@@ -2072,7 +2233,7 @@ class CLITests(unittest.TestCase):
             return f'<w:p>{run("Energy: ")}{equation(energy(power))}{run(" and ")}{symbol(char, font)}</w:p>'
 
         prose, meta = self.export_objects(body())
-        self.assertEqual(prose, "Energy: [Math: E=mc^2] and [Unsupported sym]\n")
+        self.assertEqual(prose, "Energy: [Math: E=mc^2] and α\n")
         # The fingerprints are what they were before equations had prose.
         self.assertEqual(meta["objects"], [
             equation_entry(energy_form()),
@@ -2080,7 +2241,8 @@ class CLITests(unittest.TestCase):
         ])
         self.assertIn(MATH_NOTE, meta["warnings"])
         self.assertFalse([w for w in meta["warnings"] if "oMath" in w or "XML construct" in w], meta["warnings"])
-        self.assertIn("Unsupported sym: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        self.assertIn(SYMBOL_NOTE, meta["warnings"])
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w and w != SYMBOL_NOTE], meta["warnings"])
         companions = self.exported()
         # Exporting the same document again gives byte-identical companions.
         self.cli("export", "essay.docx")
@@ -2096,7 +2258,7 @@ class CLITests(unittest.TestCase):
         self.cli("export", "essay.docx")
         self.cli("check", "essay.docx")
         after = self.exported()
-        self.assertEqual(after[0], b"Energy: [Math: E=mc^3] and [Unsupported sym]\n")
+        self.assertEqual(after[0], "Energy: [Math: E=mc^3] and α\n".encode())
         self.assertEqual(json.loads(after[1])["objects"][0], equation_entry(energy_form("3")))
 
     def test_documents_without_equations_or_symbols_have_no_objects_key(self) -> None:
@@ -2129,7 +2291,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["objects"], [
             equation_entry(simple_form("b")), equation_entry(simple_form("t")), equation_entry(para_form),
             equation_entry(simple_form("f"), "word/footnotes.xml"),
-            equation_entry(simple_form("h"), "word/header1.xml"),
+            equation_entry(simple_form("h"), "header"),
         ])
 
     def test_equation_fingerprint_is_the_accepted_view_without_formatting(self) -> None:
@@ -2285,7 +2447,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(meta["objects"], [
             chart_entry("<bodyChart/>"),
             chart_entry("<footnoteChart/>", "word/footnotes.xml"),
-            chart_entry("<headerChart/>", "word/header1.xml"),
+            chart_entry("<headerChart/>", "header"),
         ])
         self.assertFalse([wn for wn in meta["warnings"] if "Unrendered package part" in wn], meta["warnings"])
 
@@ -2951,10 +3113,10 @@ class EquationTextTests(unittest.TestCase):
         self.assertEqual([w for w in meta["warnings"] if "future" in w],
                          ["Unsupported math construct future; rendered as its text, structure not shown."])
         self.assertFalse([w for w in meta["warnings"] if "XML construct" in w], meta["warnings"])
-        # A symbol inside an equation keeps its placeholder.
-        prose, meta = self.extract(f"<w:p>{equation(math_run('a') + symbol())}</w:p>")
+        # A symbol inside an equation keeps its placeholder unless it is a Symbol-font character.
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a') + symbol(font='Wingdings'))}</w:p>")
         self.assertEqual(prose, "[Math: a[Unsupported sym]]\n")
-        self.assertIn("Unsupported sym: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        self.assertIn(SYMBOL_WARNING, meta["warnings"])
 
     def test_sentences_never_split_inside_math(self) -> None:
         body = (f'<w:p>{run("We have ")}{equation("x. Y")}{run(" here. Next one.")}</w:p>'
@@ -2999,32 +3161,149 @@ class EquationTextTests(unittest.TestCase):
 
     def test_documents_without_math_keep_their_companions(self) -> None:
         # Pinned from the companions Pilcrow wrote before equations had prose.
-        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
-                + paragraph("Dr. Smith wrote this. Art. 5 applies! Is it x. Y? Yes.")
-                + list_item("First item. Second sentence.", "1") + list_item("Nested.", "1", 1)
-                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
-                + f'<w:p>{start("1")}{run("Commented passage.")}{end("1")}</w:p>'
-                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
-                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
-                + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{symbol()}<w:r><w:br/></w:r>'
-                + f'{run("After break.")}</w:p>'
-                + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
-                + anchored("Figure:", picture("img")) + f"<w:p>{checkbox('1')}</w:p>")
-        relationships = (COMMENTS_REL + NUMBERING_REL + image_rel("img", "media/image1.png")
-                         + rel("link", "hyperlink", "https://example.invalid/", external=True))
-        extra = {"word/comments.xml": comments_part({"1": "Please check."}), "word/media/image1.png": "png bytes",
-                 "word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0"))}
-        from pilcrow.extract import extract
+        def outputs(sym: str) -> dict[str, str]:
+            body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                    + paragraph("Dr. Smith wrote this. Art. 5 applies! Is it x. Y? Yes.")
+                    + list_item("First item. Second sentence.", "1") + list_item("Nested.", "1", 1)
+                    + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
+                    + f'<w:p>{start("1")}{run("Commented passage.")}{end("1")}</w:p>'
+                    + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                    + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                    + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{sym}<w:r><w:br/></w:r>'
+                    + f'{run("After break.")}</w:p>'
+                    + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
+                    + anchored("Figure:", picture("img")) + f"<w:p>{checkbox('1')}</w:p>")
+            relationships = (COMMENTS_REL + NUMBERING_REL + image_rel("img", "media/image1.png")
+                             + rel("link", "hyperlink", "https://example.invalid/", external=True))
+            extra = {"word/comments.xml": comments_part({"1": "Please check."}), "word/media/image1.png": "png bytes",
+                     "word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0"))}
+            make_docx(self.path, body, extra=extra, relationships=relationships)
+            return extract_outputs(self.path)
 
-        make_docx(self.path, body, extra=extra, relationships=relationships)
-        outputs = extract(self.path).outputs()
-        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
+        self.assertEqual(outputs(symbol()), {
             # Re-pinned when legacy checkboxes got prose: the fixture's checkbox now reads ☒,
             # and the form field note says so; nothing else moved. Re-pinned again when the
-            # picture's drawing markup stopped warning (#77); the prose did not move.
-            ".prose.md": "a93eb6a510a1e7dc5aca4d6a52cc69fddfabe0f734b468695dab5c3adad93219",
-            ".meta.json": "f661f269615caebab3ccf6f98dc1a1f5ace0f4be50ca631879b33b26f8dd1b00",
+            # picture's drawing markup stopped warning (#77); the prose did not move. Re-pinned
+            # when Symbol-font characters got prose (#88): the symbol reads α and its note
+            # replaced the two sym warnings; nothing else moved.
+            ".prose.md": "b4adc9ed406d10cba8c818ac80d79f68407da6f259ba753df3bbab9cce7d9a50",
+            ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
         })
+        # Without a w:sym, the companions are those Pilcrow wrote before #88.
+        self.assertEqual(outputs(""), {
+            ".prose.md": "654256d827794c1220e525dd56ba3682fd9b97769766e6a75e1a062e259fe906",
+            ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
+        })
+
+
+class SymbolTextTests(unittest.TestCase):
+    """Symbol-font w:sym characters as their Unicode letters, read in process (#88)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-sym-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_table_maps_codes_to_single_characters_outside_the_private_use_area(self) -> None:
+        import unicodedata
+
+        from pilcrow.extract import SYMBOL_FONT
+
+        for code, char in SYMBOL_FONT.items():
+            with self.subTest(code=hex(code)):
+                self.assertTrue(0x20 <= code <= 0xFF)
+                self.assertEqual(len(char), 1)
+                self.assertNotEqual(unicodedata.category(char), "Co")
+        spots = {0x41: "Α", 0x44: "Δ", 0x53: "Σ", 0x57: "Ω", 0x61: "α", 0x62: "β", 0x6C: "λ", 0x6D: "μ",
+                 0x70: "π", 0x2D: "−", 0x22: "∀", 0xA3: "≤", 0xB3: "≥", 0xB1: "±", 0xB4: "×", 0xB9: "≠",
+                 0xA5: "∞", 0xB7: "•", 0xD6: "√", 0xE5: "∑", 0xF2: "∫", 0xAC: "←", 0xAE: "→", 0xDE: "⇒",
+                 0xDB: "⇔", 0xCE: "∈", 0xC6: "∅"}
+        for code, char in spots.items():
+            with self.subTest(code=hex(code)):
+                self.assertEqual(SYMBOL_FONT[code], char)
+        # Greek capitals are Greek letters, not their Latin look-alikes.
+        for code in range(0x41, 0x5B):
+            if code not in {0x4A, 0x56}:  # ϑ and ς
+                with self.subTest(code=hex(code)):
+                    self.assertIn("GREEK", unicodedata.name(SYMBOL_FONT[code]))
+        # Codes whose only Unicode equivalent is in the Private Use Area are left out:
+        # the radical, arrow and integral extenders and the bracket and brace pieces.
+        for code in (0x60, 0xBD, 0xBE, *range(0xE6, 0xF1), 0xF4, *range(0xF6, 0x100)):
+            with self.subTest(code=hex(code)):
+                self.assertNotIn(code, SYMBOL_FONT)
+
+    def test_a_symbol_font_character_reads_as_its_letter(self) -> None:
+        for char, font in (("F061", "Symbol"), ("0061", "Symbol"), ("f061", "Symbol"), ("F061", "symbol"),
+                           ("61", "SYMBOL")):
+            with self.subTest(char=char, font=font):
+                prose, meta = self.extract(f'<w:p>{run("Let ")}{symbol(char, font)}{run(" be the rate.")}</w:p>')
+                self.assertEqual(prose, "Let α be the rate.\n")
+                self.assertIn(SYMBOL_NOTE, meta["warnings"])
+                self.assertNotIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertNotIn(SYM_CONSTRUCT_WARNING, meta["warnings"])
+                # The fingerprint is unchanged: the font and code as Word wrote them.
+                self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml", "font": font,
+                                                    "char": char.upper()}])
+        prose, _ = self.extract(f'<w:p>{run("Let ")}{symbol()}{run(" be the rate, and ")}{symbol("F0A3")}'
+                                f'{run(" 5. Then ")}{symbol("F0AE")}{run(" done.")}</w:p>')
+        self.assertEqual(prose, "Let α be the rate, and ≤ 5.\nThen → done.\n")
+
+    def test_other_fonts_and_unmapped_codes_keep_their_placeholder(self) -> None:
+        cases = [("F0FC", "Wingdings"), ("F061", "Webdings"), ("F080", "Symbol"), ("F0F0", "Symbol"),
+                 ("F0E6", "Symbol"), ("F060", "Symbol"), ("F100", "Symbol"), ("0100", "Symbol"),
+                 ("F01F", "Symbol"), ("zz", "Symbol"), ("", "Symbol"), ("0xF061", "Symbol"),
+                 ("F0610", "Symbol"), (" F061", "Symbol"), ("F061", "")]
+        for char, font in cases:
+            with self.subTest(char=char, font=font):
+                prose, meta = self.extract(f'<w:p>{run("Mark ")}{symbol(char, font)}</w:p>')
+                self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
+                self.assertNotIn(SYM_CONSTRUCT_WARNING, meta["warnings"])
+        # Each kind gets its own note when a document holds both.
+        prose, meta = self.extract(f'<w:p>{symbol("F0A3")}{symbol("F0FC", "Wingdings")}</w:p>')
+        self.assertEqual(prose, "≤[Unsupported sym]\n")
+        self.assertTrue({SYMBOL_NOTE, SYMBOL_WARNING} <= set(meta["warnings"]), meta["warnings"])
+
+    def test_tracked_changes_comments_and_anchors_hold_the_character(self) -> None:
+        body = (f'<w:p>{run("Old ")}<w:ins w:id="1" w:author="Ada">{run("New ")}{symbol()}</w:ins>'
+                f'<w:del w:id="2" w:author="Ada"><w:r><w:delText>was </w:delText></w:r>{symbol("F062")}</w:del></w:p>'
+                f'<w:p>{start("3")}{run("Rate ")}{symbol()}{run(" holds")}{end("3")}</w:p>')
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="3" w:author="Ada">'
+                    f'<w:p>{run("Use ")}{symbol("F062")}{run(" here")}</w:p></w:comment></w:comments>')
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "Old New α\n\nRate α holds\n")
+        changes = [{key: entry[key] for key in ("kind", "text")} for entry in meta["review"] if entry["kind"] != "comment"]
+        self.assertEqual(changes, [{"kind": "ins", "text": "New α"}, {"kind": "del", "text": "was β"}])
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["text"], comment["anchor"]), ("Use β here", "Rate α holds"))
+        # An unmapped symbol is left out of that text, as before.
+        prose, meta = self.extract(f'<w:p><w:ins w:id="1" w:author="Ada">{run("New ")}{symbol("F0FC", "Wingdings")}'
+                                   "</w:ins></w:p>")
+        self.assertEqual(prose, "New [Unsupported sym]\n")
+        self.assertEqual(meta["review"][0]["text"], "New")
+
+    def test_a_symbol_inside_an_equation_reads_as_its_letter(self) -> None:
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a+') + symbol() + math_run('=1'))}</w:p>")
+        self.assertEqual(prose, "[Math: a+α=1]\n")
+        self.assertIn(SYMBOL_NOTE, meta["warnings"])
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w and w != SYMBOL_NOTE], meta["warnings"])
+
+    def test_a_symbol_in_a_field_code_is_hidden_and_adds_no_note(self) -> None:
+        body = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{symbol()}<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+                f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("Shown")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Shown\n")
+        self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
 
 
 class FormFieldTextTests(unittest.TestCase):
@@ -3150,7 +3429,8 @@ class FormFieldTextTests(unittest.TestCase):
         self.assertEqual(prose, "I agree ☒.\nPayment is due.\nNet 30 days.\n")
 
     def test_documents_without_a_legacy_checkbox_or_dropdown_keep_their_companions(self) -> None:
-        # Pinned from the companions Pilcrow wrote before legacy form fields had prose.
+        # Pinned from the companions Pilcrow wrote before legacy form fields had prose, re-pinned
+        # when its PAGE field's result became [PAGE] (#96).
         text_input = form_field("FORMTEXT", '<w:textInput><w:default w:val="0"/></w:textInput>', "1200", name="Rent")
         body = (paragraph("Lease terms. The Tenant pays rent monthly.")
                 + f"<w:p>{run('Rent: ')}{text_input}{run(' per month.')}</w:p>"
@@ -3167,8 +3447,8 @@ class FormFieldTextTests(unittest.TestCase):
                   relationships=COMMENTS_REL)
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "57ed66ef6405337e2e77262ab0da133145cd90dbabfd4f18192a9b247b870b2b",
-            ".meta.json": "8d178635a167aecf5bd847062d4421072f5341c4a7aaf6edb693b5887dcfa412",
+            ".prose.md": "d7c7aa5dfcc99ed84bffb708326983cb3e6de44dcab482de4ed0bc1c4cc509bf",
+            ".meta.json": "1e298a830183ead7399d966f37aa6591371d85f45e2cf805b01dfc93bf91f33b",
         })
 
 
@@ -3327,9 +3607,9 @@ class DiagramTextTests(unittest.TestCase):
         prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/_rels/header1.xml.rels": header_rels,
                                                 "word/diagrams/data2.xml": head},
                                    relationships=DIAGRAM_RELS + rel("headerRef", "header", "header1.xml"))
-        self.assertEqual(prose, f"Box:\n\n[Text box]\n\nInside:\n\n{PLAN_BLOCK}\n\n[/Text box]\n\n"
-                                "## Header (word/header1.xml)\n\nHead:\n\n[Diagram]\n\n- Header node\n\n[/Diagram]\n")
-        self.assertEqual(meta["objects"], [part_entry("diagram", PLAN), part_entry("diagram", head, "word/header1.xml")])
+        self.assertEqual(prose, "[Header]\n\nHead:\n\n[Diagram]\n\n- Header node\n\n[/Diagram]\n\n[/Header]\n\n"
+                                f"Box:\n\n[Text box]\n\nInside:\n\n{PLAN_BLOCK}\n\n[/Text box]\n")
+        self.assertEqual(meta["objects"], [part_entry("diagram", PLAN), part_entry("diagram", head, "header")])
         # A diagram in a tracked deletion is not in the accepted view.
         deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="Ada"><w:r>{smartart("dgmData")}</w:r></w:del></w:p>'
         prose, meta = self.extract(deleted)
@@ -3386,8 +3666,8 @@ class DiagramTextTests(unittest.TestCase):
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Metadata re-pinned when charts got a canonical hash and recognised drawings stopped
             # warning about their wrapper markup (#77); the prose did not move.
-            ".prose.md": "9dd8a49a3e1c9cd1144c4f59d06efe69f57863f75c10c91243551b2e9b38a85c",
-            ".meta.json": "c8579c093e2c769931af6894ebb3c6a06ff29d990d6f1125aa63f7f35af121f6",
+            ".prose.md": "c8140aed0d7bee651fabc1c6db5c6eb41251637293e7c53ea5b78126886e4c55",
+            ".meta.json": "6d3bf1992632c68f4da73fbb946dee6e112f53503cf71b68d51e324bd7e8a30f",
         })
 
 
@@ -3596,11 +3876,11 @@ class ChartTextTests(unittest.TestCase):
         prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/_rels/header1.xml.rels": header_rels,
                                                 "word/charts/chart2.xml": sales, **diagram_parts(PLAN)},
                                    relationships=CHART_REL + DIAGRAM_RELS + rel("headerRef", "header", "header1.xml"))
-        self.assertEqual(prose, f"Box:\n\n[Text box]\n\nInside:\n\n{QUARTERLY_BLOCK}\n\n[/Text box]\n\n"
-                                f"Both:\n\n{PLAN_BLOCK}\n\n{QUARTERLY_BLOCK}\n\n"
-                                "## Header (word/header1.xml)\n\nHead:\n\n[Chart]\n\nSeries: Header sales\n\n[/Chart]\n")
+        self.assertEqual(prose, "[Header]\n\nHead:\n\n[Chart]\n\nSeries: Header sales\n\n[/Chart]\n\n[/Header]\n\n"
+                                f"Box:\n\n[Text box]\n\nInside:\n\n{QUARTERLY_BLOCK}\n\n[/Text box]\n\n"
+                                f"Both:\n\n{PLAN_BLOCK}\n\n{QUARTERLY_BLOCK}\n")
         self.assertEqual(meta["objects"], [chart_entry(quarterly()), part_entry("diagram", PLAN),
-                                           chart_entry(quarterly()), chart_entry(sales, "word/header1.xml")])
+                                           chart_entry(quarterly()), chart_entry(sales, "header")])
         self.assertEqual([wn for wn in meta["warnings"] if "[Chart]" in wn or "[Diagram]" in wn], [CHART_NOTE, DIAGRAM_NOTE])
         # A chart in a tracked deletion is not in the accepted view.
         deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="Ada"><w:r>{chart("chart")}</w:r></w:del></w:p>'
@@ -3814,35 +4094,44 @@ class RecognisedConstructTests(unittest.TestCase):
         # Pinned from the companions Pilcrow wrote before #77: headings, lists, a table, tracked
         # changes, a hyperlink, a symbol, text boxes (DrawingML and VML), an equation, an
         # embedded object, an imported chunk, WordArt and a footnote, in the body and a header.
-        header = f'<w:hdr xmlns:w="{W}" xmlns:r="{R}">{anchored("Head:", vml_text_box(paragraph("In the header.")))}</w:hdr>'
-        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
-                     f'{run(" A note.")}</w:p></w:footnote></w:footnotes>')
-        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
-                + paragraph("Dr. Smith wrote this. Art. 5 applies!")
-                + list_item("First item.", "1") + list_item("Nested.", "1", 1)
-                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
-                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
-                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
-                + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{symbol()}</w:p>'
-                + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
-                + f'<w:p>{equation(energy())}</w:p><w:p><w:r>{vml_wordart("SALE")}</w:r></w:p>'
-                + f'<w:p>{run("Data: ")}<w:r>{ole_object("ole")}</w:r>{run("Noted.")}'
-                + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>' + alt_chunk("chunk")
-                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
-        relationships = (NUMBERING_REL + rel("link", "hyperlink", "https://example.invalid/", external=True)
-                         + rel("ole", "package", "embeddings/Microsoft_Excel_Worksheet.xlsx")
-                         + rel("chunk", "aFChunk", "afchunk.htm") + rel("headerRef", "header", "header1.xml")
-                         + rel("footnotes", "footnotes", "footnotes.xml"))
-        extra = {"word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0")),
-                 "word/embeddings/Microsoft_Excel_Worksheet.xlsx": "workbook bytes", "word/afchunk.htm": "<p>Chunk</p>",
-                 "word/header1.xml": header, "word/footnotes.xml": footnotes}
-        from pilcrow.extract import extract
+        def outputs(sym: str) -> dict[str, str]:
+            header = f'<w:hdr xmlns:w="{W}" xmlns:r="{R}">{anchored("Head:", vml_text_box(paragraph("In the header.")))}</w:hdr>'
+            footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+                         f'{run(" A note.")}</w:p></w:footnote></w:footnotes>')
+            body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                    + paragraph("Dr. Smith wrote this. Art. 5 applies!")
+                    + list_item("First item.", "1") + list_item("Nested.", "1", 1)
+                    + "<w:tbl><w:tr><w:tc>" + paragraph("Cell text.") + "</w:tc><w:tc/></w:tr></w:tbl>"
+                    + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                    + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                    + f'<w:p><w:hyperlink r:id="link">{run("A link")}</w:hyperlink>{sym}</w:p>'
+                    + anchored("Box:", modern_text_box(paragraph("Inside the box.")))
+                    + f'<w:p>{equation(energy())}</w:p><w:p><w:r>{vml_wordart("SALE")}</w:r></w:p>'
+                    + f'<w:p>{run("Data: ")}<w:r>{ole_object("ole")}</w:r>{run("Noted.")}'
+                    + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>' + alt_chunk("chunk")
+                    + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+            relationships = (NUMBERING_REL + rel("link", "hyperlink", "https://example.invalid/", external=True)
+                             + rel("ole", "package", "embeddings/Microsoft_Excel_Worksheet.xlsx")
+                             + rel("chunk", "aFChunk", "afchunk.htm") + rel("headerRef", "header", "header1.xml")
+                             + rel("footnotes", "footnotes", "footnotes.xml"))
+            extra = {"word/numbering.xml": numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")), num("1", "0")),
+                     "word/embeddings/Microsoft_Excel_Worksheet.xlsx": "workbook bytes", "word/afchunk.htm": "<p>Chunk</p>",
+                     "word/header1.xml": header, "word/footnotes.xml": footnotes}
+            make_docx(self.path, body, extra=extra, relationships=relationships)
+            return extract_outputs(self.path)
 
-        make_docx(self.path, body, extra=extra, relationships=relationships)
-        outputs = extract(self.path).outputs()
-        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "09ca1f86589040ce639592969e7e91a83528a9ce542d4865632fafe6118c4a36",
-            ".meta.json": "ef18ab06c57777b24914f755ec89c39ec6faa1909c0400d1f5689ee475c84a59",
+        self.assertEqual(outputs(symbol()), {
+            # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
+            # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
+            # moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "034e30114ba99aa59a0dbc5c7c02ed5fb7f825769d2453fe4c518b1c459897a9",
+            ".meta.json": "0787d74eea5de9be0d93fd8caea271cda1540cc88a06c0e0bd16b21ff077c3fd",
+        })
+        # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
+        # when notes moved after their reference without their ID (#92).
+        self.assertEqual(outputs(""), {
+            ".prose.md": "261197fdc77c6ecbe8d1520de2b961b092a5ede7fb82b3c22f5ed5142f94b1c5",
+            ".meta.json": "5881ea00c1e671c24207735d3e083613a0da08220feb3f4d85fb15496baa7ea3",
         })
 
 
@@ -4028,8 +4317,1202 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=relationships)
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
-            ".prose.md": "97f0e09dac15af2832ba798aee32cc8b9894fe19d4973c585c26da0a35fcdb3b",
-            ".meta.json": "004d3e6fee5bb5c3f6fe83fbd8cbfea9e2078ce4557dcef92711199ae1a76139",
+            # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "4035c4503242ea34755a123f02f5ebac89334e3a7745b87a3bb661ced8cf901c",
+            ".meta.json": "76795be19c8062de342e13c4dd9af297986fdaae607cc48d1657002c021fd114",
+        })
+
+
+class NestedFieldTests(unittest.TestCase):
+    """Fields nested in another field's code show nothing; Word shows only the outer result (#86)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-nested-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_two_levels_deep_shows_only_the_outer_result(self) -> None:
+        # { IF { = { PAGE } + 1 } > 2 "a" "b" }
+        sum_field = complex_field(code(" = ") + complex_field(code(" PAGE "), run("1")) + code(" + 1 "), run("2"))
+        outer = complex_field(code(" IF ") + sum_field + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Pick ")}{outer}</w:p>')
+        self.assertEqual(prose, "Pick b\n")
+        self.assertEqual(meta["fields"], [field_entry("PAGE"), field_entry("= + 1"), field_entry('IF > 2 "a" "b"')])
+
+    def test_a_field_in_another_fields_result_still_renders(self) -> None:
+        # A TOC entry's PAGEREF sits in the TOC's result, which Word shows.
+        entry = run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3"))
+        toc = complex_field(code(r' TOC \o "1-3" '), entry)
+        prose, meta = self.extract(f"<w:p>{toc}</w:p>")
+        self.assertEqual(prose, "Introduction [PAGEREF]\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGEREF", "TOC"])
+
+    def test_everything_inside_a_nested_field_is_hidden(self) -> None:
+        # Breaks, tabs, symbols, form-state glyphs, simple fields and further nested fields.
+        inner = complex_field(code(" QUOTE "), run("x") + "<w:r><w:br/><w:tab/></w:r>" + symbol()
+                              + checkbox("1") + '<w:fldSimple w:instr=" PAGE "><w:r><w:t>7</w:t></w:r></w:fldSimple>'
+                              + complex_field(code(" NUMPAGES "), run("9")))
+        prose, meta = self.extract(f'<w:p>{run("Shown")}{complex_field(code(" IF ") + inner, run("!"))}</w:p>')
+        self.assertEqual(prose, "Shown!\n")
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["FORMCHECKBOX", "PAGE", "NUMPAGES", "QUOTE", "IF"])
+        # The symbol is still recorded, though not shown.
+        self.assertEqual(len(meta["objects"]), 1)
+
+    def test_a_text_box_in_a_nested_field_is_hidden_but_keeps_its_metadata(self) -> None:
+        boxed = f'<w:p>{run("Boxed ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        inner = complex_field(code(" QUOTE "), run("x") + f"<w:r>{modern_text_box(boxed)}</w:r>")
+        prose, meta = self.extract(f'<w:p>{run("Shown")}{complex_field(code(" IF ") + inner, run("!"))}</w:p>')
+        self.assertEqual(prose, "Shown!\n")
+        self.assertIn("Unsupported drawing: content is not rendered in prose; inspect the DOCX in Word.", meta["warnings"])
+        # The box's own field is still recorded, so changing it makes companions stale.
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "QUOTE", "IF"])
+
+    def test_a_text_box_is_its_own_story_for_open_field_codes(self) -> None:
+        # The box renders after its anchoring paragraph, while a field code that begins after
+        # the box and continues into the next paragraph is still open; the box's own field
+        # is not nested in that code.
+        boxed = f'<w:p>{run("Box page ")}{complex_field(code(" PAGE "), run("7"))}</w:p>'
+        body = (f'<w:p>{run("Anchor ")}<w:r>{modern_text_box(boxed)}</w:r>{field_char("begin")}{code(" IF ")}</w:p>'
+                + "<w:p>" + code(' "a" "b" ') + f'{field_char("separate")}{run("b")}{field_char("end")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Box page [PAGE]", prose)
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_an_unclosed_field_in_a_text_box_ends_with_the_box(self) -> None:
+        # A box's unclosed field is closed at the box's edge, so it hides nothing after it in
+        # the body, whether the box is shown or inside a hidden nested field.
+        unclosed = f'<w:p>{field_char("begin")}{code(" IF ")}{complex_field(code(" PAGE "), run("1"))}</w:p>'
+        page = complex_field(code(" PAGE "), run("5"))
+        hidden_box = complex_field(code(" QUOTE "), f"<w:r>{modern_text_box(unclosed)}</w:r>")
+        body = (f'<w:p>{run("Anchor")}<w:r>{modern_text_box(unclosed)}</w:r></w:p>'
+                f'<w:p>{run("Body page ")}{page}</w:p>'
+                f'<w:p>{complex_field(code(" IF ") + hidden_box, run("shown"))}</w:p>'
+                f'<w:p>{run("Later page ")}{page}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertIn("Body page [PAGE]\n\nshown\n\nLater page [PAGE]\n", prose)
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["PAGE", "IF", "PAGE", "PAGE", "IF", "QUOTE", "IF", "PAGE"])
+
+    def test_a_simple_field_in_a_field_code_is_hidden(self) -> None:
+        inner = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        outer = complex_field(code(" IF ") + inner + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f"<w:p>{outer}</w:p>")
+        self.assertEqual(prose, "b\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_stray_text_in_a_top_level_field_code_still_renders(self) -> None:
+        # Malformed: a text run in a field's code part. It renders as before.
+        prose, _ = self.extract(f'<w:p>{complex_field(code(" PAGE ") + run("stray "), run("3"))}</w:p>')
+        self.assertEqual(prose, "stray [PAGE]\n")
+
+    def test_an_unclosed_field_hides_only_its_nested_code_fields(self) -> None:
+        unclosed = field_char("begin") + code(" IF ") + complex_field(code(" PAGE "), run("1")) + field_char("separate")
+        prose, meta = self.extract(f'<w:p>{unclosed}{run("Result")}</w:p>{paragraph("After.")}')
+        self.assertEqual(prose, "Result\n\nAfter.\n")
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+        # A field missing its separate and end keeps its code open to the end of its part, so a
+        # field after it is nested in that code; text outside a nested field still renders.
+        page = complex_field(code(" PAGE "), run("5"))
+        prose, meta = self.extract(f'<w:p>{field_char("begin")}{code(" IF ")}</w:p><w:p>{run("Later ")}{page}</w:p>'
+                                   + paragraph("Next."))
+        self.assertEqual(prose, "Later\n\nNext.\n")
+        self.assertIn("Unclosed field codes found; saved display text may be incomplete.", meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGE", "IF"])
+
+    def test_header_footer_and_table_cell(self) -> None:
+        extra = {"word/header1.xml": f'<w:hdr xmlns:w="{W}"><w:p>{continued()}</w:p></w:hdr>',
+                 "word/footer1.xml": f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{continued()}</w:p></w:ftr>'}
+        relationships = rel("headerRef", "header", "header1.xml") + rel("footerRef", "footer", "footer1.xml")
+        body = ('<w:tbl><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:tc>'
+                f'<w:p>{run("Cell ")}{continued()}</w:p></w:tc></w:tr></w:tbl>'
+                '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/>'
+                '<w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+        prose, meta = self.extract(body, extra=extra, relationships=relationships)
+        self.assertEqual(prose, "[Header]\n\nContinued on next page\n\n[/Header]\n\n"
+                                "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
+                                "[Footer]\n\nPage Continued on next page\n\n[/Footer]\n")
+        self.assertEqual(len(meta["fields"]), 9)
+
+    def test_a_comment_anchor_and_hyperlink_leave_out_the_hidden_text(self) -> None:
+        body = (f'<w:p>{start("1")}{run("Terms apply. ")}{continued()}{end("1")}</w:p>'
+                f'<w:p><w:hyperlink w:anchor="terms">{run("See ")}{continued()}</w:hyperlink></w:p>')
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "Terms apply. Continued on next page")
+        self.assertEqual(meta["hyperlinks"], [{"text": "See Continued on next page", "target": "#terms",
+                                               "part": "word/document.xml"}])
+        self.assertEqual(prose, "Terms apply.\nContinued on next page\n\nSee Continued on next page\n")
+
+    def test_documents_without_nested_code_fields_keep_their_companions(self) -> None:
+        # Pins the companions, from before nested code fields were hidden (re-pinned when the
+        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96), of fields that are not
+        # nested in a code: a PAGE field, a TOC with a PAGEREF in its result, stray code text, a
+        # simple field, a form checkbox, and an unclosed field, in the body and a footer.
+        footer = f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{complex_field(code(" PAGE "), run("2"))}</w:p></w:ftr>'
+        toc = complex_field(code(r' TOC \o "1-3" '),
+                            run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3")))
+        body = (f'<w:p>{run("Page ")}{complex_field(code(" PAGE "), run("3"))}</w:p><w:p>{toc}</w:p>'
+                f'<w:p>{complex_field(code(" DATE ") + run("stray "), run("today"))}</w:p>'
+                '<w:p><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>4</w:t></w:r></w:fldSimple></w:p>'
+                f'<w:p>{run("Agree: ")}{checkbox("1")}</w:p>'
+                f'<w:p>{field_char("begin")}{code(" REF x ")}{field_char("separate")}{run("open")}</w:p>'
+                '<w:sectPr><w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra={"word/footer1.xml": footer},
+                  relationships=rel("footerRef", "footer", "footer1.xml"))
+        outputs = extract(self.path).outputs()
+        self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
+            ".prose.md": "9913bd52dfa03b24e47d7288d54dd91d29c1b763a915d72931c73855de733adc",
+            ".meta.json": "b9104e8177a4c20de2d929a74007c3c05fe7ef1daa2a4f3394c33406a7002e4f",
+        })
+
+
+TRACKED_FORMATTING = "Tracked formatting or structure changes are not fully represented; inspect the DOCX."
+
+
+def mark(kind: str = "del") -> str:
+    """A paragraph mark's run properties recording a tracked ``kind`` change to the mark."""
+    return f'<w:rPr><w:{kind} w:id="90" w:author="Ada" w:date="2026-01-01T00:00:00Z"/></w:rPr>'
+
+
+def marked(text: str, kind: str = "del", properties: str = "") -> str:
+    """A paragraph whose mark is a tracked change: del and moveFrom join it to the next paragraph,
+    ins and moveTo start it as a new paragraph."""
+    return paragraph(text, f"<w:pPr>{properties}{mark(kind)}</w:pPr>")
+
+
+class TrackedParagraphMarkTests(unittest.TestCase):
+    """Tracked changes to paragraph marks are applied in prose, as in Word's accepted view (#90)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-paragraph-marks-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_a_deleted_mark_joins_the_next_paragraph_with_no_space(self) -> None:
+        for kind in ("del", "moveFrom"):
+            with self.subTest(kind=kind):
+                prose, meta = self.extract(marked("The first half ends here", kind)
+                                           + paragraph("and the second half follows."))
+                self.assertEqual(prose, "The first half ends hereand the second half follows.\n")
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+                # Paragraph-mark changes add no review entries.
+                self.assertFalse(meta.get("review"), meta)
+
+    def test_a_chain_of_deleted_marks_is_one_paragraph(self) -> None:
+        body = marked("One, ") + marked("two, ", "moveFrom") + paragraph("three.") + paragraph("Four.")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "One, two, three.\n\nFour.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_markers_between_the_paragraphs_do_not_stop_the_join(self) -> None:
+        body = marked("Joined ") + '<w:bookmarkStart w:id="0" w:name="here"/><w:proofErr w:type="spellStart"/>' \
+            + paragraph("text.")
+        self.assertEqual(self.extract(body)[0], "Joined text.\n")
+
+    def test_a_deleted_heading_reads_as_the_body_paragraph_it_joins(self) -> None:
+        heading = ('<w:p><w:pPr><w:pStyle w:val="Heading1"/>' + mark() + '</w:pPr>'
+                   '<w:del w:id="91" w:author="Ada"><w:r><w:delText>Old heading</w:delText></w:r></w:del></w:p>')
+        prose, meta = self.extract(heading + paragraph("Body text."))
+        self.assertEqual(prose, "Body text.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # The joined paragraph takes the last paragraph's rendering, heading or not.
+        prose, _ = self.extract(marked("Lead ") + paragraph("in.", '<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'))
+        self.assertEqual(prose, "## Lead in.\n")
+
+    def test_a_joined_list_item_takes_the_last_paragraphs_list_rendering(self) -> None:
+        extra = {"word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        numbered = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        prose, meta = self.extract(marked("Item ", properties=numbered) + paragraph("then text."),
+                                   extra=extra, relationships=NUMBERING_REL)
+        self.assertEqual(prose, "Item then text.\n")
+        self.assertEqual(meta["lists"], [])
+        prose, meta = self.extract(marked("Text ") + list_item("then item.", "1"), extra=extra, relationships=NUMBERING_REL)
+        self.assertEqual(prose, "- Text then item.\n")
+        self.assertIn(LIST_NOTE, meta["warnings"])
+
+    def test_a_comment_anchor_has_no_space_at_a_joined_boundary(self) -> None:
+        def anchor(first: str) -> str:
+            body = first.replace("<w:r>", start("1") + "<w:r>", 1) + f'<w:p>{run("second")}{end("1")}</w:p>'
+            _, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+            (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+            return str(comment["anchor"])
+
+        self.assertEqual(anchor(marked("first")), "firstsecond")
+        self.assertEqual(anchor(paragraph("first")), "first second")
+
+    def test_a_comment_range_starting_between_joined_paragraphs(self) -> None:
+        body = marked("first ") + start("1") + f'<w:p>{run("second")}{end("1")}</w:p>'
+        prose, meta = self.extract(body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                                   relationships=COMMENTS_REL)
+        self.assertEqual(prose, "first second\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "second")
+
+    def test_a_text_box_in_a_joined_paragraph_follows_the_joined_paragraph(self) -> None:
+        first = (f'<w:p><w:pPr>{mark()}</w:pPr>{run("Anchor ")}'
+                 f'<w:r>{modern_text_box(paragraph("Inside the box."))}</w:r></w:p>')
+        prose, meta = self.extract(first + paragraph("and tail.") + paragraph("Next."))
+        self.assertEqual(prose, "Anchor and tail.\n\n[Text box]\n\nInside the box.\n\n[/Text box]\n\nNext.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_paragraphs_join_inside_a_cell_and_a_text_box(self) -> None:
+        cell = f'<w:tbl><w:tr><w:tc>{marked("Cell ")}{paragraph("text.")}</w:tc></w:tr></w:tbl>'
+        prose, meta = self.extract(cell)
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        prose, meta = self.extract(anchored("Box:", modern_text_box(marked("Boxed ") + paragraph("text."))))
+        self.assertEqual(prose, "Box:\n\n[Text box]\n\nBoxed text.\n\n[/Text box]\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_mark_is_never_joined_across_a_container(self) -> None:
+        sdt = f"<w:sdt><w:sdtPr/><w:sdtContent>{paragraph('Controlled.')}</w:sdtContent></w:sdt>"
+        inserted = f'<w:ins w:id="92" w:author="Ada">{paragraph("Inserted.")}</w:ins>'
+        cases = {
+            "end of a cell": (f'<w:tbl><w:tr><w:tc>{marked("Cell.")}</w:tc><w:tc>{paragraph("Next cell.")}</w:tc>'
+                              "</w:tr></w:tbl>",
+                              "[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[Cell]\n\nNext cell.\n\n[/Row]\n\n[/Table]\n"),
+            "before a table": (marked("Before.") + f'<w:tbl><w:tr><w:tc>{paragraph("Cell.")}</w:tc></w:tr></w:tbl>',
+                               "Before.\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[/Row]\n\n[/Table]\n"),
+            "end of the story": (paragraph("First.") + marked("Last.") + "<w:sectPr/>", "First.\n\nLast.\n"),
+            "before a content control": (marked("Before.") + sdt, "Before.\n\nControlled.\n"),
+            "before a block-level insertion": (marked("Before.") + inserted, "Before.\n\nInserted.\n"),
+            "before an equation": (marked("Before.") + equation("x"), "Before.\n\n[Math: x]\n"),
+        }
+        for case, (body, expected) in cases.items():
+            for kind in ("del", "moveFrom"):
+                with self.subTest(case=case, kind=kind):
+                    prose, meta = self.extract(body.replace(mark(), mark(kind)))
+                    self.assertEqual(prose, expected)
+                    self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_inserted_marks_do_not_warn_but_formatting_changes_do(self) -> None:
+        for kind in ("ins", "moveTo"):
+            with self.subTest(kind=kind):
+                prose, meta = self.extract(paragraph("Old paragraph.") + marked("New paragraph.", kind)
+                                           + paragraph("Last."))
+                self.assertEqual(prose, "Old paragraph.\n\nNew paragraph.\n\nLast.\n")
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+                self.assertFalse(meta.get("review"), meta)
+        changes = {
+            "rPrChange": paragraph("Text.", '<w:pPr><w:rPr><w:b/><w:rPrChange w:id="93" w:author="Ada"><w:rPr/>'
+                                            "</w:rPrChange></w:rPr></w:pPr>"),
+            "pPrChange": paragraph("Text.", '<w:pPr><w:jc w:val="center"/><w:pPrChange w:id="94" w:author="Ada">'
+                                            '<w:pPr/></w:pPrChange></w:pPr>'),
+            "inserted mark with rPrChange": paragraph("Text.", '<w:pPr><w:rPr><w:ins w:id="95" w:author="Ada"/><w:b/>'
+                                                               '<w:rPrChange w:id="96" w:author="Ada"><w:rPr/>'
+                                                               "</w:rPrChange></w:rPr></w:pPr>"),
+        }
+        for case, body in changes.items():
+            with self.subTest(case=case):
+                self.assertIn(TRACKED_FORMATTING, self.extract(body + paragraph("Next."))[1]["warnings"])
+
+    def test_an_inserted_and_deleted_mark_joins(self) -> None:
+        both = paragraph("Split ", '<w:pPr><w:rPr><w:ins w:id="97" w:author="Ada"/>'
+                                   '<w:del w:id="98" w:author="Bo"/></w:rPr></w:pPr>')
+        prose, meta = self.extract(both + paragraph("and rejoined."))
+        self.assertEqual(prose, "Split and rejoined.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # Not joinable: the deletion still warns, though the insertion alone would not.
+        _, meta = self.extract(paragraph("Before.") + both)
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_paragraph_still_drops_out(self) -> None:
+        deleted = (f'<w:p><w:pPr>{mark()}</w:pPr><w:del w:id="99" w:author="Ada"><w:r><w:delText>Gone.</w:delText>'
+                   "</w:r></w:del></w:p>")
+        prose, meta = self.extract(paragraph("Kept.") + deleted + paragraph("Also kept."))
+        self.assertEqual(prose, "Kept.\n\nAlso kept.\n")
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertEqual([entry["kind"] for entry in meta["review"]], ["del"])
+
+    def test_notes_and_headers_join_within_their_own_story(self) -> None:
+        header = f'<w:hdr xmlns:w="{W}">{marked("Head ")}{paragraph("line.")}</w:hdr>'
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{marked("Note ")}{paragraph("text.")}'
+                     f'</w:footnote><w:footnote w:id="2">{marked("Last note.")}</w:footnote></w:footnotes>')
+        body = (f'<w:p>{run("Body")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        prose, meta = self.extract(body, extra={"word/header1.xml": header, "word/footnotes.xml": footnotes},
+                                   relationships=rel("headerRef", "header", "header1.xml")
+                                   + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertIn("Body[^footnote]\n\n[Footnote]\n\nNote text.\n\n[/Footnote]\n", prose)
+        self.assertIn("## Unreferenced notes\n\n[Footnote]\n\nLast note.\n\n[/Footnote]\n", prose)
+        self.assertIn("[Header]\n\nHead line.\n\n[/Header]\n", prose)
+        # The second note's mark has no paragraph to join in its own note.
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_documents_without_paragraph_mark_changes_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #90: headings, a list, a table with two
+        # paragraphs in a cell, a comment over a paragraph boundary, tracked text and a deleted
+        # block, a run and a paragraph formatting change, a text box, a content control, an
+        # equation, a footnote and a header.
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Head")}{paragraph("Second head line")}</w:hdr>'
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>'
+                     f'{run(" A note.")}</w:p>{paragraph("More note.")}</w:footnote></w:footnotes>')
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented start")}</w:p><w:p>{run("and end.")}{end("1")}</w:p>'
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+                + '<w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + f'<w:del w:id="7" w:author="Ada">{paragraph("Deleted block.")}</w:del>'
+                + paragraph("Bold now.", '<w:pPr><w:rPr><w:b/><w:rPrChange w:id="8" w:author="Ada"><w:rPr/>'
+                                         "</w:rPrChange></w:rPr></w:pPr>")
+                + paragraph("Centred.", '<w:pPr><w:jc w:val="center"/><w:pPrChange w:id="9" w:author="Ada">'
+                                        "<w:pPr/></w:pPrChange></w:pPr>")
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + paragraph("Cell two.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.") + paragraph("Inside two.")))
+                + f"<w:sdt><w:sdtPr/><w:sdtContent>{paragraph('Controlled.')}</w:sdtContent></w:sdt>"
+                + equation("y") + paragraph("After math.")
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        relationships = (COMMENTS_REL + NUMBERING_REL + rel("headerRef", "header", "header1.xml")
+                         + rel("footnotes", "footnotes", "footnotes.xml"))
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/header1.xml": header,
+                 "word/footnotes.xml": footnotes,
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        self.assertEqual(extract_outputs(self.path), {
+            # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
+            ".prose.md": "4978b958a535b2d23ffc05146d07fd84bf3411e09c072d91aeb7c7adc0271bf2",
+            ".meta.json": "9f6f8a6133dc8486618c559d06294233b9cc7988737be5fe7357f959348e5869",
+        })
+
+
+NOTES_RELS = rel("footnotes", "footnotes", "footnotes.xml") + rel("endnotes", "endnotes", "endnotes.xml")
+MISSING_NOTE_NOTE = "Some footnote or endnote references have no matching note."
+UNREFERENCED_NOTE_NOTE = ("Some footnotes or endnotes are not referenced where the document shows them; "
+                          "they are listed under Unreferenced notes at the end of prose.")
+
+
+def note_ref(note_id: str, kind: str = "footnote") -> str:
+    return f'<w:r><w:{kind}Reference w:id="{note_id}"/></w:r>'
+
+
+def note(note_id: str, text: str, kind: str = "footnote") -> str:
+    """A note as Word writes it: its own reference mark, then a space and its text."""
+    return (f'<w:{kind} w:id="{note_id}"><w:p><w:r><w:{kind}Ref/></w:r>{run(" " + text) if text else ""}'
+            f'</w:p></w:{kind}>')
+
+
+def notes_part(*notes: str, kind: str = "footnote", first: int = -1) -> str:
+    """A notes part: Word's separator and continuation separator, numbered from ``first``, then ``notes``."""
+    separators = (f'<w:{kind} w:type="separator" w:id="{first}"><w:p><w:r><w:separator/></w:r></w:p></w:{kind}>'
+                  f'<w:{kind} w:type="continuationSeparator" w:id="{first + 1}"><w:p><w:r><w:continuationSeparator/>'
+                  f'</w:r></w:p></w:{kind}>')
+    return f'<w:{kind}s xmlns:w="{W}">{separators}{"".join(notes)}</w:{kind}s>'
+
+
+def noted_docx(path: Path, body: str, footnotes: list[tuple[str, str]], endnotes: list[tuple[str, str]] | None = None,
+               *, first: int = -1, extra: dict[str, str] | None = None, relationships: str = "") -> None:
+    """A DOCX whose footnotes and endnotes parts hold ``(ID, text)`` notes after separators numbered from ``first``."""
+    parts = {"word/footnotes.xml": notes_part(*(note(i, t) for i, t in footnotes), first=first),
+             "word/endnotes.xml": notes_part(*(note(i, t, "endnote") for i, t in endnotes or []), kind="endnote", first=first),
+             **(extra or {})}
+    make_docx(path, body, extra=parts, relationships=NOTES_RELS + relationships)
+
+
+def claim(text: str, *refs: str, kind: str = "footnote") -> str:
+    return f"<w:p>{run(text)}{''.join(note_ref(r, kind) for r in refs)}</w:p>"
+
+
+TABLE_STRUCTURE = "Tracked table structure changes are only partially represented; inspect the DOCX."
+
+
+def tracked_row(kind: str, cells: str, author: str = "Rev") -> str:
+    """A table row whose w:trPr records it as a tracked ``kind`` (ins or del)."""
+    return f'<w:tr><w:trPr><w:{kind} w:id="80" w:author="{author}"/></w:trPr>{cells}</w:tr>'
+
+
+def deleted(text: str, author: str = "Rev") -> str:
+    return f'<w:del w:id="81" w:author="{author}"><w:r><w:delText>{escape(text)}</w:delText></w:r></w:del>'
+
+
+def zotero_deletion(display: str = "(Smith 2020)") -> str:
+    """A Zotero citation field deleted with Track Changes on: its code is w:delInstrText."""
+    return ('<w:del w:id="82" w:author="Rev"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            '<w:r><w:delInstrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {} </w:delInstrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            f'<w:r><w:delText>{escape(display)}</w:delText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+
+
+class TrackedRowAndFieldDeletionTests(unittest.TestCase):
+    """Tracked row insertions and deletions and tracked field deletions (#94)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-tracked-rows-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def table(self, *rows: str) -> str:
+        return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{''.join(rows)}</w:tbl>"
+
+    KEPT_ROW = "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[/Table]\n"
+
+    def test_a_deleted_rows_tracked_deletion_is_recorded(self) -> None:
+        prose, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{deleted('B')}</w:p></w:tc>")))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertEqual(meta["review"], [{"kind": "del", "author": "Rev", "text": "B", "part": "word/document.xml"}])
+        self.assertEqual(meta["fields"], [])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_deleted_rows_deleted_paragraph_marks_do_not_warn(self) -> None:
+        # As Word writes a deleted row: each cell paragraph's mark is a tracked deletion too.
+        cells = "".join(f'<w:tc><w:p><w:pPr>{mark()}</w:pPr>{deleted(text)}</w:p></w:tc>' for text in ("B", "C"))
+        prose, meta = self.extract(self.table(tracked_row("del", cells)))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertEqual([(e["kind"], e["text"]) for e in meta["review"]], [("del", "B"), ("del", "C")])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        # The same marks in a row that is not deleted still warn: they have no paragraph to join.
+        _, meta = self.extract(self.table(f"<w:tr>{cells}</w:tr>"))
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_rows_changes_are_recorded_in_document_order(self) -> None:
+        cells = (f"<w:tc><w:p>{deleted('one', 'Ada')}</w:p></w:tc>"
+                 f'<w:tc><w:p><w:moveFrom w:id="83" w:author="Bo"><w:r><w:delText>two</w:delText></w:r></w:moveFrom>'
+                 f"</w:p><w:tbl><w:tr><w:tc><w:p>{deleted('three', 'Cy')}</w:p></w:tc></w:tr></w:tbl><w:p/></w:tc>")
+        body = (f'<w:p>{run("Before.")}{deleted(" gone", "Ann")}</w:p>' + self.table(tracked_row("del", cells))
+                + f'<w:p><w:ins w:id="84" w:author="Dee">{run("After.")}</w:ins></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Before.\n\n" + self.KEPT_ROW + "\nAfter.\n")
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [
+            ("del", "Ann", "gone"), ("del", "Ada", "one"), ("moveFrom", "Bo", "two"), ("del", "Cy", "three"),
+            ("ins", "Dee", "After.")])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_a_deleted_row_with_text_outside_a_deletion_still_warns(self) -> None:
+        rows = {
+            "plain text": f"<w:tc>{paragraph('Untracked.')}</w:tc>",
+            "beside a deletion": f"<w:tc><w:p>{deleted('B')}{run('Untracked.')}</w:p></w:tc>",
+            "an insertion": f'<w:tc><w:p><w:ins w:id="85" w:author="Ada">{run("New.")}</w:ins></w:p></w:tc>',
+            "a symbol": '<w:tc><w:p><w:r><w:sym w:font="Symbol" w:char="F061"/></w:r></w:p></w:tc>',
+            "a non-breaking hyphen": "<w:tc><w:p><w:r><w:noBreakHyphen/></w:r></w:p></w:tc>",
+            "a soft hyphen": "<w:tc><w:p><w:r><w:softHyphen/></w:r></w:p></w:tc>",
+        }
+        for case, cells in rows.items():
+            with self.subTest(case=case):
+                prose, meta = self.extract(self.table(tracked_row("del", cells)))
+                self.assertEqual(prose, self.KEPT_ROW)
+                self.assertIn(TABLE_STRUCTURE, meta["warnings"])
+                self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        # The insertion inside the deleted row is still recorded, as it is anywhere else.
+        _, meta = self.extract(self.table(tracked_row("del", rows["an insertion"])))
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [("ins", "Ada", "New.")])
+        # Whitespace, empty cells and paragraph marks are not visible text.
+        _, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{run(' ')}</w:p></w:tc><w:tc><w:p/></w:tc>")))
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual(meta["review"], [])
+
+    def test_a_deleted_rows_empty_alternate_content_does_not_clear_the_warning(self) -> None:
+        # Plain text before an AlternateContent whose chosen branch holds no visible text
+        # outside a deletion must keep the warning and still record the branch's deletion.
+        alt = (f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+               f'<w:txbxContent><w:p>{deleted("Box gone", "Ada")}</w:p></w:txbxContent>'
+               f"</mc:Choice></mc:AlternateContent>")
+        cells = f"<w:tc><w:p><w:r><w:t>Untracked.</w:t>{alt}</w:r></w:p></w:tc>"
+        prose, meta = self.extract(self.table(tracked_row("del", cells)))
+        self.assertEqual(prose, self.KEPT_ROW)
+        self.assertIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual([(e["kind"], e["author"], e["text"]) for e in meta["review"]], [("del", "Ada", "Box gone")])
+
+    def test_a_comment_in_a_deleted_row_keeps_its_anchor(self) -> None:
+        cells = f"<w:tc><w:p>{start('1')}{deleted('B')}{end('1')}</w:p></w:tc>"
+        _, meta = self.extract(self.table(tracked_row("del", cells)),
+                               extra={"word/comments.xml": comments_part({"1": "Why?"})}, relationships=COMMENTS_REL)
+        comments = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual([(c["text"], c["anchor"]) for c in comments], [("Why?", "")])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+
+    def test_an_inserted_row_does_not_warn(self) -> None:
+        cells = f'<w:tc><w:p><w:ins w:id="86" w:author="Rev">{run("B")}</w:ins></w:p></w:tc>'
+        prose, meta = self.extract(self.table(tracked_row("ins", cells)))
+        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[Row]\n\n[Cell]\n\nB\n\n"
+                                "[/Row]\n\n[/Table]\n")
+        self.assertEqual(meta["review"], [{"kind": "ins", "author": "Rev", "text": "B", "part": "word/document.xml"}])
+        self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
+        self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
+        self.assertEqual(generic_warnings(meta), [])
+
+    def test_a_tracked_field_deletion_does_not_warn(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("See ")}{zotero_deletion()}{run("here.")}</w:p>')
+        self.assertEqual(prose, "See here.\n")
+        self.assertEqual(meta["fields"], [])
+        self.assertEqual(meta["review"], [{"kind": "del", "author": "Rev", "text": "(Smith 2020)",
+                                           "part": "word/document.xml"}])
+        self.assertEqual(generic_warnings(meta), [])
+        self.assertFalse([w for w in meta["warnings"] if "delInstrText" in w], meta["warnings"])
+
+    def test_row_formatting_and_cell_changes_still_warn(self) -> None:
+        changes = {
+            "trPrChange": ('<w:tr><w:trPr><w:cantSplit/><w:trPrChange w:id="87" w:author="Rev"><w:trPr/>'
+                           f"</w:trPrChange></w:trPr><w:tc>{paragraph('B')}</w:tc></w:tr>"),
+            "trPrChange in an inserted row": tracked_row("ins", f"<w:tc>{paragraph('B')}</w:tc>").replace(
+                "</w:trPr>", '<w:trPrChange w:id="88" w:author="Rev"><w:trPr/></w:trPrChange></w:trPr>'),
+        }
+        for kind in ("cellIns", "cellDel", "cellMerge"):
+            changes[kind] = (f'<w:tr><w:tc><w:tcPr><w:{kind} w:id="89" w:author="Rev"/></w:tcPr>'
+                             f"{paragraph('B')}</w:tc></w:tr>")
+        for case, row in changes.items():
+            with self.subTest(case=case):
+                self.assertIn(TRACKED_FORMATTING, self.extract(self.table(row))[1]["warnings"])
+
+    def test_documents_without_tracked_rows_or_field_deletions_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #94 (re-pinned when the PAGE field's result
+        # became [PAGE], #96): tracked insertion, deletion and move,
+        # a field, and a table with row and cell properties.
+        body = (f'<w:p>{run("Kept ")}<w:ins w:id="1" w:author="Ada">{run("added")}</w:ins>{deleted(" gone", "Ben")}</w:p>'
+                + '<w:p><w:moveFrom w:id="2" w:author="Cy"><w:r><w:delText>moved</w:delText></w:r></w:moveFrom>'
+                + '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                + f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("3")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+                + '<w:tbl><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/></w:tcPr>'
+                + f'<w:p><w:del w:id="3" w:author="Dee"><w:r><w:delText>cell</w:delText></w:r></w:del>{run("Cell.")}</w:p>'
+                + "</w:tc></w:tr></w:tbl>")
+        make_docx(self.path, body)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "0344655025588fb7764c432af45842d3d5d0bdd31f97ba46cc6833d963910bbc",
+            ".meta.json": "f424c6f8c1edd7446015dce07aa09a3b5aba73a1548c0b3778e5ff62167a08f4",
+        })
+
+
+class VolatileFieldTests(unittest.TestCase):
+    """Dates, page numbers and document statistics from fields read as [DATE], [PAGE], … (#96),
+    because Word and LibreOffice recompute them on open, print or save."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-volatile-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        volatile_docx(self.path)
+        result = extract(self.path)
+        self.assertEqual(result.prose, "Signed on [DATE].\n\nSee section 2 on page [PAGEREF].\n\n"
+                                       "[Footer]\n\nPage [PAGE] of [NUMPAGES]\n\n[/Footer]\n")
+        self.assertIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        self.assertEqual(result.metadata["fields"], [
+            field_entry('DATE \\@ "d MMMM yyyy"'), field_entry(r"PAGEREF _Ref1 \h"),
+            field_entry("PAGE", "footer"), field_entry("NUMPAGES", "footer")])
+
+    def test_refreshed_results_leave_companions_byte_identical(self) -> None:
+        # What a re-open the next day plus one added page does to the cached results, and what a
+        # LibreOffice save without edits does to the DATE and NUMPAGES results.
+        from pilcrow.extract import extract
+
+        volatile_docx(self.path)
+        before = extract(self.path).outputs()
+        for date, ref_page, pages in (("2 December 2026", "4", "13"), ("2 December 2026", "3", "1")):
+            volatile_docx(self.path, date, ref_page, pages)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_every_volatile_command_reads_as_its_token(self) -> None:
+        commands = ("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE NUMPAGES SECTIONPAGES SECTION PAGEREF "
+                    "NUMWORDS NUMCHARS FILESIZE").split()
+        body = "".join("<w:p>" + complex_field(code(f" {command} "), run("42")) + "</w:p>" for command in commands)
+        prose, _ = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(f"[{command}]" for command in commands) + "\n")
+
+    def test_commands_match_case_insensitively_and_the_token_is_uppercase(self) -> None:
+        merge = complex_field(code(r" Page \* MERGEFORMAT "), run("2"))
+        body = (f'<w:p>{run("A ")}{complex_field(code(" page "), run("1"))}</w:p>'
+                f'<w:p>{run("B ")}{merge}</w:p>'
+                f'<w:p>{run("C ")}<w:fldSimple w:instr=" date &quot;yyyy&quot; "><w:r><w:t>2026</w:t></w:r></w:fldSimple></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "A [PAGE]\n\nB [PAGE]\n\nC [DATE]\n")
+        # Metadata keeps the command as written.
+        self.assertEqual([field["command"] for field in meta["fields"]], ["page", "Page", "date"])
+
+    def test_non_volatile_results_still_render(self) -> None:
+        body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
+                "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
+                "</w:fldSimple></w:p>"
+                "<w:p>" + complex_field(code(" CREATEDATE "), run("1 May 2020")) + "</w:p>"
+                "<w:p>" + complex_field(code(" FILENAME "), run("essay.docx")) + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "See section 2\n\nFigure 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_tocs_entries_render_and_only_its_page_numbers_are_tokens(self) -> None:
+        entries = "".join(
+            "<w:p>" + run(title) + "<w:r><w:tab/></w:r>" + complex_field(code(f" PAGEREF {bookmark} \\h "), run(page))
+            + "</w:p>" for title, bookmark, page in (("Introduction", "_Toc1", "1"), ("Method", "_Toc2", "4")))
+        body = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \h ') + field_char("separate") + "</w:p>"
+                + entries + "<w:p>" + field_char("end") + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Introduction [PAGEREF]\n\nMethod [PAGEREF]\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["PAGEREF", "PAGEREF", "TOC"])
+
+    def test_everything_in_a_volatile_result_is_hidden_behind_the_token(self) -> None:
+        result = run("1") + "<w:r><w:br/><w:tab/></w:r>" + symbol() + complex_field(code(" QUOTE "), run("x"))
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{complex_field(code(" PAGE "), result)}{run(" end")}</w:p>')
+        self.assertEqual(prose, "Page [PAGE] end\n")
+        self.assertEqual([field["command"] for field in meta["fields"]], ["QUOTE", "PAGE"])
+
+    def test_a_volatile_field_without_a_separate_shows_nothing(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{field_char("begin")}{code(" PAGE ")}{field_char("end")}</w:p>')
+        self.assertEqual(prose, "Page\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_volatile_field_nested_in_a_code_or_deleted_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Terms. ")}{continued()}</w:p><w:p>{nested}</w:p>')
+        self.assertEqual(prose, "Terms.\nContinued on next page\n\nb\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        deleted_field = ('<w:del w:id="7" w:author="Ada"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                         '<w:r><w:delInstrText xml:space="preserve"> DATE </w:delInstrText></w:r>'
+                         '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>1 May</w:delText></w:r>'
+                         '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+        prose, meta = self.extract(f'<w:p>{run("Dated ")}{deleted_field}{run("today")}</w:p>')
+        self.assertEqual(prose, "Dated today\n")
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        # The deletion's own text reads as prose would have shown it.
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"]], [("del", "[DATE]")])
+
+    def test_comment_anchors_and_tracked_change_text_use_the_token(self) -> None:
+        def body(date: str) -> str:
+            inserted = (f'<w:ins w:id="5" w:author="Ada">{run("Signed ")}'
+                        f'{complex_field(code(" DATE "), run(date))}</w:ins>')
+            # A refreshed result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" PAGE "), deleted("1", "Ben")
+                                      + f'<w:ins w:id="6" w:author="Ben">{run(date[:1])}</w:ins>')
+            simple = (f'<w:ins w:id="8" w:author="Cy"><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>{date[:1]}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            # The same inside a simple field's result.
+            simple_refreshed = ('<w:fldSimple w:instr=" SECTIONPAGES ">' + deleted("1", "Dee")
+                                + f'<w:ins w:id="9" w:author="Dee">{run(date[:1])}</w:ins></w:fldSimple>')
+            return (f'<w:p>{start("1")}{run("On ")}{complex_field(code(" DATE "), run(date))}{end("1")}</w:p>'
+                    f'<w:p>{inserted}</w:p><w:p>{run("Page ")}{refreshed}{run(" of ")}{simple}</w:p>'
+                    f'<w:p>{run("Section pages ")}{simple_refreshed}</w:p>')
+
+        extra = {"word/comments.xml": comments_part({"1": "Check the date."})}
+        prose, meta = self.extract(body("1 May 2026"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "On [DATE]\n\nSigned [DATE]\n\nPage [PAGE] of [NUMPAGES]\n\nSection pages [SECTIONPAGES]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["anchor"], "On [DATE]")
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Signed [DATE]"), ("del", ""), ("ins", ""), ("ins", "[NUMPAGES]"), ("del", ""), ("ins", "")])
+        from pilcrow.extract import extract
+
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("2 June 2026"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_tracked_changes_spanning_a_volatile_field_boundary_keep_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(date: str) -> str:
+            # Insertion starts in the field's code and contains its separate, cached result and end.
+            over_separate = (f'<w:p>{field_char("begin")}{code(" DATE ")}'
+                             f'<w:ins w:id="10" w:author="Ada">{field_char("separate")}{run(date)}{field_char("end")}</w:ins></w:p>')
+            # Insertion starts in the field's result, crosses its end, and adds text after it.
+            over_end = (f'<w:p>{field_char("begin")}{code(" DATE ")}{field_char("separate")}'
+                        f'<w:ins w:id="11" w:author="Ben">{run(date)}{field_char("end")}{run(" signed")}</w:ins></w:p>')
+            return over_separate + over_end
+
+        prose, meta = self.extract(body("1 May 2026"))
+        self.assertEqual(prose, "[DATE]\n\n[DATE] signed\n")
+        self.assertEqual([(entry["kind"], entry["author"], entry["text"]) for entry in meta["review"]],
+                         [("ins", "Ada", "[DATE]"), ("ins", "Ben", "signed")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("2 June 2026"))
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_a_volatile_field_in_a_comment_reads_as_its_token(self) -> None:
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Seen on ")}'
+                    f'{complex_field(code(" DATE "), run("1 May"))}</w:p></w:comment></w:comments>')
+        _, meta = self.extract(f'<w:p>{start("1")}{run("Text")}{end("1")}</w:p>',
+                               extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["text"], "Seen on [DATE]")
+
+    def test_documents_without_volatile_fields_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #96: REF, SEQ, a citation, a TOC
+        # whose entries carry no page numbers, a hyperlink field, a comment over a field and
+        # tracked changes around one.
+        toc = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \n ') + field_char("separate")
+               + run("Introduction") + "</w:p><w:p>" + run("Method") + field_char("end") + "</w:p>")
+        link = complex_field(code(' HYPERLINK "https://example.invalid" '), run("site"))
+        body = ("<w:p>" + start("1") + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + end("1")
+                + "</w:p><w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
+                "</w:fldSimple></w:p>" + toc + "<w:p>" + link + "</w:p>"
+                '<w:p><w:ins w:id="5" w:author="Ada">' + complex_field(code(" CREATEDATE "), run("1 May 2020"))
+                + "</w:ins>" + deleted(" old", "Ben") + "</w:p>")
+        make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
+                  relationships=COMMENTS_REL)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "9b2e69c63b6f49d3eeb1c31194531034d4ddffe6c4fbe22d6e5b4e923ffaad4b",
+            ".meta.json": "0a4f0875f4c6b24768131dba000c83a26e995197289e3500476a6b8b7a0ce5bc",
+        })
+
+
+class NoteTests(unittest.TestCase):
+    """Footnotes and endnotes shown after their reference, without their raw IDs (#92)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-notes-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, footnotes: list[tuple[str, str]], endnotes: list[tuple[str, str]] | None = None,
+                **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        noted_docx(self.path, body, footnotes, endnotes, **options)
+        result = extract(self.path)
+        self.assertNotIn("[^footnote-", result.prose)
+        self.assertNotIn("[^endnote-", result.prose)
+        dumped = json.dumps(result.metadata, ensure_ascii=False)
+        self.assertNotIn("[^footnote-", dumped)
+        self.assertNotIn("[^endnote-", dumped)
+        return result.prose, result.metadata
+
+    def test_each_note_follows_the_paragraph_of_its_reference(self) -> None:
+        prose, meta = self.extract(claim("First claim.", "1") + claim("Second claim.", "2") + paragraph("Last."),
+                                   [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        self.assertEqual(prose, "First claim.[^footnote]\n\n[Footnote]\n\nSmith 2020.\n\n[/Footnote]\n\n"
+                                "Second claim.[^footnote]\n\n[Footnote]\n\nJones 2021.\n\n[/Footnote]\n\nLast.\n")
+        self.assertNotIn(MISSING_NOTE_NOTE, meta["warnings"])
+        self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_several_references_in_one_paragraph_give_blocks_in_reference_order(self) -> None:
+        body = f"<w:p>{run('Both')}{note_ref('2')}{run(' claims.')}{note_ref('1')}</w:p>"
+        prose, _ = self.extract(body, [("1", "Part order first."), ("2", "Referenced first.")])
+        self.assertEqual(prose, "Both[^footnote] claims.[^footnote]\n\n[Footnote]\n\nReferenced first.\n\n[/Footnote]"
+                                "\n\n[Footnote]\n\nPart order first.\n\n[/Footnote]\n")
+
+    def test_endnotes_render_as_endnote_blocks(self) -> None:
+        body = claim("Footnoted.", "1") + claim("Endnoted.", "1", kind="endnote")
+        prose, _ = self.extract(body, [("1", "A footnote.")], [("1", "An endnote.")])
+        self.assertEqual(prose, "Footnoted.[^footnote]\n\n[Footnote]\n\nA footnote.\n\n[/Footnote]\n\n"
+                                "Endnoted.[^endnote]\n\n[Endnote]\n\nAn endnote.\n\n[/Endnote]\n")
+
+    def test_a_note_in_a_table_cell_or_text_box_stays_inside_it(self) -> None:
+        body = ("<w:tbl><w:tr><w:tc>" + claim("In a cell.", "1") + paragraph("Cell end.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Anchor.", modern_text_box(claim("In a box.", "2"))))
+        prose, _ = self.extract(body, [("1", "Cell note."), ("2", "Box note.")])
+        self.assertIn("[Cell]\n\nIn a cell.[^footnote]\n\n[Footnote]\n\nCell note.\n\n[/Footnote]\n\nCell end.\n\n[/Row]",
+                      prose)
+        self.assertIn("[Text box]\n\nIn a box.[^footnote]\n\n[Footnote]\n\nBox note.\n\n[/Footnote]\n\n[/Text box]", prose)
+
+    def test_renumbered_notes_keep_their_companions(self) -> None:
+        # LibreOffice renumbers Word's separators -1/0 and notes 1, 2 to 0/1 and 2, 3 on save.
+        from pilcrow.extract import extract
+
+        def outputs(first: int) -> dict[str, bytes]:
+            ids = [str(first + 2), str(first + 3)]
+            body = (f'<w:p>{start("1")}{run("First claim.")}{note_ref(ids[0])}{end("1")}</w:p>'
+                    + claim("Second claim.", ids[1]) + claim("End.", ids[0], kind="endnote"))
+            noted_docx(self.path, body, [(ids[0], "Smith 2020."), (ids[1], "Jones 2021.")],
+                       [(ids[0], "An endnote.")], first=first,
+                       extra={"word/comments.xml": comments_part({"1": "Check."})}, relationships=COMMENTS_REL)
+            return extract(self.path).outputs()
+
+        word, libreoffice = outputs(-1), outputs(0)
+        self.assertEqual(word, libreoffice)
+        meta = json.loads(word[".meta.json"])
+        self.assertEqual([e.get("anchor") for e in meta["review"] if e["kind"] == "comment"], ["First claim.[^footnote]"])
+
+    def test_editing_a_note_changes_only_its_block(self) -> None:
+        body = claim("First.", "1") + claim("Second.", "2")
+        before, _ = self.extract(body, [("1", "Smith 2020."), ("2", "Jones 2021.")])
+        after, _ = self.extract(body, [("1", "Smith 2020."), ("2", "Jones 2022.")])
+        self.assertEqual(after, before.replace("Jones 2021.", "Jones 2022."))
+
+    def test_an_empty_note_reads_empty(self) -> None:
+        prose, _ = self.extract(claim("Claim.", "1"), [("1", "")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\n(empty)\n\n[/Footnote]\n")
+
+    def test_a_deleted_reference_shows_neither_marker_nor_block(self) -> None:
+        for kind in ("del", "moveFrom"):
+            with self.subTest(kind=kind):
+                body = (f'<w:p>{run("Kept.")}<w:{kind} w:id="9" w:author="Ada">{note_ref("1")}</w:{kind}></w:p>'
+                        + f'<w:{kind} w:id="10" w:author="Ada">{claim("Gone.", "2")}</w:{kind}>' + paragraph("After."))
+                prose, meta = self.extract(body, [("1", "Deleted note."), ("2", "Deleted with its paragraph.")])
+                self.assertEqual(prose, "Kept.\n\nAfter.\n")
+                self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+                self.assertNotIn(MISSING_NOTE_NOTE, meta["warnings"])
+
+    def test_a_reference_without_a_note_keeps_its_marker_and_warns_once(self) -> None:
+        prose, meta = self.extract(claim("One.", "7") + claim("Two.", "8", kind="endnote"), [("1", "Unused.")],
+                                   [("1", "Also unused.")])
+        self.assertTrue(prose.startswith("One.[^footnote]\n\nTwo.[^endnote]\n\n## Unreferenced notes"), prose)
+        self.assertEqual(meta["warnings"].count(MISSING_NOTE_NOTE), 1)
+
+    def test_a_note_no_reference_uses_is_listed_at_the_end(self) -> None:
+        body = claim("Claim.", "2") + "<w:sectPr/>"
+        prose, meta = self.extract(body, [("1", "Orphan footnote."), ("2", "Used."), ("3", "Another orphan.")],
+                                   [("1", "Orphan endnote.")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\nUsed.\n\n[/Footnote]\n\n## Unreferenced notes\n\n"
+                                "[Footnote]\n\nOrphan footnote.\n\n[/Footnote]\n\n[Footnote]\n\nAnother orphan.\n\n"
+                                "[/Footnote]\n\n[Endnote]\n\nOrphan endnote.\n\n[/Endnote]\n")
+        self.assertIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_second_reference_to_a_shown_note_is_a_marker_only(self) -> None:
+        prose, meta = self.extract(claim("Once.", "1") + claim("Twice.", "1"), [("1", "Shown once.")])
+        self.assertEqual(prose, "Once.[^footnote]\n\n[Footnote]\n\nShown once.\n\n[/Footnote]\n\nTwice.[^footnote]\n")
+        self.assertNotIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_note_with_a_duplicate_id_is_unreferenced(self) -> None:
+        prose, meta = self.extract(claim("Claim.", "1"), [("1", "First of the ID."), ("1", "Second of the ID.")])
+        self.assertEqual(prose, "Claim.[^footnote]\n\n[Footnote]\n\nFirst of the ID.\n\n[/Footnote]\n\n"
+                                "## Unreferenced notes\n\n[Footnote]\n\nSecond of the ID.\n\n[/Footnote]\n")
+        self.assertIn(UNREFERENCED_NOTE_NOTE, meta["warnings"])
+
+    def test_a_reference_inside_a_note_is_a_marker_only(self) -> None:
+        # Word never writes one; the note it names is then shown at the end, not nested.
+        nested = f'<w:footnote w:id="1">{claim("Outer note.", "2")}</w:footnote>'
+        make_docx(self.path, claim("Claim.", "1"), relationships=rel("footnotes", "footnotes", "footnotes.xml"),
+                  extra={"word/footnotes.xml": notes_part(nested, note("2", "Inner note."))})
+        from pilcrow.extract import extract
+
+        self.assertEqual(extract(self.path).prose,
+                         "Claim.[^footnote]\n\n[Footnote]\n\nOuter note.[^footnote]\n\n[/Footnote]\n\n"
+                         "## Unreferenced notes\n\n[Footnote]\n\nInner note.\n\n[/Footnote]\n")
+
+    def test_documents_without_note_references_keep_their_companions(self) -> None:
+        # Pinned from the companions Pilcrow wrote before #92: headings, a list, a table, a comment,
+        # tracked text, a text box, an equation, a header, and a footnotes part with separators
+        # only, which Word writes into every document.
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Head")}</w:hdr>'
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented text.")}{end("1")}</w:p>'
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.")))
+                + equation("y") + paragraph("After math.")
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/header1.xml": header,
+                 "word/footnotes.xml": notes_part(),
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(self.path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL
+                  + rel("headerRef", "header", "header1.xml") + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "6eaca7313f4f7a48a548b9717acb3512888069b4f2a0fc5771b5b126697c5c29",
+            ".meta.json": "c26a802c2ca31c3ca7a48ba565dfb16458bd2a2b7ac86b1f63cbc7d71fe826b9",
+        })
+
+
+def hf_part(kind: str, *paragraphs: str) -> str:
+    """A header (hdr) or footer (ftr) part holding ``paragraphs`` (XML)."""
+    return f'<w:{kind} xmlns:w="{W}" xmlns:r="{R}">{"".join(paragraphs)}</w:{kind}>'
+
+
+def sect_pr(*refs: tuple[str, str, str], title: bool = False) -> str:
+    """A w:sectPr with (header|footer, type, rId) references, and w:titlePg when ``title``."""
+    return ("<w:sectPr>" + "".join(f'<w:{kind}Reference w:type="{ref_type}" r:id="{rid}"/>' for kind, ref_type, rid in refs)
+            + ("<w:titlePg/>" if title else "") + "</w:sectPr>")
+
+
+def section_end(text: str, *refs: tuple[str, str, str], title: bool = False, runs: str = "") -> str:
+    """A paragraph ending a section: its text, then its w:sectPr in w:pPr."""
+    return f"<w:p><w:pPr>{sect_pr(*refs, title=title)}</w:pPr>{run(text)}{runs}</w:p>"
+
+
+SETTINGS_REL = rel("settings", "settings", "settings.xml")
+
+
+def settings(even: str | None = None) -> str:
+    """word/settings.xml, with w:evenAndOddHeaders (``""`` for no w:val) unless ``even`` is None."""
+    flag = "" if even is None else ("<w:evenAndOddHeaders/>" if even == "" else f'<w:evenAndOddHeaders w:val="{even}"/>')
+    return f'<w:settings xmlns:w="{W}">{flag}<w:defaultTabStop w:val="720"/></w:settings>'
+
+
+class HeaderFooterTests(unittest.TestCase):
+    """Headers and footers show with the section that uses them, without part names (#98)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-headers-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def extraction(self, body: str, parts: dict[str, str], *, extra: dict[str, str] | None = None,
+                   relationships: str = "", name: str = "essay.docx") -> Any:
+        """Extract a DOCX whose header and footer ``parts`` (``word/header1.xml``: XML) are related
+        to the document by their file name as relationship ID (``header1``)."""
+        from pilcrow.extract import extract
+
+        rels = "".join(rel(Path(part).stem, "header" if "header" in part else "footer", Path(part).name)
+                       for part in parts)
+        path = self.root / name
+        make_docx(path, body, extra={**parts, **(extra or {})}, relationships=rels + relationships)
+        return extract(path)
+
+    def extract(self, body: str, parts: dict[str, str], **kwargs: Any) -> tuple[str, dict[str, Any]]:
+        result = self.extraction(body, parts, **kwargs)
+        return result.prose, result.metadata
+
+    def assert_no_part_names(self, *results: Any) -> None:
+        for result in results:
+            for text in (result.prose, json.dumps(result.metadata)):
+                self.assertNotIn("word/header", text)
+                self.assertNotIn("word/footer", text)
+
+    def test_a_libreoffice_save_without_edits_changes_nothing(self) -> None:
+        # The #98 reproduction: LibreOffice writes the default header and footer as the
+        # second of three parts each, an empty even-page part first and a copy as the
+        # first-page part, without w:titlePg or w:evenAndOddHeaders, so Word shows only the
+        # default pair.
+        from pilcrow.review import review
+
+        head = paragraph("Running head")
+        foot = (f'<w:p>{run("Page ")}<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>'
+                + paragraph("Confidential footer"))
+        body = paragraph("Body text.")
+        word = self.extraction(
+            body + sect_pr(("header", "default", "header1"), ("footer", "default", "footer1")),
+            {"word/header1.xml": hf_part("hdr", head), "word/footer1.xml": hf_part("ftr", foot)}, name="word.docx")
+        libreoffice = self.extraction(
+            body + sect_pr(("header", "even", "header1"), ("header", "default", "header2"), ("header", "first", "header3"),
+                           ("footer", "even", "footer1"), ("footer", "default", "footer2"), ("footer", "first", "footer3")),
+            {"word/header1.xml": hf_part("hdr", "<w:p/>"), "word/header2.xml": hf_part("hdr", head),
+             "word/header3.xml": hf_part("hdr", head), "word/footer1.xml": hf_part("ftr", "<w:p/>"),
+             "word/footer2.xml": hf_part("ftr", foot), "word/footer3.xml": hf_part("ftr", foot)},
+            extra={"word/settings.xml": settings()}, relationships=SETTINGS_REL, name="lo.docx")
+        self.assertEqual(word.prose, "[Header]\n\nRunning head\n\n[/Header]\n\nBody text.\n\n"
+                                     "[Footer]\n\nPage [PAGE]\n\nConfidential footer\n\n[/Footer]\n")
+        self.assertEqual(libreoffice.outputs(), word.outputs())
+        report, changed = review(word, libreoffice)
+        self.assertFalse(changed, report)
+        self.assertTrue(report.startswith("Prose: no changes\n"), report)
+        self.assertEqual(word.metadata["fields"], [field_entry("PAGE", "footer")])
+        self.assertIn(HEADER_FOOTER_NOTE, word.metadata["warnings"])
+        self.assert_no_part_names(word, libreoffice)
+
+    def test_a_new_first_section_adds_only_its_own_text_and_header(self) -> None:
+        # The #98 reproduction: a Preface section inserted first takes header1.xml, and the
+        # chapters' headers move to header2.xml and header3.xml.
+        from pilcrow.review import review
+
+        def chapters(first: int) -> str:
+            return (section_end("Chapter A text.", ("header", "default", f"header{first}"))
+                    + paragraph("Chapter B text.") + sect_pr(("header", "default", f"header{first + 1}")))
+
+        before = self.extraction(chapters(1), {"word/header1.xml": hf_part("hdr", paragraph("Chapter A head")),
+                                               "word/header2.xml": hf_part("hdr", paragraph("Chapter B head"))},
+                                 name="before.docx")
+        after = self.extraction(section_end("Preface text.", ("header", "default", "header1")) + chapters(2),
+                                {"word/header1.xml": hf_part("hdr", paragraph("Preface head")),
+                                 "word/header2.xml": hf_part("hdr", paragraph("Chapter A head")),
+                                 "word/header3.xml": hf_part("hdr", paragraph("Chapter B head"))}, name="after.docx")
+        self.assertEqual(before.prose, "[Header]\n\nChapter A head\n\n[/Header]\n\nChapter A text.\n\n"
+                                       "[Header]\n\nChapter B head\n\n[/Header]\n\nChapter B text.\n")
+        self.assertEqual(after.prose, "[Header]\n\nPreface head\n\n[/Header]\n\nPreface text.\n\n" + before.prose)
+        report, changed = review(before, after)
+        self.assertTrue(changed)
+        diff = report.split("\n\n", 1)[0].splitlines()[1:]
+        # Only the new section's lines are added; the chapters' headers are unchanged context.
+        self.assertEqual([line for line in diff if line[:1] in "+-~" and line[1:].strip()
+                          and not line.startswith(("+++", "---"))],
+                         ["+[Header]", "+Preface head", "+[/Header]", "+Preface text."], report)
+        self.assert_no_part_names(before, after)
+
+    def test_first_page_headers_show_only_with_different_first_page(self) -> None:
+        def prose(first_text: str, *, title: bool) -> tuple[str, dict[str, Any]]:
+            return self.extract(paragraph("Body.") + sect_pr(("header", "default", "header1"), ("header", "first", "header2"),
+                                                             ("footer", "first", "footer1"), title=title),
+                                {"word/header1.xml": hf_part("hdr", paragraph("Default head")),
+                                 "word/header2.xml": hf_part("hdr", paragraph(first_text)),
+                                 "word/footer1.xml": hf_part("ftr", paragraph("First foot"))})
+
+        off, meta = prose("First head", title=False)
+        self.assertEqual(off, "[Header]\n\nDefault head\n\n[/Header]\n\nBody.\n")
+        self.assertIn(HEADER_FOOTER_NOTE, meta["warnings"])
+        # Editing an inactive first-page header changes nothing; the coverage note discloses it.
+        self.assertEqual(prose("Edited first head", title=False), (off, meta))
+        on, _ = prose("First head", title=True)
+        self.assertEqual(on, "[Header]\n\nDefault head\n\n[/Header]\n\n[First-page header]\n\nFirst head\n\n"
+                             "[/First-page header]\n\nBody.\n\n[First-page footer]\n\nFirst foot\n\n[/First-page footer]\n")
+        self.assertEqual(prose("Edited first head", title=True)[0], on.replace("First head", "Edited first head"))
+        # w:titlePg w:val="0" is off.
+        self.assertEqual(self.extract(paragraph("Body.") + sect_pr(("header", "first", "header1")).replace(
+            "</w:sectPr>", '<w:titlePg w:val="0"/></w:sectPr>'), {"word/header1.xml": hf_part("hdr", paragraph("First"))})[0],
+            "Body.\n")
+
+    def test_even_page_headers_show_only_with_different_odd_and_even_pages(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Odd head")),
+                 "word/header2.xml": hf_part("hdr", paragraph("Even head"))}
+        body = paragraph("Body.") + sect_pr(("header", "even", "header2"), ("header", "default", "header1"))
+        for even, shown in ((None, False), ("", True), ("1", True), ("true", True), ("0", False), ("off", False)):
+            with self.subTest(even=even):
+                prose, _ = self.extract(body, parts, extra={"word/settings.xml": settings(even)}, relationships=SETTINGS_REL)
+                block = "[Even-page header]\n\nEven head\n\n[/Even-page header]\n\n" if shown else ""
+                self.assertEqual(prose, f"[Header]\n\nOdd head\n\n[/Header]\n\n{block}Body.\n")
+        # Without a settings part there are no even-page headers.
+        self.assertEqual(self.extract(body, parts)[0], "[Header]\n\nOdd head\n\n[/Header]\n\nBody.\n")
+
+    def test_sections_inherit_headers_and_a_shared_part_shows_once(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Head one")),
+                 "word/header2.xml": hf_part("hdr", paragraph("Head two")),
+                 "word/footer1.xml": hf_part("ftr", paragraph("Foot one"))}
+        # Section 2 has no references, so it inherits section 1's; section 3 names header1 again.
+        body = (section_end("One.", ("header", "default", "header1"), ("footer", "default", "footer1"))
+                + section_end("Two.") + paragraph("Three.") + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "Two.\n\nThree.\n")
+        # A section's own header shows at its start, after the previous section's footer.
+        body = (section_end("One.", ("header", "default", "header1"), ("footer", "default", "footer1"))
+                + section_end("Two.", ("header", "default", "header2")) + paragraph("Three.")
+                + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "[Header]\n\nHead two\n\n[/Header]\n\nTwo.\n\nThree.\n")
+        # An inherited first-page header shows where Different First Page turns it on.
+        body = (section_end("One.", ("header", "default", "header1"), ("header", "first", "header2"))
+                + paragraph("Two.") + sect_pr(title=True))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "[Header]\n\nHead one\n\n[/Header]\n\nOne.\n\n"
+                                "[First-page header]\n\nHead two\n\n[/First-page header]\n\nTwo.\n")
+
+    def test_images_of_headers_word_does_not_show_are_left_out(self) -> None:
+        # An image only an inactive first-page header uses neither warns nor names its part, so
+        # adding, renaming or swapping it changes nothing; the active header's image is recorded.
+        def outputs(first: str, media: dict[str, str]) -> dict[str, bytes]:
+            rels = "".join(image_rel(Path(name).stem, "media/" + Path(name).name) for name in media)
+            return self.extraction(
+                paragraph("Body.") + sect_pr(("header", "default", "header1"), ("header", "first", "header2")),
+                {"word/header1.xml": hf_part("hdr", anchored("Logo:", picture("logo"))),
+                 "word/header2.xml": hf_part("hdr", first)},
+                extra={"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                       f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>',
+                       "word/_rels/header2.xml.rels": f'<Relationships xmlns="{PKG_R}">{rels}</Relationships>',
+                       **media}).outputs()
+
+        plain = outputs(paragraph("First"), {})
+        meta = json.loads(plain[".meta.json"])
+        self.assertEqual(meta["images"], [image_entry("logo", "header")])
+        self.assertFalse(any("Unrendered package part" in warning for warning in meta["warnings"]))
+        for name, data in (("word/media/seal.png", "seal"), ("word/media/renamed.png", "seal"),
+                           ("word/media/logo.png", "logo")):
+            with self.subTest(name=name):
+                rid = Path(name).stem
+                self.assertEqual(outputs(anchored("First", picture(rid)), {name: data}), plain)
+
+    def test_unreferenced_and_missing_references_show_nothing(self) -> None:
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Orphan head"))}
+        prose, meta = self.extract(paragraph("Body.") + "<w:sectPr/>", parts)
+        self.assertEqual(prose, "Body.\n")
+        self.assertIn(HEADER_FOOTER_NOTE, meta["warnings"])
+        self.assertFalse(any("Unrendered package part" in warning for warning in meta["warnings"]))
+        # A reference to an unknown relationship shows no header.
+        prose, _ = self.extract(paragraph("Body.") + sect_pr(("header", "default", "nope")), parts)
+        self.assertEqual(prose, "Body.\n")
+        # A section break inside a content control still ends its section.
+        sdt = f'<w:sdt><w:sdtContent>{section_end("One.", ("header", "default", "header1"))}</w:sdtContent></w:sdt>'
+        prose, _ = self.extract(sdt + paragraph("Two.") + "<w:sectPr/>", parts)
+        self.assertEqual(prose, "[Header]\n\nOrphan head\n\n[/Header]\n\nOne.\n\nTwo.\n")
+
+    def test_footers_follow_the_notes_and_boxes_of_the_section_end(self) -> None:
+        parts = {"word/footer1.xml": hf_part("ftr", paragraph("Foot")),
+                 "word/footnotes.xml": notes_part(note("1", "A note.")),
+                 "word/header1.xml": hf_part("hdr", paragraph("Next head"))}
+        body = (section_end("End.", ("footer", "default", "footer1"),
+                            runs=note_ref("1") + f"<w:r>{vml_text_box(paragraph('Boxed.'))}</w:r>")
+                + paragraph("Next.") + sect_pr(("header", "default", "header1")))
+        prose, _ = self.extract(body, parts, relationships=rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(prose, "End.[^footnote]\n\n[Footnote]\n\nA note.\n\n[/Footnote]\n\n[Text box]\n\nBoxed.\n\n"
+                                "[/Text box]\n\n[Footer]\n\nFoot\n\n[/Footer]\n\n[Header]\n\nNext head\n\n[/Header]\n\nNext.\n")
+
+    def test_tables_notes_fields_and_comments_in_headers_and_footers(self) -> None:
+        from pilcrow.review import review
+
+        def footer(field: str) -> str:
+            return hf_part("ftr", f'<w:p>{start("1")}{run("Signed")}{end("1")}{field}</w:p>')
+
+        header = hf_part("hdr", "<w:tbl><w:tr><w:tc>" + paragraph("Cell head") + "</w:tc></w:tr></w:tbl>"
+                         + claim("Noted head", "1"))
+        body = paragraph("Body.") + sect_pr(("header", "default", "header1"), ("footer", "default", "footer1"))
+        extra = {"word/comments.xml": comments_part({"1": "Check."}), "word/footnotes.xml": notes_part(note("1", "Head note."))}
+        relationships = COMMENTS_REL + rel("footnotes", "footnotes", "footnotes.xml")
+        before = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer("")},
+                                 extra=extra, relationships=relationships, name="before.docx")
+        quote = complex_field(code(' QUOTE "x" '), run("x"))
+        after = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer(quote)},
+                                extra=extra, relationships=relationships, name="after.docx")
+        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell head\n\n[/Row]\n\n[/Table]\n\n"
+                                       "Noted head[^footnote]\n\n[Footnote]\n\nHead note.\n\n[/Footnote]\n\n[/Header]\n\n"
+                                       "Body.\n\n[Footer]\n\nSigned\n\n[/Footer]\n")
+        comment = next(entry for entry in before.metadata["review"] if entry["kind"] == "comment")
+        self.assertEqual((comment["anchor"], comment["anchor_part"]), ("Signed", "footer"))
+        self.assertEqual(after.metadata["fields"], [field_entry('QUOTE "x"', "footer")])
+        report, changed = review(before, after)
+        self.assertTrue(changed)
+        self.assertIn('field 1 (QUOTE) in footer', report)
+        self.assert_no_part_names(before, after)
+
+    def test_a_deleted_paragraph_mark_at_a_section_break_does_not_join_sections(self) -> None:
+        first = f'<w:p><w:pPr>{mark()}{sect_pr(("footer", "default", "footer1"))}</w:pPr>{run("Section one.")}</w:p>'
+        second = paragraph("Section two.") + sect_pr(("header", "default", "header1"))
+        prose, meta = self.extract(first + second, {"word/footer1.xml": hf_part("ftr", paragraph("Foot one")),
+                                                    "word/header1.xml": hf_part("hdr", paragraph("Head two"))})
+        self.assertEqual(prose, "Section one.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
+                                "[Header]\n\nHead two\n\n[/Header]\n\nSection two.\n")
+        self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
+        # The NoteTests pin's document without its header, with section breaks: unchanged by #98.
+        path = self.root / "essay.docx"
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + list_item("First item.", "1") + list_item("Second item.", "1")
+                + f'<w:p>{start("1")}{run("Commented text.")}{end("1")}</w:p>'
+                + section_end("Section end.")
+                + f'<w:p>{run("Kept ")}<w:ins w:id="5" w:author="Ada">{run("inserted")}</w:ins>'
+                + '<w:del w:id="6" w:author="Ada"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>'
+                + "<w:tbl><w:tr><w:tc>" + paragraph("Cell one.") + "</w:tc></w:tr></w:tbl>"
+                + anchored("Box:", modern_text_box(paragraph("Inside.")))
+                + equation("y") + paragraph("After math.") + claim("Claim.", "1")
+                + '<w:sectPr><w:titlePg/></w:sectPr>')
+        extra = {"word/comments.xml": comments_part({"1": "Check."}),
+                 "word/footnotes.xml": notes_part(note("1", "A note.")), "word/settings.xml": settings(""),
+                 "word/numbering.xml": numbering(abstract_num("0", level(0)), num("1", "0"))}
+        make_docx(path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL + SETTINGS_REL
+                  + rel("footnotes", "footnotes", "footnotes.xml"))
+        self.assertEqual(extract_outputs(path), {
+            ".prose.md": "50efc00aaf1a8cd70261158fc136acfd4e3e9e1eaad8140e4d436c348bb7c40c",
+            ".meta.json": "c4979476aa2782fa5bb1b72fcb7e0e005417b9274db8ba5d6ae2476558b4a715",
         })
 
 

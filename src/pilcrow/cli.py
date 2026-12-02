@@ -187,6 +187,11 @@ def write(text: str) -> None:
     sys.stdout.buffer.flush()
 
 
+def skipped(name: str) -> None:
+    """Note on stderr that ``--all`` left out a symlink named like a DOCX; it does not change the exit status."""
+    print(f"note: skipped {name}: symlinks are not followed", file=sys.stderr)
+
+
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
                fork: bool = False, spelling: str | None = None) -> int:
     """Review every eligible DOCX within ``root`` that differs between two sides; never write files.
@@ -206,12 +211,15 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
             raise ValueError(f"--root is not an existing directory: {root}")
         commits, names = sides_of(root, revisions, fork, spelling)
         head = commits[1] if len(commits) == 2 else None
-        listing = changed(root, commits[0], head)
+        links: list[str] = []
+        listing = changed(root, commits[0], head, links)
         # Paths in the listing are relative to the root; name them by their path in the repository.
         prefix = os.fsdecode((git_output(root, "rev-parse", "--show-prefix") or b"").rstrip(b"\n"))
     except ValueError as exc:  # Git missing, not a repository, a bad revision, or a failed listing
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    for path in links:
+        skipped(prefix + path)
     if not listing:
         write("No DOCX documents changed.\n")
         return 0
@@ -304,7 +312,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if bool(args.paths) == args.all:
             raise ValueError("specify DOCX paths OR --all; use --root to choose discovery/output scope")
-        sources = select(root, args.paths, args.all)
+        links: list[Path] = []
+        sources = select(root, args.paths, args.all, links)
+        for link in links:
+            skipped(link.relative_to(root).as_posix())
         status = 0
         for source in sources:
             label = source.relative_to(root).as_posix()

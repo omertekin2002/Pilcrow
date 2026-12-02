@@ -178,7 +178,10 @@ their prose on the command line.
 - Both modes exclude Word lock files (`~$…`), `.pilcrow`, `.git`, `.venv`, `venv`,
   `env`, `node_modules`, `__pycache__`, `.tox`, `.nox`, `build`, and `dist`.
   Extension matching is case-insensitive. Unicode and spaces are supported.
-- Symlink files/paths are rejected; directory walking does not follow symlink
+- Symlink files/paths are rejected when named explicitly. `--all` (in `export`,
+  `check` and `review`) skips a `*.docx` symlink, or a document under a symlinked
+  folder, with a `note: skipped …` on stderr and processes the rest; the note
+  does not change the exit status. Directory walking does not follow symlink
   directories. Submodule documents are not recursively discovered from the parent
   repository: select a root inside the submodule.
 - `--all` reports orphan companions after source deletion/rename. Remove the old
@@ -461,7 +464,7 @@ clarify."`, `~ link "Report": https://old.example → https://new.example`, or
 `~ list 1 level 0: bullet → decimal`. An edited equation reads `~ equation 1
 (word/document.xml) changed`, next to its `-`/`+` `[Math: …]` lines in the prose
 diff, and a changed symbol `~ symbol 1
-(word/document.xml): F061 (Symbol) → F062 (Symbol)`; an edited chart, SmartArt
+(word/document.xml): F061 (Symbol) → F062 (Symbol)`, next to its `α`/`β` lines; an edited chart, SmartArt
 diagram, embedded object, or imported chunk reads `~ chart 1 (word/document.xml)
 changed` or `~ embedded object 1 (Excel.Sheet.12, word/document.xml) changed`,
 and an edited diagram node or chart label also shows as its `-`/`+` lines in the
@@ -584,7 +587,11 @@ path order, each headed by its path in the repository, such as
 `Review: main:docs/a.docx → docs/a.docx`. A document that was added or removed
 gets a single line, `Added: docs/c.docx` or `Removed: main:docs/d.docx` (a
 heading in Markdown). Renames are not detected, so a renamed document shows as
-removed and added. `--format markdown` and `--word-diff` work as above.
+removed and added. A symlink named `*.docx` is not a document: a side where
+the path is a link counts as having none, so a link on both sides is not listed,
+a document replaced by a link is removed and the reverse is added, and each such
+path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
+work as above.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
@@ -614,8 +621,15 @@ the job summary; see [Review report in the job summary](#review-report-in-the-jo
 ## Coverage and maintenance
 
 See [coverage, normalization, and backlog](docs/limitations.md). The prose retains
-common headings, list indentation, tables, notes, headers, and footers. Tracked
+common headings, list indentation, tables, notes, headers, and footers. Headers
+and footers show between `[Header]` and `[/Header]` (or `[Footer]`,
+`[First-page header]`, …) markers at the start and end of the section that uses
+them, each part once, never by part name, so a LibreOffice save or a new section
+that renumbers the header parts changes nothing; first-page and even-page headers
+Word does not show are not compared. Tracked
 insertions/move destinations are included and deletions/move sources omitted.
+A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
+shows it once accepted, with the last paragraph's heading or list rendering.
 List bullet/number formats are recorded in metadata, so changing them makes
 companions stale; the counters themselves are not shown in prose, and numbered
 headings are not compared.
@@ -639,8 +653,13 @@ inside an equation shows in the prose diff; layout, fonts, and alignment are not
 shown. Equations and Word symbols (`w:sym`) are also recorded in metadata by a
 fingerprint of their OMML structure and text (formatting and revision IDs left out)
 and by font and character code, so editing, adding, or removing one makes
-companions stale even where the linear text does not show the change. Symbols stay
-`[Unsupported sym]` in prose.
+companions stale even where the linear text does not show the change. A symbol in
+the Symbol font, which Word's **Insert → Symbol** uses for Greek letters and math
+operators, is shown in prose as its Unicode character (`α`, `≤`, `→`), and so is it
+in `[Math: …]`, tracked-change text, comment text and comment anchors, so changing
+α to β shows in the prose diff. Symbols in other fonts (Wingdings, Webdings, …), and
+Symbol characters whose only Unicode equivalent is in the Private Use Area (the
+bracket and brace pieces), stay `[Unsupported sym]` in prose.
 SmartArt diagram text is shown as an outline after its anchoring paragraph, so an
 edit to a node shows in the prose diff; layout, shapes, and formatting are not
 shown:
@@ -694,6 +713,23 @@ outline text unchanged (formatting stored in the data part, for example), or a
 chart edit that only changes its values, still makes companions stale; a chart's
 own workbook and a diagram's layout, style, and colour parts are not compared.
 Embedded objects are not rendered.
+A field nested in another field's code, such as `{ IF { PAGE } < { NUMPAGES }
+"Continued on next page" "" }` in a footer or `{ IF { MERGEFIELD Gender } = "F"
+"she" "he" }` in a merge template, shows nothing in the prose: Word shows only the
+outer field's result, so only that result is prose. The nested field's code is
+still recorded with the other fields, so changing it makes companions stale, while
+Word refreshing its hidden result (a new page number, say) does not.
+Page numbers, dates, times and document statistics from fields (`PAGE`,
+`NUMPAGES`, `SECTIONPAGES`, `SECTION`, `PAGEREF`, `DATE`, `TIME`, `SAVEDATE`,
+`PRINTDATE`, `EDITTIME`, `REVNUM`, `NUMWORDS`, `NUMCHARS`, `FILESIZE`) show as
+`[PAGE]`, `[DATE]` and so on instead of their saved result, so a footer reads
+`Page [PAGE] of [NUMPAGES]` and a table of contents line `Introduction
+[PAGEREF]`. Word and LibreOffice recompute these results on open, print or save,
+so a save without edits, or the same document opened the next day, would
+otherwise show prose changes nobody made. Their codes are still recorded, so
+changing a date's format switch makes companions stale. Other fields (`REF`,
+`SEQ`, `CREATEDATE`, citations, a table of contents' entry text) keep their
+saved result.
 Legacy form fields (`FORMCHECKBOX`, `FORMDROPDOWN`), common in contract, HR, and
 government templates, keep their state outside the text: Word writes no display
 text for them. Each checkbox's checked state and each dropdown's entries and
@@ -821,6 +857,50 @@ tracked-change text too. Documents containing ruby, a positional tab, bidirectio
 once because those `Unsupported Word construct …` warnings are gone. Run
 `pilcrow export` and commit the refreshed companions. Documents without any of
 these are unaffected.
+
+Upgrading from a version that showed the results of fields nested in another
+field's code (`{ IF { PAGE } < { NUMPAGES } … }` read as `13Continued on next
+page`): documents containing such a field report stale companions once, because
+their prose, and the anchors of comments around them, now leave those hidden
+results out. Run `pilcrow export` and commit the refreshed companions. Field
+metadata is unchanged, and documents without fields nested in another field's
+code are unaffected.
+
+Upgrading from a version that showed every Word symbol (`w:sym`) as
+`[Unsupported sym]`: documents containing a `w:sym` report stale companions once,
+because their prose now shows each Symbol-font character as its Unicode letter
+(`α`, `≤`, `→`), in comment anchors, comment text and tracked-change text too, and
+the generic `Unsupported Word construct sym` warning is gone. Run `pilcrow export`
+and commit the refreshed companions. The symbol's `objects` entry is unchanged,
+and documents without a `w:sym` are unaffected.
+
+Upgrading from a version that ignored tracked changes to paragraph marks:
+documents in which a reviewer joined two paragraphs with Track Changes on (a
+deleted paragraph mark) report stale companions once, because their prose now
+shows the joined paragraph as Word does when the change is accepted, with no space
+at the join and the last paragraph's heading or list rendering, and comment anchors
+across the join lose their space. Documents with tracked paragraph-mark changes
+also lose the `Tracked formatting or structure changes …` warning where the
+change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
+commit the refreshed companions. Documents without tracked paragraph-mark changes
+are unaffected.
+
+Upgrading from a version that showed the saved results of page-number, date,
+time and document-statistics fields: documents containing one (`PAGE`,
+`NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …) report stale companions
+once, because their prose, comment anchors and tracked-change text now show
+`[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
+so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
+unchanged, and documents without these fields are unaffected.
+
+Upgrading from a version that showed headers and footers by part name
+(`## Header (word/header1.xml)`) at the end of prose: documents with a header or
+footer report stale companions once, because their prose now shows each one in a
+`[Header]` or `[Footer]` block with the section that uses it, first-page and
+even-page ones Word does not show and unreferenced ones are left out, metadata
+records `header`, `footer`, … in place of the part name, and the coverage warning
+changed. Run `pilcrow export` and commit the refreshed companions. Documents
+without headers or footers are unaffected.
 
 Run the generated-fixture suite:
 
