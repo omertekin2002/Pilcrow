@@ -731,7 +731,8 @@ changing a date's format switch makes companions stale.
 Caption numbers from `SEQ` fields show as `[SEQ]`, so a caption reads
 `Figure [SEQ]: Results.`: Word renumbers every later caption as soon as one is
 inserted, so one new early figure would otherwise change every later caption in
-the prose diff. A `SEQ` field with a `\h` switch shows nothing, as in Word. A
+the prose diff. A `SEQ` field with a `\h` switch shows nothing, as in Word,
+unless a `\*` format switch overrides it. A
 locked field, or one that resets its number with `\r`, keeps its saved result,
 because Word doesn't renumber it. Cross-references (`REF`, `NOTEREF`) keep their
 saved text, so a reference that now points at another figure still shows as a

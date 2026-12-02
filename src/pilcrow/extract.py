@@ -121,7 +121,8 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
                        "their values are not compared.")
 # Caption numbers: Word renumbers every later SEQ field as soon as a caption is inserted, so
 # prose shows [SEQ] in place of their result, unless the field is locked or resets its number
-# with \r (Word does not renumber those). SEQ with \h shows nothing, as in Word.
+# with \r (Word does not renumber those). SEQ with \h shows nothing, as in Word, unless a \*
+# format switch overrides it.
 SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
                   "caption is inserted; their values are not compared.")
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
@@ -239,14 +240,16 @@ def field_command(instruction: str) -> str:
 def volatile_token(instruction: str, locked: bool = False) -> str | None:
     """The prose token shown in place of a volatile field's result, such as [PAGE], else None.
 
-    A SEQ field gives [SEQ], or "" (nothing shown, as in Word) with an unquoted \\h switch;
+    A SEQ field gives [SEQ], or "" (nothing shown, as in Word) with an unquoted \\h switch and no
+    \\* format switch, which would override it;
     otherwise a locked SEQ field or one with a \\r reset keeps its saved result (None), because
     Word does not renumber it.
     """
     command = field_command(instruction).upper()
     if command == "SEQ":
         switches = {word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
-        if "\\h" in switches:
+        # \h hides the result unless a general format switch (\*) overrides it.
+        if "\\h" in switches and not any(switch.startswith("\\*") for switch in switches):
             return ""
         return None if locked or any(re.fullmatch(r"\\r[0-9]*", switch) for switch in switches) else "[SEQ]"
     return f"[{command}]" if command in VOLATILE_FIELDS else None

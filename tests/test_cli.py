@@ -5170,6 +5170,19 @@ class SeqFieldTests(unittest.TestCase):
         self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
         self.assertEqual(len(meta["fields"]), 3)
 
+    def test_a_format_switch_overrides_the_hide_switch(self) -> None:
+        # Word shows a \h SEQ field's result when a general format switch (\*) is also present.
+        shown, locked = code(r" SEQ Figure \h \* ARABIC "), code(r" SEQ Figure \* roman \H ")
+        simple = '<w:fldSimple w:instr=" SEQ Table \\h \\* ARABIC "><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        reset = '<w:fldSimple w:instr=" SEQ Table \\r 3 \\h \\* ARABIC "><w:r><w:t>3</w:t></w:r></w:fldSimple>'
+        body = ("<w:p>" + run("Figure ") + complex_field(shown, run("1")) + "</w:p>"
+                "<w:p>" + run("Figure ") + locked_field(locked, run("ii")) + "</w:p>"
+                "<w:p>" + run("Table ") + simple + "</w:p><w:p>" + run("Table ") + reset + "</w:p>")
+        prose, meta = self.extract(body)
+        # Shown, it is renumbered like any SEQ field, unless locked or reset.
+        self.assertEqual(prose, "Figure [SEQ]\n\nFigure ii\n\nTable [SEQ]\n\nTable 3\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
     def test_a_quoted_switch_does_not_hide_or_reset(self) -> None:
         body = ("<w:p>" + complex_field(code(r' SEQ "My \h list" \* ARABIC '), run("1")) + "</w:p>"
                 "<w:p>" + complex_field(code(r' SEQ Figure \* "\r 5" '), run("2")) + "</w:p>"
