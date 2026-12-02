@@ -169,6 +169,25 @@ Long texts are shortened to 80 characters for display.
   these forms report stale companions once, because their sentence lines change.
   Run `pilcrow export` and commit the refreshed companions. Documents without
   them produce byte-identical companions.
+- A paragraph number typed at the very start of a line stays on the line with its
+  text: `12. The Customer shall pay.`, `2.3. Methods and data`, `IV. Results` and
+  `xii. The term` are each one line, as is the saved `1.` of an `AUTONUM` field
+  followed by its text. A label is Arabic numbers of one to three digits, each
+  followed by `.` (`1.`, `4.2.1.`), or a Roman numeral from `I` to `CCCXCIX`, all
+  upper or all lower case, followed by `.`, optionally after one `(` or `[`. Only
+  the line's first break is affected; later sentences split as before. Numbers
+  later in a line (`Step 1. Open the file.`), years (`2020.`), longer groups,
+  Roman numerals with `D` or `M` (so words such as `MD.` and `CD.` still end a
+  sentence) and labels ending in `)` are not labels. The trade-off: a line that
+  really starts with a short number sentence (`3. Then …`) stays joined.
+  `pilcrow review --word-diff` lines up lines that start with such a label as if
+  their numbers matched, so a renumbered clause reads as one changed number.
+  Plain `git diff` and `review` without the flag still line up whole lines, so
+  after an inserted clause they can pair each renumbered clause with its neighbour.
+- Upgrading from a version without the paragraph-number rule: documents with a
+  typed paragraph number or an `AUTONUM` result at the start of a line report
+  stale companions once. Run `pilcrow export` and commit the refreshed
+  companions. Documents without one produce byte-identical companions.
 - This is English-oriented, not universal sentence detection. Unknown abbreviations
   can still split too soon before a capitalized word or a number; an abbreviation
   at sentence end can suppress a valid split.

@@ -978,6 +978,42 @@ class ReviewTests(unittest.TestCase):
                                 "+As Figure 4 shows, the rate rises."])
         self.assertEqual(self.section(report, "Fields"), ["+ added field 4 (SEQ) in word/document.xml"])
 
+    def test_inserting_a_typed_number_clause_renumbers_the_later_ones(self) -> None:
+        # The #107 reproduction: a clause inserted before clauses with typed numbers, the later ones renumbered.
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join(paragraph(f"{n}. {text}") for n, text in enumerate(texts, start=1)))
+
+        old = ["This agreement covers support.", "The term is one year.", "Notices go by post.", "English law applies."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "The Customer pays monthly.", *old[1:]])
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose"), [
+            "--- OLD", "+++ NEW", "@@ -1,7 +1,9 @@", " 1. This agreement covers support.", "+",
+            "+2. The Customer pays monthly.", " ", "~ [-2-]{+3+}. The term is one year.", " ",
+            "~ [-3-]{+4+}. Notices go by post.", " ", "~ [-4-]{+5+}. English law applies."])
+        # Clauses of several sentences: the number stays on the clause's first line.
+        old = ["Scope. This covers support.", "Term. It lasts one year.", "Notices. Write to us."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "Payment. The Customer pays monthly.", *old[1:]])
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose")[3:], [
+            " 1. Scope.", " This covers support.", "+", "+2. Payment.", "+The Customer pays monthly.", " ",
+            "~ [-2-]{+3+}. Term.", " It lasts one year.", " ", "~ [-3-]{+4+}. Notices.", " Write to us."])
+
+    def test_an_inserted_autonum_clause_reads_as_one_line(self) -> None:
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join("<w:p>" + complex_field(code(" AUTONUM "), run(f"{n}.")) + run(f" {text}") + "</w:p>"
+                                    for n, text in enumerate(texts, start=1)))
+
+        old = ["The term is one year.", "Notices go by post."]
+        clauses(self.old, old)
+        clauses(self.new, ["The Customer pays monthly.", *old])
+        self.assertEqual(self.section(self.review(), "Fields"), ["+ added field 3 (AUTONUM) in word/document.xml"])
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose")[3:], [
+            "+1. The Customer pays monthly.", "+", "~ [-1-]{+2+}. The term is one year.", " ",
+            "~ [-2-]{+3+}. Notices go by post."])
+
     def test_renumbered_captions_are_not_prose_changes_and_check_stays_fresh(self) -> None:
         caption_docx(self.old, ["Setup", "Method", "Results"])
         caption_docx(self.new, ["Setup", "Method", "Results"], numbers=["4", "5", "6"])
@@ -1909,3 +1945,69 @@ class WordMarksTests(unittest.TestCase):
                 new = "\n".join(rng.choice(vocabulary) for _ in range(rng.randrange(30)))
                 with self.subTest(old=old, new=new):
                     self.assertEqual(review.prose_diff(old, new, marks=True), review.prose_diff(old, new))
+
+    def test_lines_without_a_typed_number_align_as_before(self) -> None:
+        """Issue #107: NumberedLines aligns lines without a typed paragraph number exactly as difflib does."""
+        import difflib
+
+        from pilcrow.review import NumberedLines
+        rng = random.Random(107)
+        vocabulary = ["", "A.", "B.", "C.", "We had 3.", "2020. Then.", "- Item.", "MD. Doctor.", "12.) Closed."]
+        for _ in range(500):
+            old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+            new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+            with self.subTest(old=old, new=new):
+                self.assertEqual(NumberedLines(old, new).get_opcodes(), difflib.SequenceMatcher(None, old, new).get_opcodes())
+
+    def test_renumbered_lines_give_valid_hunks(self) -> None:
+        """With typed numbers, every hunk still holds the old and new lines its header names, in order."""
+        from unittest.mock import patch
+
+        from pilcrow import review
+        rng = random.Random(1071)
+        vocabulary = ["", "A.", "B.", "1. A.", "2. A.", "3. B.", "IV. B.", "- 2.1. C.", "  - ii. C.", "# 3. Head"]
+        with patch.object(review, "paired", return_value=None):
+            for _ in range(500):
+                old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+                new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+                if old == new:
+                    continue
+                diff = review.word_diff(old, new)
+                with self.subTest(old=old, new=new):
+                    self.assertEqual(diff[:2], ["--- OLD", "+++ NEW"])
+                    seen_old, seen_new = [], []
+                    for line in diff[2:]:
+                        header = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+                        if header:
+                            a, a_len, b, b_len = (int(g) if g is not None else None for g in header.groups())
+                            a_start = a - 1 if a_len != 0 else a
+                            b_start = b - 1 if b_len != 0 else b
+                            hunk_old: list[str] = []
+                            hunk_new: list[str] = []
+                            seen_old.append((a_start, 1 if a_len is None else a_len, hunk_old))
+                            seen_new.append((b_start, 1 if b_len is None else b_len, hunk_new))
+                            continue
+                        if line[0] in " -":
+                            hunk_old.append(line[1:])
+                        if line[0] in " +":
+                            hunk_new.append(line[1:])
+                    for lines, seen in ((old, seen_old), (new, seen_new)):
+                        for start, length, hunk in seen:
+                            self.assertEqual(hunk, lines[start:start + length])
+                    # Hunks are in order and never overlap; the lines between them are unchanged.
+                    for seen in (seen_old, seen_new):
+                        self.assertEqual(seen, sorted(seen, key=lambda item: item[0]))
+
+    def test_renumbered_lines_pair_with_their_own_text(self) -> None:
+        from pilcrow.review import prose_diff
+        old = "1. Scope.\n\n2. Term.\n\n3. Notices.\n\n- 4. Item.\n\n# V. Annex"
+        new = "1. Scope.\n\n2. Payment.\n\n3. Term.\n\n4. Notices.\n\n- 5. Item.\n\n# VI. Annex"
+        self.assertEqual(prose_diff(old, new, marks=True), [
+            "--- OLD", "+++ NEW", "@@ -1,9 +1,11 @@", " 1. Scope.", "+", "+2. Payment.", " ",
+            "~ [-2-]{+3+}. Term.", " ", "~ [-3-]{+4+}. Notices.", " ", "~ - [-4-]{+5+}. Item.", " ",
+            "~ # [-V-]{+VI+}. Annex"])
+        # A renumbered line right after a replaced block of another size still pairs on its own.
+        self.assertEqual(prose_diff("A.\n2. X.\nB.", "Q.\nR.\n3. X.\nB.", marks=True)[3:],
+                         ["-A.", "+Q.", "+R.", "~ [-2-]{+3+}. X.", " B."])
+        # The plain diff is difflib's, unchanged by #107.
+        self.assertEqual(prose_diff(old, new)[3:8], [" 1. Scope.", " ", "-2. Term.", "+2. Payment.", " "])

@@ -5464,6 +5464,74 @@ class StylerefFieldTests(unittest.TestCase):
         })
 
 
+def unnumbered_body() -> str:
+    """Prose with no typed paragraph number at a line start (#107): numbers mid-line, years,
+    single-letter labels, ")"-labels, Word list numbering and a table, around ordinary sentences."""
+    cell = '<w:tbl><w:tr><w:tc>' + paragraph("Left cell. 3 items.") + '</w:tc><w:tc>' + paragraph("A. Right cell.") + '</w:tc></w:tr></w:tbl>'
+    return (paragraph("Introduction", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+            + paragraph("We had 3. Then more came. Step 1. Open the file.")
+            + paragraph("2020. It was a good year. See Art. 5 of the Act and ch. 4.")
+            + paragraph("A. General terms apply. I. Scope is narrow.")
+            + paragraph("1) First option. (a) Second option.")
+            + paragraph("MD. The doctor arrived. 1234. A long number.")
+            + list_item("First item. It has two sentences.", "1") + list_item("Second item.", "1")
+            + cell)
+
+
+def unnumbered_docx(path: Path) -> None:
+    make_docx(path, unnumbered_body(),
+              extra={"word/numbering.xml": numbering(abstract_num("0", level(0, fmt="decimal", text="%1.")),
+                                                     num("1", "0"))},
+              relationships=NUMBERING_REL)
+
+
+class TypedParagraphNumberTests(unittest.TestCase):
+    """A paragraph number typed at the start of a line stays on the line with its text (#107)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-typed-numbers-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "contract.docx"
+
+    def prose(self, body: str) -> str:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body)
+        return extract(self.path).prose
+
+    def test_typed_numbers_stay_with_their_text(self) -> None:
+        cell = '<w:tbl><w:tr><w:tc>' + paragraph("IV. Results. They hold.") + '</w:tc></w:tr></w:tbl>'
+        body = (paragraph("12. The Customer shall pay. Late fees apply.") + paragraph("2.3. Methods and data")
+                + paragraph("xii. The term") + paragraph("(1. First clause.") + cell)
+        self.assertEqual(self.prose(body), "12. The Customer shall pay.\nLate fees apply.\n\n2.3. Methods and data\n\n"
+                                           "xii. The term\n\n(1. First clause.\n\n[Table]\n\n[Row]\n\n[Cell]\n\n"
+                                           "IV. Results.\nThey hold.\n\n[/Row]\n\n[/Table]\n")
+
+    def test_a_typed_number_after_a_line_break_stays_with_its_text(self) -> None:
+        body = "<w:p>" + run("Recitals.") + "<w:r><w:br/></w:r>" + run("2. The parties agree.") + "</w:p>"
+        self.assertEqual(self.prose(body), "Recitals.\n2. The parties agree.\n")
+
+    def test_an_autonum_result_stays_with_its_text(self) -> None:
+        autonum = complex_field(code(" AUTONUM "), run("1."))
+        simple = '<w:fldSimple w:instr=" AUTONUM "><w:r><w:t>2.</w:t></w:r></w:fldSimple>'
+        body = (f"<w:p>{autonum}{run(' The term is one year.')}</w:p>"
+                f"<w:p>{simple}{run(' Notices go by post. They are in writing.')}</w:p>")
+        self.assertEqual(self.prose(body), "1. The term is one year.\n\n2. Notices go by post.\nThey are in writing.\n")
+
+    def test_documents_without_a_leading_number_label_keep_their_companions(self) -> None:
+        # Pinned from the stack before #107.
+        unnumbered_docx(self.path)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "04d7a8e9fdf3116af5feaecda633b562c9abdb412c8b643507d9df1662337446",
+            ".meta.json": "8ebd2a9abe86ad06b4fa135e8f01247c14e87d2d0e8ce456f399778fcff0e6ed",
+        })
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "73555f1590c4de5e645de60f6525eef8e33b57a69dfca30af4e791eab862dca1",
+            ".meta.json": "f5533b56bc952aba668a31b959358226568f0dd929c5335c836e6a8094e3b530",
+        })
+
+
 class NoteTests(unittest.TestCase):
     """Footnotes and endnotes shown after their reference, without their raw IDs (#92)."""
 
