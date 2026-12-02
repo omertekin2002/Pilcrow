@@ -5001,16 +5001,20 @@ class VolatileFieldTests(unittest.TestCase):
                                       + f'<w:ins w:id="6" w:author="Ben">{run(date[:1])}</w:ins>')
             simple = (f'<w:ins w:id="8" w:author="Cy"><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>{date[:1]}</w:t>'
                       '</w:r></w:fldSimple></w:ins>')
+            # The same inside a simple field's result.
+            simple_refreshed = ('<w:fldSimple w:instr=" SECTIONPAGES ">' + deleted("1", "Dee")
+                                + f'<w:ins w:id="9" w:author="Dee">{run(date[:1])}</w:ins></w:fldSimple>')
             return (f'<w:p>{start("1")}{run("On ")}{complex_field(code(" DATE "), run(date))}{end("1")}</w:p>'
-                    f'<w:p>{inserted}</w:p><w:p>{run("Page ")}{refreshed}{run(" of ")}{simple}</w:p>')
+                    f'<w:p>{inserted}</w:p><w:p>{run("Page ")}{refreshed}{run(" of ")}{simple}</w:p>'
+                    f'<w:p>{run("Section pages ")}{simple_refreshed}</w:p>')
 
         extra = {"word/comments.xml": comments_part({"1": "Check the date."})}
         prose, meta = self.extract(body("1 May 2026"), extra=extra, relationships=COMMENTS_REL)
-        self.assertEqual(prose, "On [DATE]\n\nSigned [DATE]\n\nPage [PAGE] of [NUMPAGES]\n")
+        self.assertEqual(prose, "On [DATE]\n\nSigned [DATE]\n\nPage [PAGE] of [NUMPAGES]\n\nSection pages [SECTIONPAGES]\n")
         (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
         self.assertEqual(comment["anchor"], "On [DATE]")
         self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
-                         [("ins", "Signed [DATE]"), ("del", ""), ("ins", ""), ("ins", "[NUMPAGES]")])
+                         [("ins", "Signed [DATE]"), ("del", ""), ("ins", ""), ("ins", "[NUMPAGES]"), ("del", ""), ("ins", "")])
         from pilcrow.extract import extract
 
         before = extract(self.path).outputs()

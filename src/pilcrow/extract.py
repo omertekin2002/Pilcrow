@@ -639,6 +639,8 @@ class Reader:
         self.field_stack: list[OpenField] = []
         # Inside a w:fldSimple whose result is hidden, because it sits in another field's code.
         self.hidden_simple = 0
+        # Inside a volatile w:fldSimple, whose result its token replaces.
+        self.volatile_simple = 0
         # Open fields below this index belong to the story enclosing a text box being read,
         # so they do not hide the box's own fields.
         self.field_base = 0
@@ -752,7 +754,8 @@ class Reader:
         # ``node`` sits in a field's code or a hidden field, and whether in a volatile field's
         # result, whose token is already prose.
         outer = OpenField([], None, self.in_field_code(), code=False,
-                          volatile=any(field.volatile for field in self.field_stack[self.field_base:]))
+                          volatile=self.volatile_simple > 0
+                          or any(field.volatile for field in self.field_stack[self.field_base:]))
         return normalize(self.raw_pieces(node, [outer]))
 
     def raw_pieces(self, node: Element, fields: list[OpenField]) -> str:
@@ -1368,11 +1371,14 @@ class Reader:
             token = volatile_token(attr(node, "instr"))
             if self.in_field_code() or token is not None:
                 shown = "" if token is None or self.in_field_code() else self.volatile(token)
+                volatile = int(token is not None)
                 self.hidden_simple += 1
+                self.volatile_simple += volatile
                 try:
                     return shown + "".join(self.inline(child) for child in node)
                 finally:
                     self.hidden_simple -= 1
+                    self.volatile_simple -= volatile
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
         if tag in EQUATIONS:
