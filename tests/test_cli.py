@@ -417,6 +417,32 @@ def caption_docx(path: Path, titles: list[str], ref: str = "3", *, numbers: list
     make_docx(path, body)
 
 
+CHAPTER_STYLES = (f'<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/>'
+                  '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>')
+CHAPTER_NUMBERING = (f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                     '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading1"/>'
+                     '<w:lvlText w:val="%1"/></w:lvl></w:abstractNum>'
+                     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>')
+
+
+def chapter_docx(path: Path, chapters: list[tuple[str, list[str]]], *, first: int = 1,
+                 instruction: str = r" STYLEREF 1 \s ") -> None:
+    """The #103 reproduction: one numbered Heading1 paragraph per chapter, each followed by its
+    captions Figure { STYLEREF 1 \\s }-{ SEQ Figure \\* ARABIC \\s 1 }: <title>., as Word's Insert
+    Caption writes them with Include chapter number, with cached chapter numbers from ``first``."""
+    seq = code(r" SEQ Figure \* ARABIC \s 1 ")
+    body = ""
+    for chapter, (heading, titles) in enumerate(chapters, start=first):
+        body += paragraph(heading, '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+        body += "".join("<w:p>" + run("Figure ") + complex_field(code(instruction), run(str(chapter))) + run("-")
+                        + complex_field(seq, run(str(index))) + run(f": {title}.") + "</w:p>"
+                        for index, title in enumerate(titles, start=1))
+    relationships = (f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+                     f'<Relationship Id="numbering" Type="{R}/numbering" Target="numbering.xml"/>')
+    make_docx(path, body, extra={"word/styles.xml": CHAPTER_STYLES, "word/numbering.xml": CHAPTER_NUMBERING},
+              relationships=relationships)
+
+
 def locked_field(parts: str, result: str, lock: str = "1") -> str:
     """A complex field locked against updates (w:fldLock on its begin)."""
     return (f'<w:r><w:fldChar w:fldCharType="begin" w:fldLock="{lock}"/></w:r>' + parts + field_char("separate")
@@ -434,6 +460,8 @@ FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in pr
                    "metadata; text form field settings are not compared.")
 SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
                   "caption is inserted; their values are not compared.")
+STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
+                       "them when a heading is inserted; their values are not compared.")
 
 
 def make_docx(
@@ -5266,6 +5294,173 @@ class SeqFieldTests(unittest.TestCase):
         self.assertEqual(extract_outputs(self.path), {
             ".prose.md": "435a4dcf42176543771cd998d61db314c23e30c24505075b642d7d8e860266b7",
             ".meta.json": "8eb3bd09da969fabb2aba669a5f415eea119b9d0de2acaa94adc1e2721b65095",
+        })
+
+
+class StylerefFieldTests(unittest.TestCase):
+    """Chapter numbers from STYLEREF fields with a paragraph-number switch read as [STYLEREF] (#103),
+    because Word renumbers them when a heading is inserted; a STYLEREF that shows a heading's text
+    keeps its saved result."""
+
+    OLD = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"]), ("Results", ["Rate"])]
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-styleref-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "thesis.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        chapter_docx(self.path, self.OLD)
+        result = extract(self.path)
+        self.assertEqual(result.prose, "# Intro\n\nFigure [STYLEREF]-[SEQ]: Setup.\n\n# Method\n\n"
+                                       "Figure [STYLEREF]-[SEQ]: Design.\n\nFigure [STYLEREF]-[SEQ]: Flow.\n\n"
+                                       "# Results\n\nFigure [STYLEREF]-[SEQ]: Rate.\n")
+        self.assertIn(STYLEREF_FIELD_NOTE, result.metadata["warnings"])
+        self.assertIn(SEQ_FIELD_NOTE, result.metadata["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        # Field metadata records instructions, not results, so it is what it was before #103.
+        self.assertEqual(result.metadata["fields"],
+                         [field_entry(r"STYLEREF 1 \s"), field_entry(r"SEQ Figure \* ARABIC \s 1")] * 4)
+
+    def test_renumbered_chapters_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        chapter_docx(self.path, self.OLD)
+        before = extract(self.path).outputs()
+        for first in (2, 7):
+            chapter_docx(self.path, self.OLD, first=first)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_number_switches_read_as_the_token_in_any_case(self) -> None:
+        instructions = [r" STYLEREF 1 \s ", r' STYLEREF "Heading 1" \n ', r" STYLEREF 1 \r ", r" STYLEREF 1 \w ",
+                        r" STYLEREF 1 \w \t ", r" STYLEREF 1 \S ", r' styleref "heading 1" \N ', r" STYLEREF 1 \p \W ",
+                        r" STYLEREF 1 \l \R "]
+        quote = {'"': "&quot;"}
+        body = "".join("<w:p>" + run("Ch. ") + complex_field(code(instruction), run("3")) + "</w:p>"
+                       + "<w:p>" + run("Ch. ") + '<w:fldSimple w:instr="' + escape(instruction, quote) + '">'
+                       + "<w:r><w:t>3</w:t></w:r></w:fldSimple></w:p>" for instruction in instructions)
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(["Ch. [STYLEREF]"] * 2 * len(instructions)) + "\n")
+        self.assertIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]][:2], ["STYLEREF", "STYLEREF"])
+
+    def test_heading_text_quoted_and_locked_styleref_fields_keep_their_saved_text(self) -> None:
+        cases = [(r" STYLEREF 1 ", "Introduction"), (r" STYLEREF 1 \p ", "above"), (r" STYLEREF 1 \l ", "Results"),
+                 (r" STYLEREF 1 \t ", "Method"), (r' STYLEREF "Heading \n 1" ', "Intro"),
+                 (r' STYLEREF "Quoted \" \s" ', "Setup"), (r" STYLEREF 1 \* MERGEFORMAT ", "Rate")]
+        body = "".join("<w:p>" + run("See ") + complex_field(code(instruction), run(result)) + "</w:p>"
+                       for instruction, result in cases)
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="true"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        locked, unlocked = code(r" STYLEREF 1 \s "), code(r" STYLEREF 1 \n ")
+        body += (f'<w:p>{run("Ch. ")}{locked_field(locked, run("4"))}</w:p>'
+                 f'<w:p>{run("Ch. ")}{locked_simple}</w:p>'
+                 f'<w:p>{run("See ")}<w:fldSimple w:instr=" STYLEREF 1 "><w:r><w:t>Intro</w:t></w:r></w:fldSimple></w:p>'
+                 # Unlocked by an explicit false, so it is renumbered like any other.
+                 f'<w:p>{run("Ch. ")}{locked_field(unlocked, run("5"), lock="0")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "See Introduction\n\nSee above\n\nSee Results\n\nSee Method\n\nSee Intro\n\n"
+                                "See Setup\n\nSee Rate\n\nCh. 4\n\nCh. 2\n\nSee Intro\n\nCh. [STYLEREF]\n")
+
+    def test_saved_text_styleref_fields_add_no_note(self) -> None:
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="1"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        body = ("<w:p>" + complex_field(code(" STYLEREF 1 "), run("Intro")) + "</w:p>"
+                "<w:p>" + complex_field(code(r" STYLEREF 1 \p "), run("above")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' STYLEREF "x \s" '), run("x")) + "</w:p>"
+                "<w:p>" + locked_field(code(r" STYLEREF 1 \s "), run("4")) + locked_simple + "</w:p>")
+        _, meta = self.extract(body)
+        self.assertNotIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_styleref_nested_in_a_code_or_a_hidden_result_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(r" STYLEREF 1 \s "), run("2")) + code(' > 1 "late" "early" '),
+                               run("late"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        # A field in a volatile field's result is hidden behind that field's token.
+        in_date = complex_field(code(" DATE "), run("Chapter ") + complex_field(code(r" STYLEREF 1 \s "), run("3")))
+        in_hidden_seq = complex_field(code(r" SEQ Chapter \h "), complex_field(code(r" STYLEREF 1 \n "), run("3")))
+        prose, meta = self.extract(f'<w:p>{run("Chapter: ")}{nested}</w:p><w:p>{simple_nested}</w:p>'
+                                   f'<w:p>{run("On ")}{in_date}</w:p><w:p>{run("Next")}{in_hidden_seq}</w:p>')
+        self.assertEqual(prose, "Chapter: late\n\nb\n\nOn [DATE]\n\nNext\n")
+        self.assertNotIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        # Each nested field's code is still recorded (a complex field when it ends).
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["STYLEREF", "IF", "STYLEREF", "IF", "STYLEREF", "DATE", "STYLEREF", "SEQ"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            styleref = complex_field(code(r" STYLEREF 1 \s "), run(number))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Chapter ")}{styleref}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" STYLEREF 1 \\n "><w:r><w:t>{number}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> STYLEREF 1 \\s </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(r" STYLEREF 1 \s "), deleted("1", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number)}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Ch. ")}{styleref}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Ch. ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Chapter ")}{refreshed}</w:p>')
+
+        commented = complex_field(code(r" STYLEREF 1 \w "), run("9"))
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Ch. ")}'
+                    f'{commented}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Ch. [STYLEREF]\n\nChapter [STYLEREF]\n\nCh. [STYLEREF]\n\nOld gone\n\n"
+                                "Chapter [STYLEREF]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Ch. [STYLEREF]", "Compare Ch. [STYLEREF]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Chapter [STYLEREF]"), ("ins", "[STYLEREF]"), ("del", "[STYLEREF]"), ("del", ""),
+                          ("ins", "")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_documents_without_a_numbered_styleref_keep_their_companions(self) -> None:
+        # Pinned from the stack before #103: STYLEREF fields that show a heading's text, \p, \l
+        # and \t alone, a quoted switch, locked number switches (complex and w:fldSimple), and
+        # SEQ captions, under numbered headings.
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="true"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        body = (paragraph("Intro", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + "<w:p>" + run("See ") + complex_field(code(" STYLEREF 1 "), run("Intro")) + run(", ")
+                + complex_field(code(r" STYLEREF 1 \p "), run("above")) + run(", ")
+                + complex_field(code(r" STYLEREF 1 \l \t "), run("Intro")) + run(" and ")
+                + complex_field(code(r' STYLEREF "Heading \n 1" '), run("Intro")) + run(".") + "</w:p>"
+                + "<w:p>" + run("Figure ") + locked_field(code(r" STYLEREF 1 \s "), run("1")) + run("-")
+                + complex_field(code(r" SEQ Figure \* ARABIC \s 1 "), run("1")) + run(": Setup.") + "</w:p>"
+                + "<w:p>" + run("Table ") + locked_simple + run("-")
+                + complex_field(code(r" SEQ Table \* ARABIC \s 1 "), run("1")) + run(": Data.") + "</w:p>")
+        make_docx(self.path, body, extra={"word/styles.xml": CHAPTER_STYLES, "word/numbering.xml": CHAPTER_NUMBERING},
+                  relationships=(f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+                                 f'<Relationship Id="numbering" Type="{R}/numbering" Target="numbering.xml"/>'))
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "298c8b2665ed46365f442cb788110982fbcaec69ff00669e86cca0cdf8b9476b",
+            ".meta.json": "7e49eb460707c42deaec42763ea0e87196eec6c7b80ffb3cb2cbf4250daf8113",
+        })
+
+    def test_seq_only_documents_keep_their_companions(self) -> None:
+        # Pinned from the stack before #103 (after #100), so a SEQ-only document's prose and
+        # warnings are unchanged.
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "73555f1590c4de5e645de60f6525eef8e33b57a69dfca30af4e791eab862dca1",
+            ".meta.json": "f5533b56bc952aba668a31b959358226568f0dd929c5335c836e6a8094e3b530",
         })
 
 

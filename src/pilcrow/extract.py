@@ -125,6 +125,13 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
 # format switch overrides it.
 SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
                   "caption is inserted; their values are not compared.")
+# Chapter numbers: a STYLEREF with a paragraph-number switch (\n, \r, \w or \s) shows the nearest
+# heading's list number, which Word renumbers as soon as a heading is inserted, so prose shows
+# [STYLEREF] in place of its result, unless the field is locked. A STYLEREF without one shows
+# the heading's text and keeps its saved result.
+STYLEREF_NUMBER_SWITCHES = frozenset({"\\n", "\\r", "\\w", "\\s"})
+STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
+                       "them when a heading is inserted; their values are not compared.")
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
@@ -243,11 +250,15 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
     A SEQ field gives [SEQ], or "" (nothing shown, as in Word) with an unquoted \\h switch and no
     \\* format switch, which would override it;
     otherwise a locked SEQ field or one with a \\r reset keeps its saved result (None), because
-    Word does not renumber it.
+    Word does not renumber it. An unlocked STYLEREF field with an unquoted paragraph-number switch
+    (\\n, \\r, \\w or \\s) gives [STYLEREF]; one without (the heading's text) keeps its result.
     """
     command = field_command(instruction).upper()
+    switches = ({word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
+                if command in {"SEQ", "STYLEREF"} else set())
+    if command == "STYLEREF":
+        return None if locked or not switches & STYLEREF_NUMBER_SWITCHES else "[STYLEREF]"
     if command == "SEQ":
-        switches = {word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
         # \h hides the result unless a general format switch (\*) overrides it.
         if "\\h" in switches and not any(switch.startswith("\\*") for switch in switches):
             return ""
@@ -645,7 +656,7 @@ class OpenField:
     code: bool = True
     # A volatile field past its separate: its result is hidden behind its token.
     volatile: bool = False
-    # Locked against updates (w:fldLock on its begin), so a SEQ field keeps its saved result.
+    # Locked against updates (w:fldLock on its begin), so a SEQ or STYLEREF field keeps its saved result.
     locked: bool = False
 
 
@@ -1485,7 +1496,7 @@ class Reader:
         if not token:
             return ""
         if not self.hiding() and not self.unselected:
-            self.warn(SEQ_FIELD_NOTE if token == "[SEQ]" else VOLATILE_FIELD_NOTE)
+            self.warn({"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE}.get(token, VOLATILE_FIELD_NOTE))
         return self.emit(token)
 
     def note_reference(self, node: Element) -> str:
