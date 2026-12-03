@@ -1079,7 +1079,7 @@ class CLITests(unittest.TestCase):
         lists: list[dict[str, Any]] = json.loads(self.exported()[1])["lists"]
         return lists
 
-    def test_list_format_changes_are_stale_in_metadata_only(self) -> None:
+    def test_list_format_changes_within_a_marker_kind_are_stale_in_metadata_only(self) -> None:
         body = paragraph("Intro.") + list_item("First item.", "1") + list_item("Second item.", "1")
 
         def write(definition: str, overrides: str = "") -> None:
@@ -1106,6 +1106,7 @@ class CLITests(unittest.TestCase):
              {"format": "lowerLetter", "text": "%1)", "start": 2}),
             (level(fmt="decimal", text="%1)", start=None), "", {"format": "decimal", "text": "%1)", "start": 0}),
         ]
+        self.assertEqual(before[0], b"Intro.\n\n- First item.\n\n- Second item.\n")
         previous = before
         for definition, overrides, expected in variants:
             with self.subTest(expected=expected):
@@ -1113,7 +1114,9 @@ class CLITests(unittest.TestCase):
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
                 after = self.exported()
-                self.assertEqual(after[0], before[0], "list format changes must not alter the prose")
+                # Prose shows only the marker kind (#113): no counter, start value, letter or level text.
+                self.assertEqual(after[0], b"Intro.\n\n1. First item.\n\n1. Second item.\n",
+                                 "numbered formats must not alter the prose beyond the marker kind")
                 self.assertNotEqual(after[1], previous[1])
                 self.assertEqual(self.exported_lists()[0]["levels"], [{"level": 0, **expected}])
                 self.cli("check", "essay.docx")
@@ -1179,7 +1182,7 @@ class CLITests(unittest.TestCase):
         write("Bulleted", "Numbered", "Numbered")
         self.cli("export", "essay.docx")
         before = self.exported()
-        self.assertEqual(before[0], b"- Alpha.\n\n- Beta.\n\n- Gamma.\n")
+        self.assertEqual(before[0], b"- Alpha.\n\n1. Beta.\n\n1. Gamma.\n")
         self.assertEqual(runs(), [{"level": 0, "items": 1}, {"level": 1, "items": 2}])
         for applied in (("Numbered", "Bulleted", "Numbered"), ("Numbered", "Numbered", "Bulleted")):
             with self.subTest(applied=applied):
@@ -1187,7 +1190,11 @@ class CLITests(unittest.TestCase):
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
                 after = self.exported()
-                self.assertEqual(after[0], before[0], "the swap must not alter the prose")
+                # The marker follows each item's level (#113); the indentation does not.
+                markers = {"Bulleted": "-", "Numbered": "1."}
+                self.assertEqual(after[0].decode("utf-8"), "\n\n".join(
+                    f"{markers[style]} {text}" for text, style in zip(("Alpha.", "Beta.", "Gamma."), applied,
+                                                                     strict=True)) + "\n")
                 self.assertEqual(json.loads(after[1])["lists"], json.loads(before[1])["lists"])
                 self.assertNotEqual(after[1], before[1])
                 write("Bulleted", "Numbered", "Numbered")
@@ -1227,7 +1234,7 @@ class CLITests(unittest.TestCase):
                 write("lowerRoman")
                 self.cli("export", "essay.docx")
                 before = self.exported()
-                self.assertEqual(before[0], b"- Clause item.\n")
+                self.assertEqual(before[0], b"1. Clause item.\n")
                 recorded = self.exported_lists()[0]["levels"]
                 self.assertEqual([entry["level"] for entry in recorded], [1])
                 write("upperRoman")
@@ -1288,7 +1295,8 @@ class CLITests(unittest.TestCase):
                          extra={"word/styles.xml": styles}, relationships=relationships)
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
-        self.assertEqual(prose, b"    - Styled item.\n\n  - Unnumbered by style.\n")
+        # The marker follows the recorded level (#113): the style-associated decimal level 1.
+        self.assertEqual(prose, b"    1. Styled item.\n\n  - Unnumbered by style.\n")
         self.assertEqual(self.exported_lists(), [
             {"list": 1, "part": "word/document.xml",
              "levels": [{"level": 1, "format": "decimal", "text": "%2.", "start": 1}]},
@@ -1460,12 +1468,17 @@ class CLITests(unittest.TestCase):
             {"list": 1, "part": "word/document.xml", "level": 0, "items": 1},
             {"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
         ])
+        self.assertEqual(before[0], b"Intro.\n\n- Alpha.\n\n1. Beta.\n\n- Gamma.\n\n1. Delta.\n")
         for ids in (("1", "2", "2", "2"), ("1", "2", "2", "1")):
             with self.subTest(ids=ids):
                 write(*ids)
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
-                self.assertEqual(self.exported()[0], before[0])
+                # Each moved item's marker follows its new list (#113); nothing else in prose moves.
+                markers = {"1": "-", "2": "1."}
+                self.assertEqual(self.exported()[0].decode("utf-8"), "Intro.\n\n" + "\n\n".join(
+                    f"{markers[num_id]} {text}" for text, num_id in zip(("Alpha.", "Beta.", "Gamma.", "Delta."), ids,
+                                                                       strict=True)) + "\n")
                 write("1", "2", "1", "2")
                 self.cli("export", "essay.docx")
                 self.assertEqual(self.exported(), before)
@@ -3252,13 +3265,15 @@ class EquationTextTests(unittest.TestCase):
             # when Symbol-font characters got prose (#88): the symbol reads α and its note
             # replaced the two sym warnings; nothing else moved.
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
-            ".prose.md": "0160f9b3ba5903943f6e0408e5886545e49119a712a8834ee2f0051d8aafc27c",
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "4f666f0fc764a954e3536f8ac370892cd2d47b62938cbb49dc8a14db7b43dd0b",
             ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
-            ".prose.md": "fb1d6854097cbf4f84abb3b0b5335e1f9d5a7dbef64267c529481ff75a9ee1ef",
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "e95a902b11973a0f85d78a717bdbffd723c45a6564c14548ec3c108e64892e21",
             ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
         })
 
@@ -4192,14 +4207,16 @@ class RecognisedConstructTests(unittest.TestCase):
             # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
             # moved after their reference without their ID (#92); metadata did not move.
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
-            ".prose.md": "f8a377a88b18946ae5b45bbf88d7c4ba508dbc1fe39d62aa5a37cc2bbc6b3cc3",
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "66e6bd234674ee08e6e156533af509fcce38fe05c4259aaa8acf0bc7d38308f3",
             ".meta.json": "0787d74eea5de9be0d93fd8caea271cda1540cc88a06c0e0bd16b21ff077c3fd",
         })
         # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
         # when notes moved after their reference without their ID (#92).
         self.assertEqual(outputs(""), {
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
-            ".prose.md": "9e8cbf5544f79bce3a7e9475999057db2630a7b945ad059e4857a58797a6ebc7",
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "a40a5077c8944e8a025789f00ded369150e90e7ffa71318f1f346e88ec82ed76",
             ".meta.json": "5881ea00c1e671c24207735d3e083613a0da08220feb3f4d85fb15496baa7ea3",
         })
 
@@ -5701,16 +5718,179 @@ class TypedParagraphNumberTests(unittest.TestCase):
                                            "[AUTONUMLGL] The term is one year.\nIt renews.\n")
 
     def test_documents_without_a_leading_number_label_keep_their_companions(self) -> None:
-        # Pinned from the stack before #107.
+        # Pinned from the stack before #107. Re-pinned when numbered list items read "1." (#113):
+        # the two decimal list items moved; metadata did not.
         unnumbered_docx(self.path)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "04d7a8e9fdf3116af5feaecda633b562c9abdb412c8b643507d9df1662337446",
+            ".prose.md": "42d3c4c8f17c00bbb0e562340c00f433305d09b9a93cc4582fa2b2de37ef8976",
             ".meta.json": "8ebd2a9abe86ad06b4fa135e8f01247c14e87d2d0e8ce456f399778fcff0e6ed",
         })
         caption_docx(self.path, ["Setup", "Method", "Results"])
         self.assertEqual(extract_outputs(self.path), {
             ".prose.md": "73555f1590c4de5e645de60f6525eef8e33b57a69dfca30af4e791eab862dca1",
             ".meta.json": "f5533b56bc952aba668a31b959358226568f0dd929c5335c836e6a8094e3b530",
+        })
+
+
+def custom_level(pattern: str, text: str = "%1.") -> str:
+    """A level with a custom number format, as Word writes it: in mc:Choice, with a decimal Fallback."""
+    return (f'<w:lvl w:ilvl="0"><w:start w:val="1"/><mc:AlternateContent xmlns:mc="{MC}">'
+            f'<mc:Choice Requires="w14"><w:numFmt w:val="custom" w:format="{pattern}"/></mc:Choice>'
+            f'<mc:Fallback><w:numFmt w:val="decimal"/></mc:Fallback></mc:AlternateContent>'
+            f'<w:lvlText w:val="{text}"/></w:lvl>')
+
+
+STYLES_REL = f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+FOOTNOTES_REL = f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>'
+
+
+class ListMarkerTests(unittest.TestCase):
+    """A list item's prose marker shows its kind: "1." for a numbered level, "-" for anything else (#113)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-list-markers-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "list.docx"
+
+    def prose(self, body: str, numbering_xml: str | None, *, extra: dict[str, str] | None = None,
+              relationships: str = "") -> str:
+        from pilcrow.extract import extract
+
+        parts = dict(extra or {})
+        if numbering_xml is not None:
+            parts["word/numbering.xml"] = numbering_xml
+            relationships += NUMBERING_REL
+        make_docx(self.path, body, extra=parts, relationships=relationships)
+        return extract(self.path).prose
+
+    def test_numbered_formats_read_one(self) -> None:
+        cases = {
+            "decimal": level(0, "decimal", "%1."),
+            "lowerLetter": level(0, "lowerLetter", "%1)"),
+            "upperRoman": level(0, "upperRoman", "(%1)"),
+            "decimalZero": level(0, "decimalZero", "%1."),
+            "custom 001": custom_level("001, 002, 003, ..."),
+            "absent numFmt": '<w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl>',
+            "multi-level text": level(0, "decimal", "Article %1"),
+        }
+        for name, definition in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract_num("0", definition), num("1", "0"))),
+                                 "1. Item.\n")
+
+    def test_bullets_and_unnumbered_levels_read_dash(self) -> None:
+        cases = {
+            "bullet": level(0, "bullet", "•"),
+            "bullet with placeholder": level(0, "bullet", "%1"),
+            "none": level(0, "none", "%1."),
+            "placeholder-free text": level(0, "decimal", "Note:"),
+            "empty text": level(0, "decimal", ""),
+            "no lvlText": '<w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>',
+        }
+        for name, definition in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract_num("0", definition), num("1", "0"))),
+                                 "- Item.\n")
+
+    def test_unknown_levels_read_dash(self) -> None:
+        numbered = numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"))
+        cases = {
+            "no numbering part": (list_item("Item.", "1"), None),
+            "unknown numId": (list_item("Item.", "8"), numbered),
+            "unknown abstractNum": (list_item("Item.", "1"),
+                                    numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "6"))),
+            "unknown level": (list_item("Item.", "1", ilvl=3), numbered),
+            "numStyleLink": (list_item("Item.", "1"), numbering(
+                '<w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Steps"/></w:abstractNum>', num("1", "0"))),
+        }
+        for name, (body, numbering_xml) in cases.items():
+            with self.subTest(name):
+                indent = "      " if name == "unknown level" else ""
+                self.assertEqual(self.prose(body, numbering_xml), indent + "- Item.\n")
+
+    def test_level_override_changes_the_marker(self) -> None:
+        abstract = abstract_num("0", level(0, "bullet", "•"))
+        override = f'<w:lvlOverride w:ilvl="0">{level(0, "decimal", "%1.")}</w:lvlOverride>'
+        body = list_item("Plain.", "1") + list_item("Overridden.", "2")
+        self.assertEqual(self.prose(body, numbering(abstract, num("1", "0"), num("2", "0", override))),
+                         "- Plain.\n\n1. Overridden.\n")
+        # A start override alone keeps the abstract level's format.
+        start = '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'
+        self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract, num("1", "0", start))), "- Item.\n")
+
+    def test_style_inherited_numbering(self) -> None:
+        styles = (f'<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="Step">'
+                  '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>'
+                  '<w:style w:type="paragraph" w:styleId="NoList">'
+                  '<w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:style></w:styles>')
+        body = (paragraph("Styled step.", '<w:pPr><w:pStyle w:val="Step"/></w:pPr>')
+                + paragraph("Inherited numId.", '<w:pPr><w:pStyle w:val="Step"/><w:numPr><w:ilvl w:val="1"/></w:numPr></w:pPr>')
+                # Own numPr with only ilvl while the style switches numbering off: a "-" item, as before.
+                + paragraph("Switched off.", '<w:pPr><w:pStyle w:val="NoList"/><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr>'))
+        numbering_xml = numbering(abstract_num("0", level(0, "decimal", "%1."), level(1, "lowerLetter", "%2)")),
+                                  num("1", "0"))
+        self.assertEqual(self.prose(body, numbering_xml, extra={"word/styles.xml": styles}, relationships=STYLES_REL),
+                         "1. Styled step.\n\n  1. Inherited numId.\n\n- Switched off.\n")
+
+    def test_nested_lists_keep_their_indentation(self) -> None:
+        numbering_xml = numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")),
+                                  abstract_num("1", level(0, "decimal", "%1."), level(1)),
+                                  num("1", "0"), num("2", "1"))
+        body = (list_item("Bullet.", "1") + list_item("Numbered under a bullet.", "1", 1)
+                + list_item("Numbered.", "2") + list_item("Bullet under a number.", "2", 1))
+        self.assertEqual(self.prose(body, numbering_xml),
+                         "- Bullet.\n\n  1. Numbered under a bullet.\n\n1. Numbered.\n\n  - Bullet under a number.\n")
+
+    def test_continuation_lines_align_under_the_text(self) -> None:
+        numbering_xml = numbering(abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%2.")),
+                                  abstract_num("1", level(0)), num("1", "0"), num("2", "1"))
+        body = (list_item("Open the file. Then sign it.", "1") + list_item("Check it. Send it.", "1", 1)
+                + list_item("Pen. Paper.", "2"))
+        self.assertEqual(self.prose(body, numbering_xml),
+                         "1. Open the file.\n   Then sign it.\n\n  1. Check it.\n     Send it.\n\n- Pen.\n  Paper.\n")
+
+    def test_numbered_items_in_a_table_cell_and_a_footnote(self) -> None:
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{list_item("Noted step.", "1")}'
+                     f'{list_item("Noted bullet.", "2")}</w:footnote></w:footnotes>')
+        body = ("<w:tbl><w:tr><w:tc>" + list_item("Cell step.", "1") + list_item("Cell bullet.", "2")
+                + "</w:tc><w:tc>" + paragraph("Plain.") + "</w:tc></w:tr></w:tbl>"
+                + f'<w:p>{run("See note.")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>')
+        prose = self.prose(body, numbering(abstract_num("0", level(0, "decimal", "%1.")), abstract_num("1", level(0)),
+                                           num("1", "0"), num("2", "1")),
+                           extra={"word/footnotes.xml": footnotes}, relationships=FOOTNOTES_REL)
+        lines = prose.split("\n")
+        for expected in ("1. Cell step.", "- Cell bullet.", "1. Noted step.", "- Noted bullet."):
+            self.assertIn(expected, lines, prose)
+
+    def test_inserting_a_numbered_item_adds_one_prose_line(self) -> None:
+        def items(*texts: str) -> list[str]:
+            return self.prose("".join(list_item(text, "1") for text in texts),
+                              numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"))).split("\n")
+
+        old = items("Open the file.", "Sign it.", "Send it.")
+        new = items("Read the terms.", "Open the file.", "Sign it.", "Send it.")
+        self.assertEqual(new, ["1. Read the terms.", "", *old])
+
+    def test_documents_with_only_bullets_or_no_lists_keep_their_companions(self) -> None:
+        # Pinned from the stack before #113.
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + paragraph("Supplies. Bring them.") + list_item("Pen. A blue one.", "1") + list_item("Ink.", "1", 1)
+                + list_item("Placeholder-free.", "2") + list_item("Unknown.", "9")
+                + "<w:tbl><w:tr><w:tc>" + list_item("Cell bullet.", "1") + "</w:tc><w:tc/></w:tr></w:tbl>")
+        bullets = numbering(abstract_num("0", level(0), level(1, "bullet", "o")),
+                            abstract_num("1", level(0, "decimal", "Note:")), num("1", "0"), num("2", "1"))
+        make_docx(self.path, body, extra={"word/numbering.xml": bullets}, relationships=NUMBERING_REL)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "15d617709ed4b32c3f20f9fcb9ad6941f12e2813cbd8063c0cd129c8b1538295",
+            ".meta.json": "a46aec1deb8c293133266726eb7f516835d977873bc7e7ab5a0b6aee189ee083",
+        })
+        unnumbered = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                      + paragraph("1. A typed number. Then more.")
+                      + "<w:tbl><w:tr><w:tc>" + paragraph("Cell.") + "</w:tc><w:tc/></w:tr></w:tbl>")
+        make_docx(self.path, unnumbered)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "b122fd0d33b917af807493490a7313cded7e650ea282212f297c6d4aef51b80e",
+            ".meta.json": "9f104b2b07af8d0e119cde3d507f6be7b113369550a77c4d60c5b70983ff4143",
         })
 
 

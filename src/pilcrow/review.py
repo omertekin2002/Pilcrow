@@ -146,8 +146,8 @@ def paired(olds: list[str], news: list[str], shown: int | None = None) -> list[s
 
 
 # A prose line that starts with a typed paragraph number, after any indentation and list or
-# heading marker: "12. The Customer pays.", "  - 2.3. Scope", "# IV. Results".
-NUMBERED_LINE = re.compile(r"(\s*(?:-\s|#+\s)?)" + PARAGRAPH_NUMBER.pattern)
+# heading marker: "12. The Customer pays.", "  - 2.3. Scope", "1. 4. Notice", "# IV. Results".
+NUMBERED_LINE = re.compile(r"(\s*(?:-\s|1\.\s|#+\s)?)" + PARAGRAPH_NUMBER.pattern)
 
 
 def number_key(line: str) -> str:
