@@ -2038,7 +2038,7 @@ class WordMarksTests(unittest.TestCase):
             with self.subTest(old=old, new=new):
                 self.assert_round_trip(old, new)
         pieces = ["the", "cat", "Größe", "42", "3.5", " ", "  ", "\t", ",", ".", "-", "+", "[", "]", "{", "}",
-                  "“", "é", "_", "x"]
+                  "“", "é", "_", "x", "東京", "日", "です", "カタカナ", "。", "、", "본", "계약은"]
         rng = random.Random(43)
         for _ in range(2000):
             old = "".join(rng.choice(pieces) for _ in range(rng.randrange(12)))
@@ -2050,6 +2050,78 @@ class WordMarksTests(unittest.TestCase):
             if any(mark in line for line in (old, new_line) for mark in ("[-", "-]", "{+", "+}")):
                 continue  # never paired, so never marked
             self.assert_round_trip(old, new_line)
+
+    def test_chinese_and_japanese_marks(self) -> None:
+        """Issue #126: each Han ideograph and kana is its own token, so a one-character edit marks one character."""
+        cases = {
+            ("我们明天去北京开会。", "我们后天去北京开会。"): "我们[-明-]{+后+}天去北京开会。",
+            ("今日は良い天気です。", "今日は悪い天気です。"): "今日は[-良-]{+悪+}い天気です。",
+            ("真ん中の文は短いです。", "真ん中の文は長いです。"): "真ん中の文は[-短-]{+長+}いです。",
+            # Adjacent changed characters are one mark, not alternating single characters.
+            ("我们明天去北京开会。", "我们后日去北京开会。"): "我们[-明天-]{+后日+}去北京开会。",
+            ("カタカナの文", "ひらがなの文"): "[-カタカナ-]{+ひらがな+}の文",
+            ("ﾃｽﾄ結果", "ﾃｷｽﾄ結果"): "ﾃ{+ｷ+}ｽﾄ結果",
+            ("人々が来た", "人々は来た"): "人々[-が-]{+は+}来た",
+            # Latin words and numbers inside CJK text stay whole.
+            ("会議は3月12日にTokyoで", "会議は3月13日にTokyoで"): "会議は3月[-12-]{+13+}日にTokyoで",
+            ("会議はTokyoで", "会議はOsakaで"): "会議は[-Tokyo-]{+Osaka+}で",
+            # Korean puts spaces between words, so its words stay whole.
+            ("본 계약은 2026년 1월 1일에 시작한다.", "본 계약은 2027년 1월 1일에 시작한다."):
+                "본 계약은 [-2026년-]{+2027년+} 1월 1일에 시작한다.",
+        }
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                self.assertEqual(self.assert_round_trip(old, new), expected)
+
+    def test_tokens_without_chinese_or_japanese_are_unchanged(self) -> None:
+        """Text with no Han or kana gives exactly the tokens of the rule before issue #126."""
+        from pilcrow.review import tokens
+        before = re.compile(r"\w+|\s+|[^\w\s]")
+        self.assertEqual(tokens("東京2026年"), ["東", "京", "2026", "年"])
+        self.assertEqual(tokens("𠮷野家・ｶﾀｶﾅ"), ["𠮷", "野", "家", "・", "ｶ", "ﾀ", "ｶ", "ﾅ"])
+        cjk = re.compile("[\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+                         "\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
+        alphabet = ("abcXYZ_09éßÄ \t\n.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي हिन्दी ไทย 한국어"
+                    "\u0301\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
+        rng = random.Random(126)
+        for _ in range(3000):
+            # Mostly from the alphabet, sometimes any code point outside the CJK ranges.
+            chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
+                     for _ in range(rng.randrange(40))]
+            line = "".join(c for c in chars if not cjk.match(c) and not 0xD800 <= ord(c) <= 0xDFFF)
+            with self.subTest(line=line):
+                self.assertEqual(tokens(line), before.findall(line))
+
+    def test_chinese_and_japanese_lines_without_punctuation_pair(self) -> None:
+        """A short heading or table cell with one changed character pairs, instead of showing whole lines."""
+        from pilcrow.review import pairable, paired
+        self.assertTrue(pairable("第一章 概要", "第二章 概要"))
+        self.assertTrue(pairable("売上高の推移", "売上高の予測"))
+        self.assertTrue(pairable("| 東京 | 本社 |", "| 東京 | 支社 |"))
+        self.assertEqual(paired(["# 売上高の推移"], ["# 売上高の予測"]), ["~ # 売上高の[-推移-]{+予測+}"])
+        self.assertEqual(paired(["| 東京 | 本社 |"], ["| 東京 | 支社 |"]), ["~ | 東京 | [-本-]{+支+}社 |"])
+        # Unrelated lines still do not pair.
+        self.assertFalse(pairable("売上高の推移", "会議の議事録"))
+        self.assertFalse(pairable("본 계약은", "이 문서는"))
+
+    def test_the_cap_counts_chinese_and_japanese_characters(self) -> None:
+        """A Chinese or Japanese line longer than MAX_WORD_TOKENS characters is shown as whole lines, quickly."""
+        from pilcrow.review import MAX_WORD_TOKENS, pairable, paired, word_marks
+        at_cap = "あ" * MAX_WORD_TOKENS
+        self.assertTrue(pairable(at_cap, at_cap[:-1] + "い"))
+        rng = random.Random(1260)
+        kana = [chr(c) for c in range(0x3041, 0x3097)] + [chr(c) for c in range(0x4E00, 0x4E00 + 500)]
+        old = "".join(rng.choice(kana) for _ in range(300))
+        new = old[:150] + "変" + old[151:]
+        start = time.perf_counter()
+        self.assertFalse(pairable(old, new))
+        self.assertIsNone(paired([old], [new]))
+        self.assertLess(time.perf_counter() - start, 1)
+        start = time.perf_counter()
+        marked = self.assert_round_trip(old, new)
+        self.assertLess(time.perf_counter() - start, 1)
+        self.assertEqual(marked.count("[-"), 1)
+        self.assertEqual(word_marks(old, new).count("{+"), 1)
 
     def test_pairing_rules(self) -> None:
         from pilcrow.review import (

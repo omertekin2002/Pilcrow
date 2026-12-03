@@ -234,6 +234,19 @@ Long texts are shortened to 80 characters for display.
   holds two sentence lines also moves its row from the `| … |` line to the
   `[Row]`/`[Cell]` block. Run `pilcrow export` and commit the refreshed companions.
   Documents without these characters produce byte-identical companions.
+- `pilcrow review --word-diff` marks each Han character, hiragana and katakana
+  (including halfwidth katakana and the marks `々`, `〆` and `〇`) as its own word,
+  because Chinese and Japanese put no spaces between words; a run of other letters
+  and digits is still one word, so `会議は3月12日にTokyoで` → `会議は3月13日にTokyoで`
+  marks `[-12-]{+13+}`. There is no dictionary segmentation, so a changed
+  two-character word reads as one mark only because adjacent changed characters
+  merge. Korean words are separated by spaces and stay whole. The 200-word cap on
+  pairing counts characters for Chinese and Japanese, so a line of more than about
+  200 such characters is shown as whole `-` and `+` lines. `git diff --word-diff`
+  still treats a run of Chinese or Japanese text up to the next space or
+  punctuation mark as one word; `git diff --word-diff-regex=.` marks it
+  character by character. Thai, Lao, Khmer and other scripts without spaces keep
+  their runs as one word.
 - This is English-oriented, not universal sentence detection. The abbreviation
   rules know only English forms ending in `.`, so a non-English abbreviation
   (`Nr. 5`, `рис. 5`) can split too soon. Unknown abbreviations
