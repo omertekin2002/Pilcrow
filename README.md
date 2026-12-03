@@ -636,7 +636,10 @@ insertions/move destinations are included and deletions/move sources omitted.
 A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
 shows it once accepted, with the last paragraph's heading or list rendering.
 List bullet/number formats are recorded in metadata, so changing them makes
-companions stale; the counters themselves are not shown in prose, and numbered
+companions stale. In prose a numbered list item reads `1. ` and any other list item
+`- `, so a numbered list next to a bulleted one reads as two lists and a bullet ↔
+number change shows in the text diff; the counters themselves are not shown (every
+numbered item reads `1.`, so inserting one changes no other line), and numbered
 headings are not compared.
 Ruby (a phonetic guide over East Asian text) shows as its base text followed by
 the guide in parentheses, `漢字(かんじ)`, so editing only the guide makes
@@ -950,6 +953,12 @@ records `header`, `footer`, … in place of the part name, and the coverage warn
 changed. Run `pilcrow export` and commit the refreshed companions. Documents
 without headers or footers are unaffected.
 
+Upgrading from a version that showed every list item with `-`: documents with
+numbered list items report stale companions once, because their prose now shows
+each item of a numbered list level with `1.` (continuation lines indented under
+its text). Run `pilcrow export` and commit the refreshed companions. Metadata is
+unchanged, and documents with only bulleted lists, or without lists, are
+unaffected.
 Run the generated-fixture suite:
 
 ```sh

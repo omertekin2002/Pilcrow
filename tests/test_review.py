@@ -920,9 +920,57 @@ class ReviewTests(unittest.TestCase):
             make_docx(path, body, extra={"word/numbering.xml": numbering(abstract_num("0", lvl), num("1", "0"))},
                       relationships=NUMBERING_REL)
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # Since #113 the marker kind is prose: both items read as changed lines.
+        self.assertEqual(self.section(report, "Prose")[3:], ["-- First.", "+1. First.", " ", "-- Second.", "+1. Second."])
         self.assertEqual(self.section(report, "Lists"),
                          ['~ list 1 level 0: bullet → decimal; level text "•" → "%1."'])
+
+    def steps_docx(self, path: Path, steps: list[str], supplies: list[str], supplies_numbered: bool = False) -> None:
+        """The #113 reproduction: a numbered list of steps, a paragraph, then a list of supplies."""
+        body = (paragraph("Steps:") + "".join(list_item(text, "1") for text in steps)
+                + paragraph("Supplies:") + "".join(list_item(text, "2") for text in supplies))
+        definitions = numbering(abstract_num("0", level(0, "decimal", "%1.")), abstract_num("1", level(0)),
+                                abstract_num("2", level(0, "decimal", "%1.")),
+                                num("1", "0"), num("2", "2" if supplies_numbered else "1"))
+        make_docx(path, body, extra={"word/numbering.xml": definitions}, relationships=NUMBERING_REL)
+
+    def test_a_numbered_list_reads_apart_from_a_bullet_list(self) -> None:
+        self.steps_docx(self.old, ["Open the file.", "Sign it."], ["Pen.", "Paper."])
+        self.steps_docx(self.new, ["Open the file.", "Sign it."], ["Pen.", "Paper."], supplies_numbered=True)
+        from pilcrow.extract import extract
+
+        self.assertEqual(extract(self.old).prose,
+                         "Steps:\n\n1. Open the file.\n\n1. Sign it.\n\nSupplies:\n\n- Pen.\n\n- Paper.\n")
+        report = self.review()
+        self.assertNotIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Prose")[3:],
+                         [" ", " Supplies:", " ", "-- Pen.", "+1. Pen.", " ", "-- Paper.", "+1. Paper."])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual(self.section(marked, "Prose")[3:],
+                         [" ", " Supplies:", " ", "~ [---]{+1.+} Pen.", " ", "~ [---]{+1.+} Paper."])
+
+    def test_inserting_a_numbered_item_adds_one_line(self) -> None:
+        self.steps_docx(self.old, ["Open the file.", "Sign it.", "Send it."], ["Pen."])
+        self.steps_docx(self.new, ["Read the terms.", "Open the file.", "Sign it.", "Send it."], ["Pen."])
+        diff = [line for line in self.section(self.review(), "Prose")[3:] if line[:1] in {"-", "+"}]
+        # One added item line and its blank separator; no other line changes.
+        self.assertEqual(diff, ["+", "+1. Read the terms."])
+
+    def test_a_typed_number_in_a_numbered_item_lines_up(self) -> None:
+        # The #107 reproduction inside a numbered list: typed clause numbers after the "1." marker.
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join(list_item(f"{n}. {text}", "1") for n, text in enumerate(texts, start=12)),
+                      extra={"word/numbering.xml": numbering(abstract_num("0", level(0, "decimal", "%1.")),
+                                                             num("1", "0"))},
+                      relationships=NUMBERING_REL)
+
+        old = ["This agreement covers support.", "The term is one year.", "Notices go by post."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "The Customer pays monthly.", *old[1:]])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual(self.section(marked, "Prose")[3:], [
+            " 1. 12. This agreement covers support.", "+", "+1. 13. The Customer pays monthly.", " ",
+            "~ 1. [-13-]{+14+}. The term is one year.", " ", "~ 1. [-14-]{+15+}. Notices go by post."])
 
     def test_a_warning_only_in_new_is_listed(self) -> None:
         make_docx(self.old, paragraph("Figure:"))

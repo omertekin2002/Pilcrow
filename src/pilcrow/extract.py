@@ -541,6 +541,14 @@ def decimal(value: str) -> int | None:
     return -int(match[2]) if match[1] == "-" else int(match[2])
 
 
+def numbered(level: dict[str, Any]) -> bool:
+    """Whether a recorded list level shows a number: a counting format whose level text holds a
+    level placeholder such as "%1". Bullets, "none", unresolved levels and placeholder-free
+    texts show no number."""
+    kind = str(level["format"]).split(":", 1)[0]
+    return kind not in {"bullet", "none", "unknown"} and re.search(r"%[1-9]", str(level["text"])) is not None
+
+
 def para_id(value: str) -> str:
     """One spelling per w14:paraId (ST_LongHexNumber), so "00ab" and "00AB" match."""
     return value.strip(" \t\r\n").upper()
@@ -1724,12 +1732,15 @@ class Reader:
             num_id = num.find("w:numId", NS)
             if num_id is None or attr(num_id, "val") != "0":
                 self.warn(LIST_NOTE)
-                self.record_list(props, num, self.numbering_level(node, props, num, style_id))
+                recorded = self.record_list(props, num, self.numbering_level(node, props, num, style_id))
                 ilvl = num.find("w:ilvl", NS)
                 depth = attr(ilvl, "val", "0") if ilvl is not None else "0"
                 indent = "  " * min(20, int(depth)) if depth.isdigit() else ""
                 self.list_items += 1
-                return indent + "- " + ("\n" + indent + "  ").join(lines)
+                # The marker shows only the kind of list, never a counter, so inserting an item
+                # changes no other line.
+                marker = "1. " if recorded is not None and numbered(recorded) else "- "
+                return indent + marker + ("\n" + indent + " " * len(marker)).join(lines)
         return "\n".join(lines)
 
     def list_id(self, props: list[Element], num: Element) -> str | None:
@@ -1782,11 +1793,14 @@ class Reader:
                 levels[number] = replacement
         return levels
 
-    def record_list(self, props: list[Element], num: Element, level: int) -> None:
-        """Fingerprint the effective format of one used list level, keyed by first use."""
+    def record_list(self, props: list[Element], num: Element, level: int) -> dict[str, Any] | None:
+        """Fingerprint the effective format of one used list level, keyed by first use.
+
+        Returns the level's recorded format, or None when a style switches numbering off.
+        """
         num_id = self.list_id(props, num)
         if num_id == "0":
-            return  # numbering switched off by a style; nothing to fingerprint
+            return None  # numbering switched off by a style; nothing to fingerprint
         key = num_id if num_id is not None else ""
         entry = self.lists.setdefault(key, {"list": len(self.lists) + 1, "part": self.part, "levels": {}})
         if level not in entry["levels"]:
@@ -1799,6 +1813,8 @@ class Reader:
             last["items"] += 1
         else:
             self.list_runs.append({**run, "items": 1})
+        recorded: dict[str, Any] = entry["levels"][level]
+        return recorded
 
     def list_level(self, num_id: str | None, level: int) -> dict[str, Any]:
         """Resolve w:num -> w:abstractNum -> w:lvl, applying w:lvlOverride."""
