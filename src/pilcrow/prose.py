@@ -1,4 +1,7 @@
-"""Deliberately small English-oriented sentence segmentation, not an NLP model."""
+"""Deliberately small sentence segmentation, not an NLP model.
+
+English-oriented, plus Chinese and Japanese terminators, `…` and French guillemets.
+"""
 
 import re
 
@@ -15,11 +18,22 @@ NUMBER_ABBREVIATIONS = frozenset(
 # from a LISTNUM or AUTONUM field, shown in place of its digits, so "Ch. [SEQ]", "Ch. [STYLEREF]"
 # and "Art. [LISTNUM]" stay one sentence like "Ch. 3".
 NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]")
-# Split only after terminal punctuation followed by whitespace. Keep closing quotes
-# and reference brackets with the sentence. Decimal points have no following space.
-BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
-# One character of the token a full stop ends; a boundary ends in whitespace, so a
-# token never reaches back past the previous boundary.
+# A French closing guillemet: one not attached to the word after it, so a German-style
+# opening "»Komm" is left alone. It closes the sentence before it even after a space.
+CLOSING_GUILLEMET = r"[»›](?!\w)"
+# A full-width terminator; a full-width full stop before a digit is a decimal point ("３．５").
+FULL_WIDTH_STOP = r"(?:[。！？]|．(?!\d))"
+FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
+# Split after terminal punctuation followed by whitespace. Keep closing quotes, reference
+# brackets and closing guillemets with the sentence. Decimal points have no following space.
+# Chinese and Japanese terminators need no whitespace after them; when closers follow, the
+# sentence ends after the closers, and only where whitespace follows them. A boundary starts
+# only at the first terminator of a run, so a long run is scanned once, not once per character.
+BOUNDARY = re.compile(
+    rf'''(?P<latin>(?<![.!?…])[.!?…]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf"|(?<![。！？．]){FULL_WIDTH_STOP}+(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{FULL_WIDTH_STOP})\s*)")
+# One character of the token a full stop ends; a boundary ends in whitespace or a
+# full-width terminator or closer, so a token never reaches back past the previous boundary.
 TOKEN_CHAR = re.compile(r"[\w.]")
 INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
 # A paragraph number typed at the start of a line, with the whitespace after its full stop:
@@ -63,10 +77,11 @@ def sentences(text: str) -> list[str]:
             # "12. The Customer shall pay." keeps its typed number on the line with its text.
             if label and end == label.end():
                 continue
-            # A boundary ends in whitespace, so ``end`` is the next word's first character.
+            # A Latin boundary ends in whitespace, so ``end`` is the next word's first character.
             following = line[end:end + 1]
             # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
-            if following.islower():
+            # Chinese and Japanese terminators are never abbreviations, so they always split.
+            if match["latin"] and following.islower():
                 continue
             token = abbreviation_candidate(line, match.start())
             if token:
