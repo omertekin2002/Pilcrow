@@ -969,6 +969,15 @@ each item of a numbered list level with `1.` (continuation lines indented under
 its text). Run `pilcrow export` and commit the refreshed companions. Metadata is
 unchanged, and documents with only bulleted lists, or without lists, are
 unaffected.
+
+Upgrading from a version that recorded `HYPERLINK` fields only as field
+fingerprints: documents with a `HYPERLINK` field (Insert ▸ Field, pasted links,
+mail-merge templates, converted documents, and the entries of a table of contents
+with links) report stale companions once, because their metadata now lists each
+one under `hyperlinks` with its label and destination, as for other links, so
+`pilcrow review` shows where a changed field link now points. Run
+`pilcrow export` and commit the refreshed companions. Prose and field metadata
+are unchanged, and documents without `HYPERLINK` fields are unaffected.
 Run the generated-fixture suite:
 
 ```sh

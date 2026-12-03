@@ -144,6 +144,9 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
                      **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
+# HYPERLINK field switches that take an argument: \l anchor, \o tooltip, \t target frame, and
+# the general \* format switch (with \@ and \# for completeness).
+HYPERLINK_ARGUMENT_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*", "\\@", "\\#"})
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
 # The merge prefixes a flat table row puts before a merged cell's text (see row_line).
@@ -284,6 +287,39 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
             return ""
         return None if locked or any(re.fullmatch(r"\\r[0-9]*", switch) for switch in switches) else "[SEQ]"
     return f"[{command}]" if command in VOLATILE_FIELDS else None
+
+
+def field_argument(word: str) -> str:
+    """A field instruction word as an argument: a quoted one without its quotes, with \\" and
+    \\\\ unescaped; an unquoted one as written."""
+    quoted = re.fullmatch(r'"((?:[^"\\]|\\.)*)"?', word)
+    return word if quoted is None else re.sub(r'\\(["\\])', r"\1", quoted[1])
+
+
+def hyperlink_target(instruction: str) -> str | None:
+    """A HYPERLINK field's destination, recorded like a w:hyperlink's, else None for other fields.
+
+    The first argument that is not a switch is the URL or path; a \\l "anchor" switch adds
+    "#anchor". Other switches (\\o tooltip and \\t frame, with their arguments; \\m, \\n, \\h) and
+    format switches (\\*) are ignored. With neither a URL nor an anchor the target is "".
+    """
+    words = FIELD_WORD.findall(instruction)
+    if not words or words[0].upper() != "HYPERLINK":
+        return None
+    url = anchor = None
+    index = 1
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word.startswith("\\"):
+            switch = word.casefold()
+            if switch in HYPERLINK_ARGUMENT_SWITCHES and index < len(words) and not words[index].startswith("\\"):
+                if switch == "\\l" and anchor is None:
+                    anchor = field_argument(words[index])
+                index += 1
+        elif url is None:
+            url = field_argument(word)
+    return (url or "") + (f"#{anchor}" if anchor else "")
 
 
 def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
@@ -722,6 +758,8 @@ class OpenField:
     # Locked against updates (w:fldLock on its begin), so a SEQ, STYLEREF, LISTNUM or
     # AUTONUM field keeps its saved result.
     locked: bool = False
+    # Where its result starts in the story text, once its separate is read.
+    result: int | None = None
 
 
 class DocumentError(ValueError):
@@ -1491,6 +1529,7 @@ class Reader:
             elif kind == "separate" and self.field_stack:
                 field = self.field_stack[-1]
                 field.code = False
+                field.result = len(self.story)
                 if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     # The token stands for the result, which is hidden up to the field's end.
                     state = self.volatile(token)
@@ -1506,19 +1545,24 @@ class Reader:
                 self.record_field(node.text or "")
             return ""
         if tag == w("fldSimple"):
-            self.record_field(attr(node, "instr"))
+            instruction = attr(node, "instr")
+            self.record_field(instruction)
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
-            token = volatile_token(attr(node, "instr"), on_off(attr(node, "fldLock")))
+            token = volatile_token(instruction, on_off(attr(node, "fldLock")))
             if self.in_field_code() or token is not None:
                 shown = "" if token is None or self.in_field_code() else self.volatile(token)
                 volatile = int(token is not None)
                 self.hidden_simple += 1
                 self.volatile_simple += volatile
                 try:
-                    return shown + "".join(self.inline(child) for child in node)
+                    value = shown + "".join(self.inline(child) for child in node)
                 finally:
                     self.hidden_simple -= 1
                     self.volatile_simple -= volatile
+            else:
+                value = "".join(self.inline(child) for child in node)
+            self.record_field_link(instruction, value)
+            return value
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
         if tag in EQUATIONS:
@@ -1629,7 +1673,17 @@ class Reader:
 
     def close_field(self) -> None:
         field = self.field_stack.pop()
-        self.record_field("".join(field.instruction), field.form)
+        instruction = "".join(field.instruction)
+        self.record_field(instruction, field.form)
+        # The result as prose shows it: the story text since its separate; nothing when hidden.
+        shown = "" if field.result is None or field.hidden else "".join(self.story[field.result:])
+        self.record_field_link(instruction, shown)
+
+    def record_field_link(self, instruction: str, shown: str) -> None:
+        """Record a HYPERLINK field, where it ends, as a link like a w:hyperlink: its result as
+        prose shows it, and its destination from its instruction."""
+        if (target := hyperlink_target(instruction)) is not None:
+            self.links.append({"text": normalize(plain(shown)), "target": target, "part": self.part})
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
