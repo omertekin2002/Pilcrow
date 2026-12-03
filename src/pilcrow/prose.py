@@ -1,6 +1,7 @@
 """Deliberately small sentence segmentation, not an NLP model.
 
-English-oriented, plus Chinese and Japanese terminators, `…` and French guillemets.
+English-oriented, plus Chinese and Japanese terminators, `…`, French guillemets, and the
+full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text.
 """
 
 import re
@@ -21,19 +22,25 @@ NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]"
 # A French closing guillemet: one not attached to the word after it, so a German-style
 # opening "»Komm" is left alone. It closes the sentence before it even after a space.
 CLOSING_GUILLEMET = r"[»›](?!\w)"
+# Terminators that end a sentence only where whitespace follows, like ".": the danda "।" and
+# double danda "॥" of Devanagari, Bengali and other Indic scripts, the Arabic question mark "؟",
+# the Urdu full stop "۔", the Armenian full stop "։", the Ethiopic full stop "።" and question
+# mark "፧", the Myanmar section mark "။" and the Khmer khan "។". The Greek question mark (";"
+# after NFC) and the Tibetan shad, which also separates phrases, are left out.
+LATIN_STOPS = ".!?…\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
 # A full-width terminator; a full-width full stop before a digit is a decimal point ("３．５").
 FULL_WIDTH_STOP = r"(?:[。！？]|．(?!\d))"
-ANY_STOP = r"(?:[.!?…。！？]|．(?!\d))"
+ANY_STOP = rf"(?:[{LATIN_STOPS}。！？]|．(?!\d))"
 FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
-# Split after terminal punctuation followed by whitespace. Keep closing quotes, reference
-# brackets and closing guillemets with the sentence. Decimal points have no following space.
+# Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
+# reference brackets and closing guillemets with the sentence. Decimal points have no following space.
 # Chinese and Japanese terminators need no whitespace after them; when closers follow, the
 # sentence ends after the closers, and only where whitespace follows them. A run that mixes
 # the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
 # starts only at the first terminator of a run, so a long run is scanned once, not once per character.
 BOUNDARY = re.compile(
-    rf'''(?P<latin>(?<![.!?…。！？．])[.!?…]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
-    rf"|(?<![.!?…。！？．])[.!?…]*{FULL_WIDTH_STOP}{ANY_STOP}*"
+    rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf"|(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]*{FULL_WIDTH_STOP}{ANY_STOP}*"
     rf"(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP})\s*)")
 # One character of the token a full stop ends; a boundary ends in whitespace or a
 # full-width terminator or closer, so a token never reaches back past the previous boundary.
@@ -68,7 +75,7 @@ def abbreviation_candidate(line: str, stop: int) -> str:
 
 
 def latin_continues(line: str, stop: int, end: int) -> bool:
-    """Whether the sentence goes on past ``.``, ``!``, ``?`` or ``…`` at ``stop``, whose boundary ends at ``end``.
+    """Whether the sentence goes on past a run of ``LATIN_STOPS`` at ``stop``, whose boundary ends at ``end``.
 
     A Latin boundary ends in whitespace, so ``end`` is the next word's first character.
     """
