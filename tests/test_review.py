@@ -2075,20 +2075,23 @@ class WordMarksTests(unittest.TestCase):
 
     def test_tokens_without_chinese_or_japanese_are_unchanged(self) -> None:
         """Text with no Han or kana gives exactly the tokens of the rule before issue #126."""
-        from pilcrow.review import tokens
+        from pilcrow.review import WORD_MARKS, tokens
         before = re.compile(r"\w+|\s+|[^\w\s]")
         self.assertEqual(tokens("東京2026年"), ["東", "京", "2026", "年"])
         self.assertEqual(tokens("𠮷野家・ｶﾀｶﾅ"), ["𠮷", "野", "家", "・", "ｶ", "ﾀ", "ｶ", "ﾅ"])
         cjk = re.compile("[\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
                          "\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
+        marks = re.compile(f"[{WORD_MARKS}]")
         alphabet = ("abcXYZ_09éßÄ \t\n.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي हिन्दी ไทย 한국어"
                     "\u0301\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
         rng = random.Random(126)
         for _ in range(3000):
-            # Mostly from the alphabet, sometimes any code point outside the CJK ranges.
+            # Mostly from the alphabet, sometimes any code point outside the CJK ranges; without
+            # the combining marks and joiners that issue #130 keeps inside their word.
             chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
                      for _ in range(rng.randrange(40))]
-            line = "".join(c for c in chars if not cjk.match(c) and not 0xD800 <= ord(c) <= 0xDFFF)
+            line = "".join(c for c in chars if not cjk.match(c) and not marks.match(c)
+                           and not 0xD800 <= ord(c) <= 0xDFFF)
             with self.subTest(line=line):
                 self.assertEqual(tokens(line), before.findall(line))
 
@@ -2122,6 +2125,108 @@ class WordMarksTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - start, 1)
         self.assertEqual(marked.count("[-"), 1)
         self.assertEqual(word_marks(old, new).count("{+"), 1)
+
+    def test_marks_and_joiners_stay_in_their_word(self) -> None:
+        """Issue #130: vowel signs, diacritics and joiners belong to their word, so an edit marks whole words."""
+        cases = {
+            ("हिन्दी भाषा", "हिंदी भाषा"): "[-हिन्दी-]{+हिंदी+} भाषा",
+            ("मेरी किताब यहाँ है।", "मेरी किताबें यहाँ है।"): "मेरी [-किताब-]{+किताबें+} यहाँ है।",
+            ("কলকাতা শহর", "কোলকাতা শহর"): "[-কলকাতা-]{+কোলকাতা+} শহর",
+            ("كَتَبَ الولد", "كُتِبَ الولد"): "[-كَتَبَ-]{+كُتِبَ+} الولد",
+            ("שָׁלוֹם עולם", "שְׁלוֹם עולם"): "[-שָׁלוֹם-]{+שְׁלוֹם+} עולם",
+            # The zero-width non-joiner inside a Persian word does not split it.
+            ("می\u200cخواهم بروم", "می\u200cخواستم بروم"): "[-می\u200cخواهم-]{+می\u200cخواستم+} بروم",
+            # A decomposed é (e + U+0301) is one word with its accent; it still differs from "e".
+            ("cafe\u0301 noir", "cafe noir"): "[-cafe\u0301-]{+cafe+} noir",
+            # Thai, Lao, Khmer and Myanmar runs are one word up to the next space or punctuation mark.
+            ("ពិភពលោក ល្អ", "ពិភពលោក ល្អណាស់"): "ពិភពលោក [-ល្អ-]{+ល្អណាស់+}",
+            ("ภาษาไทย ดี", "ภาษาลาว ดี"): "[-ภาษาไทย-]{+ภาษาลาว+} ดี",
+            # A kana keeps its combining voiced sound mark, and is still its own token.
+            ("か\u3099き", "か\u309aき"): "[-か\u3099-]{+か\u309a+}き",
+        }
+        from pilcrow.review import WORD_MARKS
+        # A combining mark or joiner right after a bracket, or right before an opening one,
+        # would be a word split at a mark.
+        split = re.compile(rf"(?:\[-|\{{\+|-\]|\+\}})[{WORD_MARKS}]|[{WORD_MARKS}](?:\[-|\{{\+)")
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                marked = self.assert_round_trip(old, new)
+                self.assertEqual(marked, expected)
+                self.assertIsNone(split.search(marked), marked)
+
+    def test_word_tokens_with_marks(self) -> None:
+        from pilcrow.review import tokens
+        self.assertEqual(tokens("हिन्दी भाषा"), ["हिन्दी", " ", "भाषा"])
+        self.assertEqual(tokens("می\u200cخواهم"), ["می\u200cخواهم"])
+        self.assertEqual(tokens("東\U000e0100京か\u3099"), ["東\U000e0100", "京", "か\u3099"])
+        # A mark with no word character before it stays its own token, one per mark.
+        self.assertEqual(tokens("\u0301a"), ["\u0301", "a"])
+        self.assertEqual(tokens("x \u0301\u0302."), ["x", " ", "\u0301", "\u0302", "."])
+        self.assertEqual(tokens("(\u0901)"), ["(", "\u0901", ")"])
+        # A joiner between emoji is not inside a word.
+        self.assertEqual(tokens("👩\u200d💻 ok\u200d"), ["👩", "\u200d", "💻", " ", "ok\u200d"])
+        # A word is one token for the cap, however many marks it has.
+        self.assertEqual(len(tokens("किताबें")), 1)
+
+    def test_round_trip_with_marks(self) -> None:
+        """word_marks round-trips text mixing marks, joiners, CJK, Latin, digits, spaces and punctuation."""
+        pieces = ["\u0301", "\u0308", "\u093f", "\u094d", "\u0902", "\u064e", "\u05b8", "\u17d2", "\u0e34",
+                  "\u3099", "\u20dd", "\ufe0f", "\U000e0100", "\u200c", "\u200d",
+                  "a", "e", "cat", "क", "त", "ब", "हिन्दी", "ك", "ש", "ល", "ไทย", "東", "か", "42", "_",
+                  " ", "  ", "\t", ",", ".", "।", "-", "+", "[", "{", "(", "👩"]
+        rng = random.Random(130)
+        for _ in range(3000):
+            old = "".join(rng.choice(pieces) for _ in range(rng.randrange(14)))
+            new = list(old)
+            for _ in range(rng.randrange(4)):
+                at = rng.randrange(len(new) + 1)
+                new[at:at + rng.randrange(3)] = rng.choice(pieces)
+            new_line = "".join(new)
+            if any(mark in line for line in (old, new_line) for mark in ("[-", "-]", "{+", "+}")):
+                continue  # never paired, so never marked
+            with self.subTest(old=old, new=new_line):
+                self.assert_round_trip(old, new_line)
+
+    def test_tokens_without_marks_are_unchanged(self) -> None:
+        """Text without a combining mark or joiner gives exactly the tokens of the rule before issue #130."""
+        from pilcrow.review import CJK, WORD_MARKS, tokens
+        before = re.compile(rf"[{CJK}]|[^\W{CJK}]+|\s+|[^\w\s]")
+        marks = re.compile(f"[{WORD_MARKS}]")
+        alphabet = ("abcXYZ_09éßÄ \t.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي ไทย 한국어"
+                    "東京日本語です。カタカナｶﾀｶﾅ々〆〇𠮷\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
+        rng = random.Random(1300)
+        for _ in range(3000):
+            chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
+                     for _ in range(rng.randrange(40))]
+            line = "".join(c for c in chars if not marks.match(c) and not 0xD800 <= ord(c) <= 0xDFFF)
+            with self.subTest(line=line):
+                self.assertEqual(tokens(line), before.findall(line))
+
+    def test_mark_table_matches_this_python(self) -> None:
+        """The fixed mark table has every combining mark this Python knows, and nothing else it has assigned.
+
+        On Python 3.10 (Unicode 13) this checks every Unicode 13 mark; on a Python newer than the
+        table's Unicode version, new marks are reported by a skip that asks to regenerate the table.
+        """
+        import unicodedata
+
+        from pilcrow.marks import COMBINING_MARKS, UNICODE_VERSION
+        table = re.compile(f"[{COMBINING_MARKS}]")
+        missing, wrong = [], []
+        for code in range(sys.maxunicode + 1):
+            char = chr(code)
+            category = unicodedata.category(char)
+            if category in ("Mn", "Mc", "Me"):
+                if not table.match(char):
+                    missing.append(f"U+{code:04X}")
+            elif table.match(char) and category != "Cn":
+                wrong.append(f"U+{code:04X} {category}")
+        self.assertEqual(wrong, [])
+        here, fixed = (tuple(map(int, v.split("."))) for v in (unicodedata.unidata_version, UNICODE_VERSION))
+        if missing and here > fixed:
+            self.skipTest(f"Unicode {unicodedata.unidata_version} adds {len(missing)} combining marks; "
+                          "regenerate src/pilcrow/marks.py with scripts/make_mark_table.py")
+        self.assertEqual(missing, [])
 
     def test_pairing_rules(self) -> None:
         from pilcrow.review import (

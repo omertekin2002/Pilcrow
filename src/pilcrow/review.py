@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .extract import Extraction
+from .marks import COMBINING_MARKS
 from .prose import PARAGRAPH_NUMBER
 
 MAX_DIFF_LINES = 2000
@@ -73,10 +74,16 @@ CJK = (
     "\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
     "\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
 )
-# Single Chinese and Japanese characters, runs of other word characters, runs of whitespace,
-# and single other characters: joined, they are the line. Text without a CJK character gives
-# the same tokens as r"\w+|\s+|[^\w\s]".
-TOKEN = re.compile(rf"[{CJK}]|[^\W{CJK}]+|\s+|[^\w\s]")
+# Characters that belong to the word before them but are not word characters to Python's \w:
+# combining marks (vowel signs, viramas, diacritics, Arabic and Hebrew points, variation
+# selectors) and the zero-width non-joiner and joiner, so हिंदी, كُتِبَ, می‌خواهم and a decomposed
+# café are each one word. A fixed table, not unicodedata, so every Python gives the same tokens.
+WORD_MARKS = COMBINING_MARKS + "\u200c\u200d"
+# Single Chinese and Japanese characters, runs of other word characters, each with the marks
+# after it, runs of whitespace, and single other characters (a mark with no word character
+# before it among them): joined, they are the line. Text without a CJK character, combining
+# mark or joiner gives the same tokens as r"\w+|\s+|[^\w\s]".
+TOKEN = re.compile(rf"[{CJK}][{WORD_MARKS}]*|[^\W{CJK}](?:[^\W{CJK}]|[{WORD_MARKS}])*|\s+|[^\w\s]")
 
 
 def tokens(line: str) -> list[str]:
