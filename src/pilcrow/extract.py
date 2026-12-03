@@ -746,8 +746,9 @@ class Reader:
         self.lists: dict[str, dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
         self.list_runs: list[dict[str, Any]] = []
-        # List items rendered so far, so a table cell holding one keeps its row in block form.
-        self.list_items = 0
+        # List items and explicit line breaks rendered so far, so a table cell holding one keeps
+        # its row in block form even if normalization drops the break.
+        self.block_items = 0
         # Image references in traversal order, and hashed part (media, or the part a chart,
         # diagram, embedded object or imported chunk points to) -> (sha256, size).
         self.images: list[dict[str, Any]] = []
@@ -1417,7 +1418,7 @@ class Reader:
     def hidden_text_box(self, box: Element) -> None:
         """Read a text box inside a hidden field, which shows nothing, for its metadata: its
         fields, images and objects are recorded as in any text box."""
-        outer = self.story, self.open_ranges, self.ruby_closes
+        outer = self.story, self.open_ranges, self.ruby_closes, self.block_items
         base = len(self.field_stack)
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
         try:
@@ -1425,7 +1426,7 @@ class Reader:
             self.close_open_ranges()
             self.close_fields_from(base)
         finally:
-            self.story, self.open_ranges, self.ruby_closes = outer
+            self.story, self.open_ranges, self.ruby_closes, self.block_items = outer
 
     def inline(self, node: Element) -> str:
         tag = node.tag
@@ -1711,6 +1712,8 @@ class Reader:
         return "\n\n".join(part for part in (own, *(self.anchored_block(box) for box in boxes)) if part)
 
     def paragraph_text(self, node: Element, text: str) -> str:
+        if "\n" in text:
+            self.block_items += 1
         lines = math_sentences(text)
         if not lines:
             return ""
@@ -1736,7 +1739,7 @@ class Reader:
                 ilvl = num.find("w:ilvl", NS)
                 depth = attr(ilvl, "val", "0") if ilvl is not None else "0"
                 indent = "  " * min(20, int(depth)) if depth.isdigit() else ""
-                self.list_items += 1
+                self.block_items += 1
                 # The marker shows only the kind of list, never a counter, so inserting an item
                 # changes no other line.
                 marker = "1. " if recorded is not None and numbered(recorded) else "- "
@@ -1942,12 +1945,12 @@ class Reader:
             for cell in self.table_items(row, "tc"):
                 span = cell.find("w:tcPr/w:gridSpan", NS)
                 merge = cell.find("w:tcPr/w:vMerge", NS)
-                items = self.list_items
+                items = self.block_items
                 text = self.blocks(cell) or "(empty)"
                 values = (None if span is None else attr(span, "val"),
                           None if merge is None else attr(merge, "val", "continue"))
                 # A \x00 placeholder stands for a note block, which is never inline.
-                flat = (flat and self.list_items == items and "\n" not in text and "\x00" not in text
+                flat = (flat and self.block_items == items and "\n" not in text and "\x00" not in text
                         and all(value is None or value.isprintable() for value in values))
                 cells.append((*values, text))
             if flat and cells:

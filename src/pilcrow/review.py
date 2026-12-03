@@ -149,10 +149,39 @@ def paired(olds: list[str], news: list[str], shown: int | None = None) -> list[s
 # A prose line that starts with a typed paragraph number, after any indentation and list or
 # heading marker: "12. The Customer pays.", "  - 2.3. Scope", "1. 4. Notice", "# IV. Results".
 NUMBERED_LINE = re.compile(r"(\s*(?:-\s|1\.\s|#+\s)?)" + PARAGRAPH_NUMBER.pattern)
+# A flat table row cell's leading merge prefixes and optional heading marker, then a typed number.
+ROW_NUMBERED = re.compile(
+    r"((?:\[span=(?:[^\\\]]|\\.)*\] )?(?:\[vertical-merge=(?:[^\\\]]|\\.)*\] )?(?:#+\s)?)"
+    + PARAGRAPH_NUMBER.pattern
+)
+
+
+def row_number_key(line: str) -> str:
+    """``line`` (a flat table row) with each cell's leading typed paragraph number replaced by NUL."""
+    cells: list[str] = []
+    start = index = 2
+    end = len(line) - 2
+    while index < end:
+        if line[index] == "\\":
+            if index + 1 >= end:
+                return line
+            index += 2
+        elif index + 3 <= end and line.startswith(" | ", index):
+            cells.append(line[start:index])
+            start = index = index + 3
+        elif line[index] == "|":
+            return line
+        else:
+            index += 1
+    cells.append(line[start:end])
+    keyed = [cell if (m := ROW_NUMBERED.match(cell)) is None else f"{m[1]}\0{cell[m.end():]}" for cell in cells]
+    return "| " + " | ".join(keyed) + " |"
 
 
 def number_key(line: str) -> str:
     """``line`` with its typed paragraph number replaced by NUL, which prose never contains."""
+    if len(line) >= 4 and line.startswith("| ") and line.endswith(" |"):
+        return row_number_key(line)
     match = NUMBERED_LINE.match(line)
     return line if match is None else f"{match[1]}\0{line[match.end():]}"
 
@@ -160,34 +189,42 @@ def number_key(line: str) -> str:
 # A gap with no line unique to both sides is aligned by difflib when it has at most this many
 # line pairs: difflib's time grows faster than the pairs, so larger gaps use shortest_edit.
 MAX_DIFFLIB_PAIRS = 40_000
-# shortest_edit gives up past about this many steps (gap lines times edits); the gap is then
-# aligned with difflib's popular-line heuristic (autojunk), which can miss matches, when it has
-# at most MAX_JUNK_PAIRS line pairs, and is otherwise shown as replaced, so the time stays bounded.
+# shortest_edit gives up past MAX_EDITS edits or MAX_EDIT_STEPS actual diagonal and match steps;
+# the gap is then aligned with difflib's popular-line heuristic (autojunk), which can miss matches,
+# when it has at most MAX_JUNK_PAIRS line pairs, and is otherwise shown as replaced, so time stays bounded.
 MAX_EDIT_STEPS = 2_000_000
 MAX_EDITS = 1000
 MAX_JUNK_PAIRS = 1_000_000
 
 
-def shortest_edit(a: Sequence[str], b: Sequence[str], limit: int) -> list[tuple[int, int, int]] | None:
+def shortest_edit(a: Sequence[str], b: Sequence[str], limit: int,
+                  max_steps: int | None = None) -> list[tuple[int, int, int]] | None:
     """The (i, j, size) matching blocks of a shortest edit script turning ``a`` into ``b``
-    (Myers' O((N+M)D) algorithm), or None when that script needs more than ``limit`` edits.
+    (Myers' O((N+M)D) algorithm), or None when that script needs more than ``limit`` edits
+    or ``max_steps`` diagonal and match steps.
     """
     n, m = len(a), len(b)
+    limit = min(limit, n + m)
     offset = limit + 1
     # x[k + offset] is the furthest a-position reached on diagonal k = x - y; rounds[d] keeps
     # the reach of diagonals -d..d after d edits, to walk the path back.
     x_on = [0] * (2 * limit + 3)
     rounds: list[list[int]] = []
+    steps = 0
     for d in range(limit + 1):
         for k in range(-d, d + 1, 2):
-            if k == -d or (k != d and x_on[offset + k - 1] < x_on[offset + k + 1]):
-                x = x_on[offset + k + 1]
-            else:
-                x = x_on[offset + k - 1] + 1
+            idx = offset + k
+            down = x_on[idx + 1]
+            x = down if k == -d or (k != d and x_on[idx - 1] < down) else x_on[idx - 1] + 1
+            start = x
             y = x - k
             while x < n and y < m and a[x] == b[y]:
-                x, y = x + 1, y + 1
-            x_on[offset + k] = x
+                x += 1
+                y += 1
+            steps += 1 + (x - start)
+            if max_steps is not None and steps > max_steps:
+                return None
+            x_on[idx] = x
             if x >= n and y >= m:
                 rounds.append(x_on[offset - d:offset + d + 1])
                 return walked_back(rounds, n, m)
@@ -249,7 +286,7 @@ def gap_alignment(a: Sequence[str], b: Sequence[str]) -> Sequence[tuple[int, int
     pairs = len(a) * len(b)
     if pairs <= MAX_DIFFLIB_PAIRS:
         return difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
-    edits = shortest_edit(a, b, min(MAX_EDITS, MAX_EDIT_STEPS // (len(a) + len(b))))
+    edits = shortest_edit(a, b, MAX_EDITS, MAX_EDIT_STEPS)
     if edits is not None:
         return edits
     if pairs <= MAX_JUNK_PAIRS:

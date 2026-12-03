@@ -158,6 +158,15 @@ class BlockRowTests(unittest.TestCase):
 
     def test_an_explicit_line_break(self) -> None:
         self.assert_block(f"<w:p>{run('One')}<w:r><w:br/></w:r>{run('two')}</w:p>", "One\ntwo")
+        # Trailing breaks and breaks inside headings still keep the row in block layout.
+        self.assert_block(f"<w:p>{run('One')}<w:r><w:br/></w:r></w:p>", "One")
+        self.assert_block(
+            f'<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr>{run("One")}<w:r><w:br/></w:r>{run("two")}</w:p>',
+            "## One two",
+        )
+        # A break inside a tracked deletion is not visible and leaves the row flat.
+        deleted_break = f'<w:p>{run("One")}<w:del w:id="1" w:author="Rev"><w:r><w:br/></w:r></w:del></w:p>'
+        self.assertEqual(prose_of(table(row(cell(deleted_break), "x"))), "[Table]\n\n| One | x |\n\n[/Table]\n")
 
     def test_a_list_item(self) -> None:
         parts = {"word/numbering.xml": numbering(abstract_num("0", level()), num("1", "0"))}

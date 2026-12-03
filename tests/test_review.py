@@ -2133,6 +2133,29 @@ class WordMarksTests(unittest.TestCase):
         # The plain diff is difflib's, unchanged by #107.
         self.assertEqual(prose_diff(old, new)[3:8], [" 1. Scope.", " ", "-2. Term.", "+2. Payment.", " "])
 
+    def test_renumbered_flat_table_rows_pair_with_their_own_text(self) -> None:
+        from pilcrow.review import number_key, prose_diff
+        old = "\n".join([
+            "[Table]", "", "| 1. Scope. |", "| 2. Term. |", "| 3. Notices. |",
+            "| [span=2] 4. A \\| 9. B | Owner |", "| [vertical-merge=restart] # V. Annex |", "", "[/Table]",
+        ])
+        new = "\n".join([
+            "[Table]", "", "| 1. Intro. |", "| 2. Scope. |", "| 3. Term. |", "| 4. Notices. |",
+            "| [span=2] 5. A \\| 9. B | Owner |", "| [vertical-merge=restart] # VI. Annex |", "", "[/Table]",
+        ])
+        self.assertEqual(prose_diff(old, new, marks=True)[3:], [
+            " [Table]", " ", "+| 1. Intro. |",
+            "~ | [-1-]{+2+}. Scope. |", "~ | [-2-]{+3+}. Term. |", "~ | [-3-]{+4+}. Notices. |",
+            "~ | [span=2] [-4-]{+5+}. A \\| 9. B | Owner |",
+            "~ | [vertical-merge=restart] # [-V-]{+VI+}. Annex |", " ", " [/Table]",
+        ])
+        # Escaped delimiters, escaped backslashes, and merge prefixes stay distinct.
+        self.assertEqual(number_key("| 1. A \\| 2. B |"), "| \0A \\| 2. B |")
+        self.assertEqual(number_key("| 1. A \\\\ | 2. B |"), "| \0A \\\\ | \0B |")
+        self.assertEqual(number_key("| [span=2] 1. Scope. |"), "| [span=2] \0Scope. |")
+        self.assertEqual(number_key("| \\[span=2] 1. Scope. |"), "| \\[span=2] 1. Scope. |")
+        self.assertNotEqual(number_key("| [span=2] 1. Scope. |"), number_key("| 1. Scope. |"))
+
 
 class ProseAlignmentTests(unittest.TestCase):
     """Issue #115: the prose diff aligns on lines unique to both sides (patience diff)."""
@@ -2208,6 +2231,31 @@ class ProseAlignmentTests(unittest.TestCase):
             self.assertEqual(rebuilt, new)
             prose_diff("\n".join(old), "\n".join(new), marks=True)
         self.assertLess(time.perf_counter() - started, 5)
+
+    def test_sparse_edits_in_a_large_repeated_table_do_not_collapse(self) -> None:
+        from pilcrow.review import prose_diff, shortest_edit
+        old = [f"| Answer {k % 5} |" for k in range(45_000)]
+        new = list(old)
+        edited = [k * 2000 + 10 for k in range(20)]
+        for index in edited:
+            new[index] = "| Changed |"
+        diff = prose_diff("\n".join(old), "\n".join(new))
+        self.assertFalse(diff[-1].startswith("…"), diff[-1])
+        self.assertEqual(
+            self.changed(diff),
+            [line for index in edited for line in (f"-{old[index]}", "+| Changed |")],
+        )
+        # Retaining the 1,000-edit cap aligns a 1,300-row table with 300 replacements (600 edits).
+        old_ends = [f"| Answer {k % 5} |" for k in range(1300)]
+        new_ends = list(old_ends)
+        for k in range(150):
+            new_ends[k] = f"| Top {k % 5} |"
+            new_ends[1150 + k] = f"| Bot {k % 5} |"
+        end_diff = prose_diff("\n".join(old_ends), "\n".join(new_ends))
+        self.assertFalse(end_diff[-1].startswith("…"), end_diff[-1])
+        self.assertEqual(sum(line.startswith("-") for line in end_diff[2:]), 300)
+        self.assertEqual(sum(line.startswith("+") for line in end_diff[2:]), 300)
+        self.assertIsNone(shortest_edit(["a"] * 100, ["b"] * 100, 200, max_steps=10))
 
     def test_plain_diff_keeps_the_unified_diff_format(self) -> None:
         """Without repeated lines both alignments agree, so the output is difflib.unified_diff's."""
