@@ -175,6 +175,8 @@ COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("co
 # joins the paragraph to the next one, an inserted mark starts a new paragraph.
 DELETED_MARKS = frozenset({w("del"), w("moveFrom")})
 INSERTED_MARKS = frozenset({w("ins"), w("moveTo")})
+# Drop cap frames (w:framePr/@w:dropCap) Word draws as the first letter of the next paragraph.
+DROP_CAPS = frozenset({"drop", "margin"})
 # Block-level markers with no text, which a paragraph joins over to the next paragraph.
 JOIN_TRANSPARENT = COMMENT_MARKERS | frozenset(map(w, (
     "bookmarkStart bookmarkEnd permStart permEnd proofErr "
@@ -605,9 +607,19 @@ def mark_revisions(paragraph: Element) -> list[Element]:
     return [] if marks is None else [mark for mark in marks if mark.tag in DELETED_MARKS | INSERTED_MARKS]
 
 
+def drop_cap(paragraph: Element) -> bool:
+    """Whether a paragraph is a drop cap: Word moves a paragraph's dropped first letter (or
+    word) into a frame paragraph of its own (w:pPr/w:framePr with w:dropCap ``drop`` or
+    ``margin``), which still reads as the start of the next paragraph. ``none`` and a frame
+    without w:dropCap are ordinary paragraphs."""
+    frame = paragraph.find("w:pPr/w:framePr", NS)
+    return frame is not None and attr(frame, "dropCap") in DROP_CAPS
+
+
 def joined_paragraph(children: list[Element], index: int) -> int | None:
     """Where Word's accepted view joins ``children[index]``: the index of the next paragraph in
-    the same container when this one is a paragraph whose mark is a tracked deletion, else None.
+    the same container when this one is a paragraph whose mark is a tracked deletion, or a drop
+    cap (see drop_cap), else None.
 
     Only markers without text (comment ranges, bookmarks, proofing marks) may sit between
     them; a section break (w:pPr/w:sectPr) or anything else (a table, a content control, a
@@ -616,7 +628,8 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     """
     if (children[index].tag != w("p")
             or children[index].find("w:pPr/w:sectPr", NS) is not None
-            or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index]))):
+            or not (drop_cap(children[index])
+                    or any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index])))):
         return None
     for following in range(index + 1, len(children)):
         tag = children[following].tag
@@ -1692,7 +1705,7 @@ class Reader:
         """One paragraph as Word's accepted view shows it.
 
         ``nodes`` is a w:p, or a chain of them whose marks but the last's are tracked
-        deletions (see joined_paragraph), with any markers between them. A chain reads as
+        deletions or drop caps (see joined_paragraph), with any markers between them. A chain reads as
         one paragraph: its text joined with nothing in between, as Word joins it, then the
         blocks each paragraph anchors, in order. The last paragraph keeps its mark, so its
         properties decide the heading or list rendering.
@@ -1858,7 +1871,7 @@ class Reader:
         index = 0
         while index < len(children):
             first, child = index, children[index]
-            # A paragraph whose mark is a tracked deletion runs on into the next one.
+            # A paragraph whose mark is a tracked deletion, or a drop cap, runs on into the next one.
             while (joined := joined_paragraph(children, index)) is not None:
                 index = joined
             index += 1
