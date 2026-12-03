@@ -191,7 +191,20 @@ Long texts are shortened to 80 characters for display.
   where whitespace follows them: `「こんにちは。」と言った。` is one line, while
   `「はい。」 次の文。` is two. A run of terminators that mixes these with `.`, `!`,
   `?`, or `…` (`本当？!`, `？…`) follows this rule as a whole.
-- After `.`, `!`, `?`, or `…` there is no break when the next word starts with a
+- These terminators end a sentence like `.`, only where whitespace follows: the
+  danda `।` and double danda `॥` (Devanagari, Bengali, Gurmukhi, Odia and other
+  Indic scripts), the Arabic question mark `؟`, the Urdu full stop `۔`, the
+  Armenian full stop `։`, the Ethiopic full stop `።` and question mark `፧`, the
+  Myanmar section mark `။`, and the Khmer khan `។`. So
+  `यह पहला वाक्य है। यह दूसरा वाक्य है।` is two lines, while `है।यह` stays one.
+  Closing quotes and brackets after them stay with the sentence
+  (`उसने कहा, “यह सही है।”`), and a run such as `?।` or `؟!` is one break. The
+  lowercase rule below applies after them too, which matters only for Armenian,
+  the one of these scripts with case. Thai and Lao have no sentence terminator,
+  and the Tibetan shad `།` (which also separates phrases) and the Greek question
+  mark `;` (the same character as a semicolon after Unicode normalization) do not
+  end a sentence.
+- After `.`, `!`, `?`, `…`, or a terminator above there is no break when the next word starts with a
   lowercase letter (`Ph.D. in`, `Acme Inc. was`, `Max. load`, `Absolutely... fine`,
   `Absolutely… fine`), which also covers unknown abbreviations. The trade-off: a
   sentence that really starts lowercase after them (for example one starting with
@@ -228,9 +241,10 @@ Long texts are shortened to 80 characters for display.
   typed paragraph number or an `AUTONUM` result at the start of a line report
   stale companions once. Run `pilcrow export` and commit the refreshed
   companions. Documents without one produce byte-identical companions.
-- Upgrading from a version without the `…`, guillemet, and Chinese and Japanese
-  rules: documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale
-  companions once, because their sentence lines can change. A table cell that now
+- Upgrading from a version without the `…`, guillemet, Chinese and Japanese, and
+  Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer rules: documents
+  containing `。`, `！`, `？`, `．`, `…`, `»`, `›`, `।`, `॥`, `؟`, `۔`, `։`, `።`,
+  `፧`, `။`, or `។` report stale companions once, because their sentence lines can change. A table cell that now
   holds two sentence lines also moves its row from the `| … |` line to the
   `[Row]`/`[Cell]` block. Run `pilcrow export` and commit the refreshed companions.
   Documents without these characters produce byte-identical companions.
@@ -249,7 +263,7 @@ Long texts are shortened to 80 characters for display.
   their runs as one word.
 - This is English-oriented, not universal sentence detection. The abbreviation
   rules know only English forms ending in `.`, so a non-English abbreviation
-  (`Nr. 5`, `рис. 5`) can split too soon. Unknown abbreviations
+  (`Nr. 5`, `рис. 5`, `डॉ. शर्मा`) can split too soon. Unknown abbreviations
   can still split too soon before a capitalized word or a number; an abbreviation
   at sentence end can suppress a valid split. Korean has no rules of its own beyond
   `.`, `!`, and `?`. Citation punctuation, initials, and unusual scientific
