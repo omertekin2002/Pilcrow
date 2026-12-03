@@ -23,6 +23,9 @@ LEGACY_ABBREVIATIONS = ABBREVIATIONS - {"cf", "viz"}
 LEGACY_BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
 # Issue #122: the characters whose rules it adds. Text without them splits as before.
 NEW_IN_122 = frozenset("。！？．…»›")
+# Issue #128: Indic dandas, the Arabic question mark, the Urdu full stop, and the Armenian, Ethiopic,
+# Myanmar and Khmer terminators. They end a sentence only where whitespace follows, like ".".
+NEW_IN_128 = frozenset("\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4")
 
 
 def legacy_sentences(text: str) -> list[str]:
@@ -76,7 +79,8 @@ def is_paragraph_number(prefix: str) -> bool:
     return prefix[:-1] in ROMAN_LABELS
 
 
-LATIN_STOPS = ".!?…"
+LATIN_STOPS_122 = ".!?…"
+LATIN_STOPS = LATIN_STOPS_122 + "".join(sorted(NEW_IN_128))
 LATIN_CLOSERS = "”’\"')]»›"
 FULL_WIDTH_CLOSERS = "」』）】〉》”’\"')]»›"
 
@@ -99,25 +103,25 @@ def skip_space(line: str, index: int) -> int:
     return index
 
 
-def any_stop(line: str, index: int) -> bool:
-    return line[index] in LATIN_STOPS or full_width_stop(line, index)
-
-
-def naive_boundaries(line: str) -> list[tuple[int, int, bool]]:
+def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS) -> list[tuple[int, int, bool]]:
     """Issue #122's boundaries as (start, end, latin), found one character at a time.
 
     A run of terminators with any Chinese or Japanese one in it follows their rule as a whole.
+    ``latin_stops`` end a sentence only where whitespace follows; issue #128 added to them.
     """
+    def any_stop(index: int) -> bool:
+        return line[index] in latin_stops or full_width_stop(line, index)
+
     found = []
     index = 0
     while index < len(line):
-        if not any_stop(line, index):
+        if not any_stop(index):
             index += 1
             continue
         after = index
-        while after < len(line) and any_stop(line, after):
+        while after < len(line) and any_stop(after):
             after += 1
-        if all(line[char] in LATIN_STOPS for char in range(index, after)):
+        if all(line[char] in latin_stops for char in range(index, after)):
             while True:
                 if after < len(line) and line[after] in LATIN_CLOSERS:
                     after += 1
@@ -143,19 +147,21 @@ def naive_boundaries(line: str) -> list[tuple[int, int, bool]]:
     return found
 
 
-def reference_sentences(text: str, *, paragraph_numbers: bool = True, issue_122: bool = True) -> list[str]:
-    """``legacy_sentences`` plus the rules of issues #54, #107 and #122, written naively as an oracle.
+def reference_sentences(text: str, *, paragraph_numbers: bool = True, issue_122: bool = True,
+                        issue_128: bool = True) -> list[str]:
+    """``legacy_sentences`` plus the rules of issues #54, #107, #122 and #128, written naively as an oracle.
 
     Each rule is a regex over the whole line before or after the boundary, or a scan one
     character at a time, not the regex ``sentences`` uses, so the two implementations stay
     independent. Without ``paragraph_numbers`` it is the algorithm before issue #107; without
-    ``issue_122`` it splits only where ``LEGACY_BOUNDARY`` does, as before issue #122.
+    ``issue_122`` it splits only where ``LEGACY_BOUNDARY`` does, as before issue #122; without
+    ``issue_128`` the terminators in ``NEW_IN_128`` do not end a sentence, as before issue #128.
     """
     result = []
     for line in text.split("\n"):
         line = normalize(line)
         start = 0
-        boundaries = (naive_boundaries(line) if issue_122
+        boundaries = (naive_boundaries(line, LATIN_STOPS if issue_128 else LATIN_STOPS_122) if issue_122
                       else [(match.start(), match.end(), True) for match in LEGACY_BOUNDARY.finditer(line)])
         for begin, end, latin in boundaries:
             prefix = line[:begin + 1]
@@ -249,6 +255,30 @@ CHANGED_BY_122 = {
     "See etc.。 Next.": ["See etc.。", "Next."],
 }
 
+# Issue #128: Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators end a
+# sentence where whitespace follows. Each of these was split differently before (see
+# test_changed_by_128_was_split_differently_before).
+CHANGED_BY_128 = {
+    "यह पहला वाक्य है। यह दूसरा वाक्य है। क्या यह तीसरा है?": [
+        "यह पहला वाक्य है।", "यह दूसरा वाक्य है।", "क्या यह तीसरा है?"],
+    "He said: যা হবে। Then.": ["He said: যা হবে।", "Then."],
+    "هذه الجملة الأولى. هل هذه الثانية؟ نعم هي كذلك.": [
+        "هذه الجملة الأولى.", "هل هذه الثانية؟", "نعم هي كذلك."],
+    "یہ پہلا جملہ ہے۔ یہ دوسرا جملہ ہے۔": ["یہ پہلا جملہ ہے۔", "یہ دوسرا جملہ ہے۔"],
+    "Սա առաջին նախադասությունն է։ Սա երկրորդն է։": ["Սա առաջին նախադասությունն է։", "Սա երկրորդն է։"],
+    "ይህ የመጀመሪያው ዓረፍተ ነገር ነው። ይህ ሁለተኛው ነው።": ["ይህ የመጀመሪያው ዓረፍተ ነገር ነው።", "ይህ ሁለተኛው ነው።"],
+    "ዝናብ ይዘንባል፧ አዎ።": ["ዝናብ ይዘንባል፧", "አዎ።"],
+    "ဒါက ပထမ ဝါကျ ဖြစ်တယ်။ ဒါက ဒုတိယ ဖြစ်တယ်။": ["ဒါက ပထမ ဝါကျ ဖြစ်တယ်။", "ဒါက ဒုတိယ ဖြစ်တယ်။"],
+    "ខ្ញុំទៅផ្សារ។ គាត់នៅផ្ទះ។": ["ខ្ញុំទៅផ្សារ។", "គាត់នៅផ្ទះ។"],
+    "उसने कहा, “यह सही है।” फिर वह चला गया।": ["उसने कहा, “यह सही है।”", "फिर वह चला गया।"],
+    "रामः वनं गच्छति॥ सीता अपि॥": ["रामः वनं गच्छति॥", "सीता अपि॥"],
+    # A run of terminators is one boundary, mixed with Latin ones or not.
+    "क्या?। अगला।": ["क्या?।", "अगला।"],
+    "समाप्त।। अगला।": ["समाप्त।।", "अगला।"],
+    "هل هذا صحيح!؟ نعم.": ["هل هذا صحيح!؟", "نعم."],
+    "(देखें।) आगे।": ["(देखें।)", "आगे।"],
+}
+
 # Exact output, including the splits issue #54 keeps.
 EXPECTED = {
     "Acme Inc. She left.": ["Acme Inc.", "She left."],
@@ -310,6 +340,17 @@ EXPECTED = {
     "A. General": ["A. General"],
     "I. Scope": ["I. Scope"],
     **CHANGED_BY_122,
+    **CHANGED_BY_128,
+    # Issue #128: unchanged, though they hold its characters. No whitespace after the terminator,
+    # or the next word starts lowercase (Armenian has case), so the sentence goes on.
+    "है।यह": ["है।यह"],
+    "पहला।दूसरा। तीसरा": ["पहला।दूसरा।", "तीसरा"],
+    "Սա է։ սա էլ է։": ["Սա է։ սա էլ է։"],
+    "यह है। then more.": ["यह है। then more."],
+    # The "!" after "؟" already ended the sentence before issue #128.
+    "هل هذا صحيح؟! نعم.": ["هل هذا صحيح؟!", "نعم."],
+    # Mixed with a Chinese or Japanese terminator, the run follows their rule as a whole.
+    "है।。次": ["है।。", "次"],
     # Issue #122: unchanged, though they hold its characters.
     "「こんにちは。」と言った。": ["「こんにちは。」と言った。"],
     "\uff13\uff0e\uff15": ["\uff13\uff0e\uff15"],
@@ -408,10 +449,16 @@ PUNCTUATION_122 = [*PUNCTUATION, "。", "！", "？", "．", "。」", "！』",
                    "。。", "？！", "…", "…”", ". »", "! »", "!\u00a0»", "?\u202f›", ".»", "… »", "。 」",
                    ". » »", "。」」", "．\uff15", "？!", "？…", "!？", "…。", ".。」", "?！...", "。.5"]
 WHITESPACE_122 = [*WHITESPACE, "\u00a0", "\u202f", "", ""]
+# Issue #128: its terminators, alone, in runs, and mixed with Latin and full-width ones.
+FRAGMENTS_128 = [*FRAGMENTS_122, "हिंदी", "বাংলা", "عربي", "اردو", "Հայ", "հայ", "አማርኛ", "မြန်မာ", "ខ្មែរ",
+                 "डॉ", "१२"]
+PUNCTUATION_128 = [*PUNCTUATION_122, "।", "॥", "؟", "۔", "։", "።", "፧", "။", "។", "।।", "?।", "؟!",
+                   "؟.", ".।", "।”", "।)", "।。", "。।", "။”", "…።", "। »"]
 
 
-def random_text(rng: random.Random, *, issue_122: bool = False) -> str:
-    fragments, punctuation, whitespace = ((FRAGMENTS_122, PUNCTUATION_122, WHITESPACE_122) if issue_122
+def random_text(rng: random.Random, *, issue_122: bool = False, issue_128: bool = False) -> str:
+    fragments, punctuation, whitespace = ((FRAGMENTS_128, PUNCTUATION_128, WHITESPACE_122) if issue_128
+                                          else (FRAGMENTS_122, PUNCTUATION_122, WHITESPACE_122) if issue_122
                                           else (FRAGMENTS, PUNCTUATION, WHITESPACE))
     pieces = []
     for _ in range(rng.randrange(0, 40)):
@@ -495,11 +542,36 @@ class SentenceTests(unittest.TestCase):
         removed = dict.fromkeys(map(ord, NEW_IN_122))
         texts = [*CORPUS, *(random_text(rng) for _ in range(2000)),
                  *(random_text(rng, issue_122=True).translate(removed) for _ in range(5000))]
-        unaffected = [text for text in texts if not NEW_IN_122.intersection(text)]
+        unaffected = [text for text in texts if not (NEW_IN_122 | NEW_IN_128).intersection(text)]
         self.assertGreater(len(unaffected), 7000)
         for text in unaffected:
             with self.subTest(text=text):
                 self.assertEqual(sentences(text), reference_sentences(text, issue_122=False))
+
+    def test_matches_reference_on_seeded_random_text_with_128_characters(self) -> None:
+        rng = random.Random(20261205)
+        for case in range(5000):
+            text = random_text(rng, issue_128=True)
+            with self.subTest(case=case, text=text):
+                self.assertEqual(sentences(text), reference_sentences(text))
+
+    def test_changed_by_128_was_split_differently_before(self) -> None:
+        for text, expected in CHANGED_BY_128.items():
+            with self.subTest(text=text):
+                self.assertNotEqual(reference_sentences(text, issue_128=False), expected)
+
+    def test_text_without_128_characters_is_unchanged_by_128(self) -> None:
+        # Companions of documents without the terminators issue #128 adds stay byte-identical.
+        rng = random.Random(20261206)
+        # The extended alphabet without its new terminators still has Indic, Arabic, Armenian,
+        # Ethiopic, Myanmar and Khmer letters and every earlier terminator.
+        removed = dict.fromkeys(map(ord, NEW_IN_128))
+        texts = [*CORPUS, *(random_text(rng, issue_128=True).translate(removed) for _ in range(5000))]
+        unaffected = [text for text in texts if not NEW_IN_128.intersection(text)]
+        self.assertGreater(len(unaffected), 5000)
+        for text in unaffected:
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), reference_sentences(text, issue_128=False))
 
     def test_matches_reference_on_abbreviation_list(self) -> None:
         for abbreviation in sorted(ABBREVIATIONS):
@@ -538,7 +610,9 @@ class SentenceTests(unittest.TestCase):
         # a long run of terminators is scanned once, not once per character.
         count = 20_000
         text = "".join(f"这是第{n}句话，引用「好。」结束。" for n in range(count))
-        runs = ["。" * 200_000 + "」x", "." * 200_000 + "x", "！" * 200_000 + "）x", "…" * 200_000 + "»x"]
+        runs = ["。" * 200_000 + "」x", "." * 200_000 + "x", "！" * 200_000 + "）x", "…" * 200_000 + "»x",
+                # Issue #128: a long run of dandas, and of mixed Arabic and Latin terminators.
+                "।" * 200_000 + "x", "؟." * 100_000 + "x", "।" * 200_000 + "”x"]
         started = time.perf_counter()
         result = sentences(text)
         for run in runs:

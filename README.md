@@ -998,6 +998,15 @@ quotations ending in `»` now get their own lines (see
 Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
 and other documents are unaffected.
 
+Upgrading from a version that kept Hindi, Bengali, Arabic, Urdu, Armenian,
+Amharic, Burmese and Khmer paragraphs on one line: documents containing `।`, `॥`,
+`؟`, `۔`, `։`, `።`, `፧`, `။`, or `។` report stale companions once, because a
+sentence ending in one of these terminators before whitespace now gets its own
+line, so a one-word edit shows one changed sentence (see
+[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
+Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
+and other documents are unaffected.
+
 Run the generated-fixture suite:
 
 ```sh

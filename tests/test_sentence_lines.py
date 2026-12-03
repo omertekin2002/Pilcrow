@@ -1,4 +1,5 @@
-"""Chinese and Japanese sentences, ellipses and French quotes in exported prose (issue #122).
+"""Sentence lines in exported prose for Chinese and Japanese, ellipses and French quotes (issue #122),
+and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -42,6 +43,8 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
 
 OLD_JAPANESE = "日本語の最初の文です。真ん中の文は短いです。最後の文もあります。"
 NEW_JAPANESE = "日本語の最初の文です。真ん中の文は長いです。最後の文もあります。"
+OLD_HINDI = "यह पहला वाक्य है। बीच का वाक्य छोटा है। यह अंतिम वाक्य है।"
+NEW_HINDI = "यह पहला वाक्य है। बीच का वाक्य लंबा है। यह अंतिम वाक्य है।"
 
 
 def changed_lines(diff: str) -> list[str]:
@@ -94,6 +97,24 @@ class ReviewTests(unittest.TestCase):
         diff = self.run_tool("git", "diff", "--no-index", "--no-color", "--", str(old), str(new), code=1)
         self.assertEqual(changed_lines(diff), ["-真ん中の文は短いです。", "+真ん中の文は長いです。"])
 
+    def test_one_word_hindi_edit_is_one_changed_sentence(self) -> None:
+        """Issue #128: a sentence ends at the danda, so review shows only the middle sentence."""
+        make_docx(self.root / "old.docx", paragraph(OLD_HINDI))
+        make_docx(self.root / "new.docx", paragraph(NEW_HINDI))
+        report = self.pilcrow("review", "old.docx", "new.docx", code=1)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        self.assertEqual(changed_lines(prose), ["-बीच का वाक्य छोटा है।", "+बीच का वाक्य लंबा है।"])
+
+    def test_git_diff_of_the_exported_hindi_prose(self) -> None:
+        make_docx(self.root / "old.docx", paragraph(OLD_HINDI))
+        make_docx(self.root / "new.docx", paragraph(NEW_HINDI))
+        self.pilcrow("export", "old.docx", "new.docx")
+        old, new = (self.root / ".pilcrow" / f"{name}.docx.prose.md" for name in ("old", "new"))
+        self.assertEqual(old.read_text(encoding="utf-8"),
+                         "यह पहला वाक्य है।\nबीच का वाक्य छोटा है।\nयह अंतिम वाक्य है।\n")
+        diff = self.run_tool("git", "diff", "--no-index", "--no-color", "--", str(old), str(new), code=1)
+        self.assertEqual(changed_lines(diff), ["-बीच का वाक्य छोटा है।", "+बीच का वाक्य लंबा है।"])
+
 
 class TableTests(unittest.TestCase):
     """A cell now split into two sentence lines leaves the `| … |` row form for the block form."""
@@ -129,6 +150,28 @@ def mixed_body() -> str:
             + table(row("Item", "「数量」"), row("Total", "Two. Lines.")))
 
 
+# Issue #128: the terminators it adds. A document without them exports as v0.1.12 did.
+NEW_IN_128 = "\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
+
+
+def scripts_body() -> str:
+    """Hindi, Bengali, Arabic, Urdu, Armenian, Amharic, Burmese, Khmer, Tibetan and Greek text
+    with none of issue #128's terminators: commas, Latin full stops, and marks it leaves out."""
+    return (paragraph("भाषाएँ", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+            + paragraph("यह वाक्य, बिना दंड के, जारी रहता है. डॉ. शर्मा ने कहा")
+            + paragraph("এটি একটি বাক্য, দাঁড়ি ছাড়া")
+            + paragraph("هذه الجملة الأولى. وهذه، بفاصلة، الثانية!")
+            + paragraph("یہ جملہ، بغیر ختمہ کے")
+            + paragraph("Սա նախադասություն է, առանց վերջակետի")
+            + paragraph("ይህ ዓረፍተ ነገር ነው፣ ያለ ነጥብ")
+            + paragraph("ဒါက ဝါကျ ဖြစ်တယ်၊ ပုဒ်မ မပါ")
+            + paragraph("ខ្ញុំទៅផ្សារ ៕ គាត់នៅផ្ទះ")
+            + paragraph("བོད་ཡིག། ཡི་གེ།")
+            + paragraph("Τι είναι; Ένα βιβλίο. Το διάβασα.")
+            + list_item("नियम पढ़ें.", "1")
+            + table(row("भाषा", "مثال"), row("Two. Lines.", "एक, दो")))
+
+
 class UpgradeTests(unittest.TestCase):
     def test_documents_without_the_new_characters_match_v0_1_12(self) -> None:
         # Hashes of the companions `uvx --from pilcrow-docx==0.1.12 pilcrow export` writes for this document.
@@ -145,11 +188,29 @@ class UpgradeTests(unittest.TestCase):
         outputs = {key: hashlib.sha256(data).hexdigest() for key, data in result.outputs().items()}
         self.assertEqual(outputs, MIXED_V0_1_12)
 
+    def test_documents_without_128_terminators_match_v0_1_12(self) -> None:
+        # Hashes of the companions `uvx --from pilcrow-docx==0.1.12 pilcrow export` writes for this document.
+        from pilcrow.extract import extract
+
+        parts = {"word/numbering.xml": numbering(abstract_num("0", level()), num("1", "0"))}
+        with tempfile.TemporaryDirectory(prefix="pilcrow-sentences-") as temp:
+            path = Path(temp) / "scripts.docx"
+            make_docx(path, scripts_body(), extra=parts, relationships=NUMBERING_REL)
+            result = extract(path)
+        self.assertFalse(set(NEW_IN_128).intersection(result.prose))
+        outputs = {key: hashlib.sha256(data).hexdigest() for key, data in result.outputs().items()}
+        self.assertEqual(outputs, SCRIPTS_V0_1_12)
+
 
 # Recorded from v0.1.12 from PyPI; see test_documents_without_the_new_characters_match_v0_1_12.
 MIXED_V0_1_12 = {
     ".prose.md": "3c50f4bfaf4a36f64b56064fcd1682d8b6832e50436606f24ad5b69933de8be6",
     ".meta.json": "1a665302c601118dd53dcc39e9ecf3e3d8dccfea285cf2db65b77c417d52ea3d",
+}
+# Recorded from v0.1.12 from PyPI; see test_documents_without_128_terminators_match_v0_1_12.
+SCRIPTS_V0_1_12 = {
+    ".prose.md": "682ca4e12494f4088a4ee1bf85296bba1537f7f60f3a3f0c0ea6a8e0ea7dbe3f",
+    ".meta.json": "d437119570dd9999c6c1108d3eec26d1b00e8843e343ea58d7e40210b98982f3",
 }
 
 
