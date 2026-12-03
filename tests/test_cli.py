@@ -2413,7 +2413,7 @@ class CLITests(unittest.TestCase):
         prose, meta = self.export_objects(body)
         self.assertEqual(meta["objects"], [para_entry(t) for t in "bcim"])
         # Block-level math is a paragraph of its own; only the chosen compatibility copy renders.
-        self.assertEqual(prose, "Before.\n\n[Math: b]\n\n[Table]\n\n[Row]\n\n[Cell]\n\n[Math: c]\n\n[/Row]\n\n"
+        self.assertEqual(prose, "Before.\n\n[Math: b]\n\n[Table]\n\n| [Math: c] |\n\n"
                                 "[/Table]\n\n[Math: i]\n\n[Math: m]\n")
         make_docx(self.root / "essay.docx", body.replace(equation("b", para=True), equation("B", para=True)))
         self.cli("check", "essay.docx", code=1)
@@ -3251,12 +3251,14 @@ class EquationTextTests(unittest.TestCase):
             # picture's drawing markup stopped warning (#77); the prose did not move. Re-pinned
             # when Symbol-font characters got prose (#88): the symbol reads α and its note
             # replaced the two sym warnings; nothing else moved.
-            ".prose.md": "b4adc9ed406d10cba8c818ac80d79f68407da6f259ba753df3bbab9cce7d9a50",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "0160f9b3ba5903943f6e0408e5886545e49119a712a8834ee2f0051d8aafc27c",
             ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
-            ".prose.md": "654256d827794c1220e525dd56ba3682fd9b97769766e6a75e1a062e259fe906",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "fb1d6854097cbf4f84abb3b0b5335e1f9d5a7dbef64267c529481ff75a9ee1ef",
             ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
         })
 
@@ -4189,13 +4191,15 @@ class RecognisedConstructTests(unittest.TestCase):
             # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
             # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
             # moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "034e30114ba99aa59a0dbc5c7c02ed5fb7f825769d2453fe4c518b1c459897a9",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "f8a377a88b18946ae5b45bbf88d7c4ba508dbc1fe39d62aa5a37cc2bbc6b3cc3",
             ".meta.json": "0787d74eea5de9be0d93fd8caea271cda1540cc88a06c0e0bd16b21ff077c3fd",
         })
         # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
         # when notes moved after their reference without their ID (#92).
         self.assertEqual(outputs(""), {
-            ".prose.md": "261197fdc77c6ecbe8d1520de2b961b092a5ede7fb82b3c22f5ed5142f94b1c5",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "9e8cbf5544f79bce3a7e9475999057db2630a7b945ad059e4857a58797a6ebc7",
             ".meta.json": "5881ea00c1e671c24207735d3e083613a0da08220feb3f4d85fb15496baa7ea3",
         })
 
@@ -4332,7 +4336,7 @@ class PositionalTabAndRubyTests(unittest.TestCase):
                       '</w:tblCellMar></w:tblPrEx>')
         body = f'<w:tbl><w:tr>{exceptions}<w:tc>{paragraph("Cell text.")}</w:tc></w:tr></w:tbl>'
         prose, meta = self.extract(body)
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| Cell text. |\n\n[/Table]\n")
         self.assertEqual(generic_warnings(meta), [])
 
     def test_hidden_text_and_tracked_formatting_inside_exceptions_and_ruby_properties_still_note(self) -> None:
@@ -4383,7 +4387,8 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "4035c4503242ea34755a123f02f5ebac89334e3a7745b87a3bb661ced8cf901c",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "ec662d65fbdb3b16c8cdc1bd70caa0e65aeb76c6fc937c5914c28efdd9cb6821",
             ".meta.json": "76795be19c8062de342e13c4dd9af297986fdaae607cc48d1657002c021fd114",
         })
 
@@ -4504,7 +4509,7 @@ class NestedFieldTests(unittest.TestCase):
                 '<w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
         prose, meta = self.extract(body, extra=extra, relationships=relationships)
         self.assertEqual(prose, "[Header]\n\nContinued on next page\n\n[/Header]\n\n"
-                                "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
+                                "[Table]\n\n| Cell Continued on next page |\n\n[/Table]\n\n"
                                 "[Footer]\n\nPage Continued on next page\n\n[/Footer]\n")
         self.assertEqual(len(meta["fields"]), 9)
 
@@ -4644,7 +4649,7 @@ class TrackedParagraphMarkTests(unittest.TestCase):
     def test_paragraphs_join_inside_a_cell_and_a_text_box(self) -> None:
         cell = f'<w:tbl><w:tr><w:tc>{marked("Cell ")}{paragraph("text.")}</w:tc></w:tr></w:tbl>'
         prose, meta = self.extract(cell)
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| Cell text. |\n\n[/Table]\n")
         self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
         prose, meta = self.extract(anchored("Box:", modern_text_box(marked("Boxed ") + paragraph("text."))))
         self.assertEqual(prose, "Box:\n\n[Text box]\n\nBoxed text.\n\n[/Text box]\n")
@@ -4656,9 +4661,9 @@ class TrackedParagraphMarkTests(unittest.TestCase):
         cases = {
             "end of a cell": (f'<w:tbl><w:tr><w:tc>{marked("Cell.")}</w:tc><w:tc>{paragraph("Next cell.")}</w:tc>'
                               "</w:tr></w:tbl>",
-                              "[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[Cell]\n\nNext cell.\n\n[/Row]\n\n[/Table]\n"),
+                              "[Table]\n\n| Cell. | Next cell. |\n\n[/Table]\n"),
             "before a table": (marked("Before.") + f'<w:tbl><w:tr><w:tc>{paragraph("Cell.")}</w:tc></w:tr></w:tbl>',
-                               "Before.\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[/Row]\n\n[/Table]\n"),
+                               "Before.\n\n[Table]\n\n| Cell. |\n\n[/Table]\n"),
             "end of the story": (paragraph("First.") + marked("Last.") + "<w:sectPr/>", "First.\n\nLast.\n"),
             "before a content control": (marked("Before.") + sdt, "Before.\n\nControlled.\n"),
             "before a block-level insertion": (marked("Before.") + inserted, "Before.\n\nInserted.\n"),
@@ -4838,7 +4843,7 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
     def table(self, *rows: str) -> str:
         return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{''.join(rows)}</w:tbl>"
 
-    KEPT_ROW = "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[/Table]\n"
+    KEPT_ROW = "[Table]\n\n| A |\n\n[/Table]\n"
 
     def test_a_deleted_rows_tracked_deletion_is_recorded(self) -> None:
         prose, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{deleted('B')}</w:p></w:tc>")))
@@ -4921,8 +4926,7 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
     def test_an_inserted_row_does_not_warn(self) -> None:
         cells = f'<w:tc><w:p><w:ins w:id="86" w:author="Rev">{run("B")}</w:ins></w:p></w:tc>'
         prose, meta = self.extract(self.table(tracked_row("ins", cells)))
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[Row]\n\n[Cell]\n\nB\n\n"
-                                "[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| A |\n| B |\n\n[/Table]\n")
         self.assertEqual(meta["review"], [{"kind": "ins", "author": "Rev", "text": "B", "part": "word/document.xml"}])
         self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
         self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
@@ -4964,7 +4968,8 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
                 + "</w:tc></w:tr></w:tbl>")
         make_docx(self.path, body)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "0344655025588fb7764c432af45842d3d5d0bdd31f97ba46cc6833d963910bbc",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "655df5c7e91327ce402aa59a7657eb0f58cee1ccf3208e1fadb2c9fda7646dc3",
             ".meta.json": "f424c6f8c1edd7446015dce07aa09a3b5aba73a1548c0b3778e5ff62167a08f4",
         })
 
@@ -5853,7 +5858,8 @@ class NoteTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL
                   + rel("headerRef", "header", "header1.xml") + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "6eaca7313f4f7a48a548b9717acb3512888069b4f2a0fc5771b5b126697c5c29",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "5ea752e4e0a200530b0e8f11171491ebd44b438beb2b96572783f4635cc96d85",
             ".meta.json": "c26a802c2ca31c3ca7a48ba565dfb16458bd2a2b7ac86b1f63cbc7d71fe826b9",
         })
 
@@ -6095,7 +6101,7 @@ class HeaderFooterTests(unittest.TestCase):
         quote = complex_field(code(' QUOTE "x" '), run("x"))
         after = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer(quote)},
                                 extra=extra, relationships=relationships, name="after.docx")
-        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell head\n\n[/Row]\n\n[/Table]\n\n"
+        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n| Cell head |\n\n[/Table]\n\n"
                                        "Noted head[^footnote]\n\n[Footnote]\n\nHead note.\n\n[/Footnote]\n\n[/Header]\n\n"
                                        "Body.\n\n[Footer]\n\nSigned\n\n[/Footer]\n")
         comment = next(entry for entry in before.metadata["review"] if entry["kind"] == "comment")
@@ -6134,7 +6140,8 @@ class HeaderFooterTests(unittest.TestCase):
         make_docx(path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL + SETTINGS_REL
                   + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertEqual(extract_outputs(path), {
-            ".prose.md": "50efc00aaf1a8cd70261158fc136acfd4e3e9e1eaad8140e4d436c348bb7c40c",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "41c559c3ae5378c620ddaabfafc963d5f3725e49e286bd47f61caf636b066f5d",
             ".meta.json": "c4979476aa2782fa5bb1b72fcb7e0e005417b9274db8ba5d6ae2476558b4a715",
         })
 

@@ -146,6 +146,8 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
+# The merge prefixes a flat table row puts before a merged cell's text (see row_line).
+MERGE_PREFIXES = ("[span=", "[vertical-merge=")
 MIB = 1024 * 1024
 # Package safety limits. Parsed parts (XML and .rels) are read whole into memory, so they
 # have tight caps; media is hashed in fixed-size chunks, so only the package-wide total
@@ -617,6 +619,30 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     return None
 
 
+def cell_text(text: str) -> str:
+    """A flat row cell's text with ``\\`` and ``|`` escaped, and a leading ``[span=`` or
+    ``[vertical-merge=`` escaped as ``\\[``, so no text reads as a delimiter or a merge prefix."""
+    escaped = text.replace("\\", "\\\\").replace("|", "\\|")
+    return "\\" + escaped if escaped.startswith(MERGE_PREFIXES) else escaped
+
+
+def merge_value(value: str) -> str:
+    """A gridSpan or vMerge value inside its [span=…] or [vertical-merge=…] prefix, escaped so
+    the prefix ends at its first unescaped ``]``."""
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("]", "\\]")
+
+
+def row_line(cells: list[tuple[str | None, str | None, str]]) -> str:
+    """A flat table row as one prose line: each cell's merge prefixes, then its escaped text,
+    between `` | `` delimiters. Cells are (gridSpan value, vMerge value, rendered text)."""
+    shown = []
+    for span, merge, text in cells:
+        prefix = "" if span is None else f"{MERGE_PREFIXES[0]}{merge_value(span)}] "
+        prefix += "" if merge is None else f"{MERGE_PREFIXES[1]}{merge_value(merge)}] "
+        shown.append(prefix + cell_text(text))
+    return "| " + " | ".join(shown) + " |"
+
+
 def row_marks(row: Element) -> list[Element]:
     """A table row's tracked insertion or deletion (w:ins, w:del in w:trPr): prose shows an
     inserted row and leaves a deleted one out, recording the tracked changes inside either."""
@@ -712,6 +738,8 @@ class Reader:
         self.lists: dict[str, dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
         self.list_runs: list[dict[str, Any]] = []
+        # List items rendered so far, so a table cell holding one keeps its row in block form.
+        self.list_items = 0
         # Image references in traversal order, and hashed part (media, or the part a chart,
         # diagram, embedded object or imported chunk points to) -> (sha256, size).
         self.images: list[dict[str, Any]] = []
@@ -1700,6 +1728,7 @@ class Reader:
                 ilvl = num.find("w:ilvl", NS)
                 depth = attr(ilvl, "val", "0") if ilvl is not None else "0"
                 indent = "  " * min(20, int(depth)) if depth.isdigit() else ""
+                self.list_items += 1
                 return indent + "- " + ("\n" + indent + "  ").join(lines)
         return "\n".join(lines)
 
@@ -1874,27 +1903,56 @@ class Reader:
                 self.comment_marker(child)
 
     def table(self, node: Element) -> str:
+        """A table between [Table] and [/Table] markers, one row at a time.
+
+        A row whose cells each render as one prose line is one line, ``| A | 10 |`` (see
+        row_line), so an edited cell shows its whole row and an inserted or deleted row is one
+        added or removed line; consecutive such rows sit on adjacent lines. Any other row (a
+        cell with several sentences or paragraphs, a line break, a list item, or a nested
+        table, note, text box, chart or diagram block) keeps explicit [Row], [Cell] and [/Row]
+        markers, as Markdown pipes cannot hold multi-line cells unambiguously.
+        """
         self.features["tables"] += 1
-        lines = ["[Table]"]
-        # Explicit cells avoid Markdown pipe escaping and ambiguity for multi-paragraph cells.
+        blocks = ["[Table]"]
+        previous_flat = False
         for row in self.table_items(node, "tr"):
             if any(mark.tag == w("del") for mark in row_marks(row)):
                 if self.deleted_content(row):
                     self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
                 continue
-            lines.append("[Row]")
+            cells: list[tuple[str | None, str | None, str]] = []
+            flat = True
             for cell in self.table_items(row, "tc"):
                 span = cell.find("w:tcPr/w:gridSpan", NS)
                 merge = cell.find("w:tcPr/w:vMerge", NS)
+                items = self.list_items
+                text = self.blocks(cell) or "(empty)"
+                values = (None if span is None else attr(span, "val"),
+                          None if merge is None else attr(merge, "val", "continue"))
+                # A \x00 placeholder stands for a note block, which is never inline.
+                flat = (flat and self.list_items == items and "\n" not in text and "\x00" not in text
+                        and all(value is None or value.isprintable() for value in values))
+                cells.append((*values, text))
+            if flat and cells:
+                line = row_line(cells)
+                if previous_flat:
+                    blocks[-1] += "\n" + line
+                else:
+                    blocks.append(line)
+                previous_flat = True
+                continue
+            previous_flat = False
+            blocks.append("[Row]")
+            for span_val, merge_val, text in cells:
                 label = "[Cell"
-                if span is not None:
-                    label += " span=" + attr(span, "val")
-                if merge is not None:
-                    label += " vertical-merge=" + attr(merge, "val", "continue")
-                lines.extend([label + "]", self.blocks(cell) or "(empty)"])
-            lines.append("[/Row]")
-        lines.append("[/Table]")
-        return "\n\n".join(lines)
+                if span_val is not None:
+                    label += " span=" + span_val
+                if merge_val is not None:
+                    label += " vertical-merge=" + merge_val
+                blocks.extend([label + "]", text])
+            blocks.append("[/Row]")
+        blocks.append("[/Table]")
+        return "\n\n".join(blocks)
 
     def deleted_content(self, node: Element) -> bool:
         """Read content prose leaves out, such as a deleted table row: record its tracked changes
