@@ -209,7 +209,9 @@ save timestamps, and other ignored Word metadata. It does not use a DOCX-byte ha
 
 Errors identify the file; remaining selected documents are processed after a
 per-document error. Retry after Word has finished saving if a file is temporarily
-unreadable or changes during extraction. A fresh result means **no supported
+unreadable or changes during extraction. Documents stored in Git LFS must be
+pulled (`git lfs pull`) before `export` or `check`, and `review --rev` cannot read
+them, because it reads committed blobs without Git LFS. A fresh result means **no supported
 prose/review changes detected**, never that the complete document is identical.
 Warnings appear on stderr and in metadata even for fresh results. Known coverage
 limitations do not themselves cause a nonzero exit.

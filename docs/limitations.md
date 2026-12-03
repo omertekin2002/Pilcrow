@@ -6,6 +6,25 @@ Only conventional Transitional OOXML packages with `word/document.xml` are
 accepted. Strict OOXML, encrypted Office files, legacy `.doc`, and both single-file
 Word XML dialects are unsupported. They must not be relabeled `.docx`.
 
+A file that is not a DOCX package gets a read error (exit 2) that says what it is,
+rather than advising to finish saving:
+
+| Input | Error after `cannot read DOCX:` |
+| --- | --- |
+| Password-protected (encrypted) Office file | `it is a password-protected (encrypted) Office file; Pilcrow can't read encrypted documents. Save a copy without a password and export that` |
+| Legacy Word 97-2003 `.doc` named `.docx` | `it is a legacy Word 97-2003 .doc file with a .docx name; save it in Word Document (.docx) format` |
+| Any other OLE compound file, such as a legacy `.xls` | `it is an OLE compound file (such as a legacy Office file), not a DOCX package` |
+| Git LFS pointer in the work tree | `it is a Git LFS pointer, not the document; run "git lfs pull" and retry` |
+| Git LFS pointer read from history (`review --rev`, `review --all`, the Action summary) | `it is a Git LFS pointer, not the document; Pilcrow reads committed documents without Git LFS, so documents stored in Git LFS can't be reviewed from history` |
+| Empty (0-byte) file | `the file is empty; if it is still being saved, finish saving and retry` |
+| Anything else that is not a ZIP | `not a ZIP-based DOCX package; finish saving, check permissions, and retry` |
+
+Encrypted and legacy files are told apart by the stream names in the OLE file's
+directory, read within a fixed budget of 64 sectors; a damaged or truncated
+directory gives the general OLE message. Pilcrow never decrypts a file, reads a
+`.doc`, or runs Git LFS. A damaged or half-written ZIP keeps the ZIP library's
+own message with the same advice.
+
 ## Supported view
 
 | Content | v1 behavior |
