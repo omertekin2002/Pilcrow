@@ -119,8 +119,35 @@ VOLATILE_FIELDS = frozenset("DATE TIME SAVEDATE PRINTDATE EDITTIME REVNUM PAGE N
 VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from fields are shown as [PAGE], "
                        "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
                        "their values are not compared.")
+# Caption numbers: Word renumbers every later SEQ field as soon as a caption is inserted, so
+# prose shows [SEQ] in place of their result, unless the field is locked or resets its number
+# with \r (Word does not renumber those). SEQ with \h shows nothing, as in Word, unless a \*
+# format switch overrides it.
+SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
+                  "caption is inserted; their values are not compared.")
+# Chapter numbers: a STYLEREF with a paragraph-number switch (\n, \r, \w or \s) shows the nearest
+# heading's list number, which Word renumbers as soon as a heading is inserted, so prose shows
+# [STYLEREF] in place of its result, unless the field is locked. A STYLEREF without one shows
+# the heading's text and keeps its saved result.
+STYLEREF_NUMBER_SWITCHES = frozenset({"\\n", "\\r", "\\w", "\\s"})
+STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
+                       "them when a heading is inserted; their values are not compared.")
+# Automatic paragraph numbers: Word renumbers every later LISTNUM and AUTONUM field as soon as a
+# paragraph holding one is inserted, so prose shows [LISTNUM], [AUTONUM], [AUTONUMLGL] or
+# [AUTONUMOUT] in place of their result, unless the field is locked or (LISTNUM only) fixes its
+# number with a \s start-at switch. AUTONUM's switches (\s separator, \e) never fix the number.
+AUTONUM_FIELDS = frozenset({"AUTONUM", "AUTONUMLGL", "AUTONUMOUT"})
+LISTNUM_FIELD_NOTE = ("Automatic paragraph numbers from LISTNUM and AUTONUM fields are shown as [LISTNUM], "
+                      "[AUTONUM], …, because Word renumbers them when a paragraph is inserted; their values "
+                      "are not compared.")
+FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE, "[LISTNUM]": LISTNUM_FIELD_NOTE,
+                     **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
+# A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
+FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
+# The merge prefixes a flat table row puts before a merged cell's text (see row_line).
+MERGE_PREFIXES = ("[span=", "[vertical-merge=")
 MIB = 1024 * 1024
 # Package safety limits. Parsed parts (XML and .rels) are read whole into memory, so they
 # have tight caps; media is hashed in fixed-size chunks, so only the package-wide total
@@ -229,9 +256,31 @@ def field_command(instruction: str) -> str:
     return normalize(instruction).split(" ", 1)[0]
 
 
-def volatile_token(instruction: str) -> str | None:
-    """The prose token shown in place of a volatile field's result, such as [PAGE], else None."""
+def volatile_token(instruction: str, locked: bool = False) -> str | None:
+    """The prose token shown in place of a volatile field's result, such as [PAGE], else None.
+
+    A SEQ field gives [SEQ], or "" (nothing shown, as in Word) with an unquoted \\h switch and no
+    \\* format switch, which would override it;
+    otherwise a locked SEQ field or one with a \\r reset keeps its saved result (None), because
+    Word does not renumber it. An unlocked STYLEREF field with an unquoted paragraph-number switch
+    (\\n, \\r, \\w or \\s) gives [STYLEREF]; one without (the heading's text) keeps its result.
+    An unlocked LISTNUM field gives [LISTNUM] unless an unquoted \\s start-at switch fixes its
+    number, and an unlocked AUTONUM, AUTONUMLGL or AUTONUMOUT field always gives its token.
+    """
     command = field_command(instruction).upper()
+    if command in AUTONUM_FIELDS:
+        return None if locked else f"[{command}]"
+    switches = ({word.casefold() for word in FIELD_WORD.findall(instruction)[1:] if word.startswith("\\")}
+                if command in {"SEQ", "STYLEREF", "LISTNUM"} else set())
+    if command == "LISTNUM":
+        return None if locked or any(re.fullmatch(r"\\s[0-9]*", switch) for switch in switches) else "[LISTNUM]"
+    if command == "STYLEREF":
+        return None if locked or not switches & STYLEREF_NUMBER_SWITCHES else "[STYLEREF]"
+    if command == "SEQ":
+        # \h hides the result unless a general format switch (\*) overrides it.
+        if "\\h" in switches and not any(switch.startswith("\\*") for switch in switches):
+            return ""
+        return None if locked or any(re.fullmatch(r"\\r[0-9]*", switch) for switch in switches) else "[SEQ]"
     return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
@@ -492,6 +541,14 @@ def decimal(value: str) -> int | None:
     return -int(match[2]) if match[1] == "-" else int(match[2])
 
 
+def numbered(level: dict[str, Any]) -> bool:
+    """Whether a recorded list level shows a number: a counting format whose level text holds a
+    level placeholder such as "%1". Bullets, "none", unresolved levels and placeholder-free
+    texts show no number."""
+    kind = str(level["format"]).split(":", 1)[0]
+    return kind not in {"bullet", "none", "unknown"} and re.search(r"%[1-9]", str(level["text"])) is not None
+
+
 def para_id(value: str) -> str:
     """One spelling per w14:paraId (ST_LongHexNumber), so "00ab" and "00AB" match."""
     return value.strip(" \t\r\n").upper()
@@ -570,6 +627,30 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     return None
 
 
+def cell_text(text: str) -> str:
+    """A flat row cell's text with ``\\`` and ``|`` escaped, and a leading ``[span=`` or
+    ``[vertical-merge=`` escaped as ``\\[``, so no text reads as a delimiter or a merge prefix."""
+    escaped = text.replace("\\", "\\\\").replace("|", "\\|")
+    return "\\" + escaped if escaped.startswith(MERGE_PREFIXES) else escaped
+
+
+def merge_value(value: str) -> str:
+    """A gridSpan or vMerge value inside its [span=…] or [vertical-merge=…] prefix, escaped so
+    the prefix ends at its first unescaped ``]``."""
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("]", "\\]")
+
+
+def row_line(cells: list[tuple[str | None, str | None, str]]) -> str:
+    """A flat table row as one prose line: each cell's merge prefixes, then its escaped text,
+    between `` | `` delimiters. Cells are (gridSpan value, vMerge value, rendered text)."""
+    shown = []
+    for span, merge, text in cells:
+        prefix = "" if span is None else f"{MERGE_PREFIXES[0]}{merge_value(span)}] "
+        prefix += "" if merge is None else f"{MERGE_PREFIXES[1]}{merge_value(merge)}] "
+        shown.append(prefix + cell_text(text))
+    return "| " + " | ".join(shown) + " |"
+
+
 def row_marks(row: Element) -> list[Element]:
     """A table row's tracked insertion or deletion (w:ins, w:del in w:trPr): prose shows an
     inserted row and leaves a deleted one out, recording the tracked changes inside either."""
@@ -625,6 +706,9 @@ class OpenField:
     code: bool = True
     # A volatile field past its separate: its result is hidden behind its token.
     volatile: bool = False
+    # Locked against updates (w:fldLock on its begin), so a SEQ, STYLEREF, LISTNUM or
+    # AUTONUM field keeps its saved result.
+    locked: bool = False
 
 
 class DocumentError(ValueError):
@@ -662,6 +746,9 @@ class Reader:
         self.lists: dict[str, dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
         self.list_runs: list[dict[str, Any]] = []
+        # List items and explicit line breaks rendered so far, so a table cell holding one keeps
+        # its row in block form even if normalization drops the break.
+        self.block_items = 0
         # Image references in traversal order, and hashed part (media, or the part a chart,
         # diagram, embedded object or imported chunk points to) -> (sha256, size).
         self.images: list[dict[str, Any]] = []
@@ -792,7 +879,7 @@ class Reader:
         # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
         # nested-code state without mutating self.field_stack.
         fields = [OpenField([], None, self.hidden_simple > 0, code=False, volatile=self.volatile_simple > 0),
-                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile)
+                  *(OpenField(list(field.instruction), None, field.hidden, field.code, field.volatile, field.locked)
                     for field in self.field_stack[self.field_base:])]
         return normalize(self.raw_pieces(node, fields))
 
@@ -811,11 +898,11 @@ class Reader:
         if node.tag == w("fldChar"):
             kind = attr(node, "fldCharType")
             if kind == "begin":
-                fields.append(OpenField([], None, in_code))
+                fields.append(OpenField([], None, in_code, locked=on_off(attr(node, "fldLock"))))
             elif kind == "separate" and len(fields) > 1 and fields[-1].code:
                 field = fields[-1]
                 field.code = False
-                if (token := volatile_token("".join(field.instruction))) is not None:
+                if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     field.volatile = True
                     return "" if hiding or field.hidden else token
             elif kind == "end" and len(fields) > 1:
@@ -825,7 +912,8 @@ class Reader:
             if len(fields) > 1 and fields[-1].code:
                 fields[-1].instruction.append(node.text or "")
             return ""
-        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"))) is not None:
+        if node.tag == w("fldSimple") and (token := volatile_token(attr(node, "instr"),
+                                                                    on_off(attr(node, "fldLock")))) is not None:
             return "" if hiding or in_code else token
         if hiding and node.tag in {w("sym"), w("ruby"), *SPACES}:
             return ""
@@ -1330,7 +1418,7 @@ class Reader:
     def hidden_text_box(self, box: Element) -> None:
         """Read a text box inside a hidden field, which shows nothing, for its metadata: its
         fields, images and objects are recorded as in any text box."""
-        outer = self.story, self.open_ranges, self.ruby_closes
+        outer = self.story, self.open_ranges, self.ruby_closes, self.block_items
         base = len(self.field_stack)
         self.story, self.open_ranges, self.ruby_closes = [], {}, None
         try:
@@ -1338,7 +1426,7 @@ class Reader:
             self.close_open_ranges()
             self.close_fields_from(base)
         finally:
-            self.story, self.open_ranges, self.ruby_closes = outer
+            self.story, self.open_ranges, self.ruby_closes, self.block_items = outer
 
     def inline(self, node: Element) -> str:
         tag = node.tag
@@ -1384,12 +1472,13 @@ class Reader:
             if kind == "begin":
                 data = node.find("w:ffData", NS)
                 form = None if data is None else self.form_field(data)
-                self.field_stack.append(OpenField([], form, self.in_field_code()))
+                self.field_stack.append(OpenField([], form, self.in_field_code(),
+                                                  locked=on_off(attr(node, "fldLock"))))
                 state = self.form_state(form)
             elif kind == "separate" and self.field_stack:
                 field = self.field_stack[-1]
                 field.code = False
-                if (token := volatile_token("".join(field.instruction))) is not None:
+                if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     # The token stands for the result, which is hidden up to the field's end.
                     state = self.volatile(token)
                     field.hidden = field.volatile = True
@@ -1406,7 +1495,7 @@ class Reader:
         if tag == w("fldSimple"):
             self.record_field(attr(node, "instr"))
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
-            token = volatile_token(attr(node, "instr"))
+            token = volatile_token(attr(node, "instr"), on_off(attr(node, "fldLock")))
             if self.in_field_code() or token is not None:
                 shown = "" if token is None or self.in_field_code() else self.volatile(token)
                 volatile = int(token is not None)
@@ -1455,9 +1544,13 @@ class Reader:
         return "".join(self.inline(child) for child in node)
 
     def volatile(self, token: str) -> str:
-        """Prose for a volatile field's result: its token, with the coverage note when it shows."""
+        """Prose for a volatile field's result: its token, with the coverage note when it shows.
+
+        An empty token (a SEQ field with \\h) shows nothing and adds no note."""
+        if not token:
+            return ""
         if not self.hiding() and not self.unselected:
-            self.warn(VOLATILE_FIELD_NOTE)
+            self.warn(FIELD_TOKEN_NOTES.get(token, VOLATILE_FIELD_NOTE))
         return self.emit(token)
 
     def note_reference(self, node: Element) -> str:
@@ -1619,6 +1712,8 @@ class Reader:
         return "\n\n".join(part for part in (own, *(self.anchored_block(box) for box in boxes)) if part)
 
     def paragraph_text(self, node: Element, text: str) -> str:
+        if "\n" in text:
+            self.block_items += 1
         lines = math_sentences(text)
         if not lines:
             return ""
@@ -1640,11 +1735,15 @@ class Reader:
             num_id = num.find("w:numId", NS)
             if num_id is None or attr(num_id, "val") != "0":
                 self.warn(LIST_NOTE)
-                self.record_list(props, num, self.numbering_level(node, props, num, style_id))
+                recorded = self.record_list(props, num, self.numbering_level(node, props, num, style_id))
                 ilvl = num.find("w:ilvl", NS)
                 depth = attr(ilvl, "val", "0") if ilvl is not None else "0"
                 indent = "  " * min(20, int(depth)) if depth.isdigit() else ""
-                return indent + "- " + ("\n" + indent + "  ").join(lines)
+                self.block_items += 1
+                # The marker shows only the kind of list, never a counter, so inserting an item
+                # changes no other line.
+                marker = "1. " if recorded is not None and numbered(recorded) else "- "
+                return indent + marker + ("\n" + indent + " " * len(marker)).join(lines)
         return "\n".join(lines)
 
     def list_id(self, props: list[Element], num: Element) -> str | None:
@@ -1697,11 +1796,14 @@ class Reader:
                 levels[number] = replacement
         return levels
 
-    def record_list(self, props: list[Element], num: Element, level: int) -> None:
-        """Fingerprint the effective format of one used list level, keyed by first use."""
+    def record_list(self, props: list[Element], num: Element, level: int) -> dict[str, Any] | None:
+        """Fingerprint the effective format of one used list level, keyed by first use.
+
+        Returns the level's recorded format, or None when a style switches numbering off.
+        """
         num_id = self.list_id(props, num)
         if num_id == "0":
-            return  # numbering switched off by a style; nothing to fingerprint
+            return None  # numbering switched off by a style; nothing to fingerprint
         key = num_id if num_id is not None else ""
         entry = self.lists.setdefault(key, {"list": len(self.lists) + 1, "part": self.part, "levels": {}})
         if level not in entry["levels"]:
@@ -1714,6 +1816,8 @@ class Reader:
             last["items"] += 1
         else:
             self.list_runs.append({**run, "items": 1})
+        recorded: dict[str, Any] = entry["levels"][level]
+        return recorded
 
     def list_level(self, num_id: str | None, level: int) -> dict[str, Any]:
         """Resolve w:num -> w:abstractNum -> w:lvl, applying w:lvlOverride."""
@@ -1818,27 +1922,56 @@ class Reader:
                 self.comment_marker(child)
 
     def table(self, node: Element) -> str:
+        """A table between [Table] and [/Table] markers, one row at a time.
+
+        A row whose cells each render as one prose line is one line, ``| A | 10 |`` (see
+        row_line), so an edited cell shows its whole row and an inserted or deleted row is one
+        added or removed line; consecutive such rows sit on adjacent lines. Any other row (a
+        cell with several sentences or paragraphs, a line break, a list item, or a nested
+        table, note, text box, chart or diagram block) keeps explicit [Row], [Cell] and [/Row]
+        markers, as Markdown pipes cannot hold multi-line cells unambiguously.
+        """
         self.features["tables"] += 1
-        lines = ["[Table]"]
-        # Explicit cells avoid Markdown pipe escaping and ambiguity for multi-paragraph cells.
+        blocks = ["[Table]"]
+        # The current run of flat row lines, joined once when a block row or the table ends.
+        flat_rows: list[str] = []
         for row in self.table_items(node, "tr"):
             if any(mark.tag == w("del") for mark in row_marks(row)):
                 if self.deleted_content(row):
                     self.warn("Tracked table structure changes are only partially represented; inspect the DOCX.")
                 continue
-            lines.append("[Row]")
+            cells: list[tuple[str | None, str | None, str]] = []
+            flat = True
             for cell in self.table_items(row, "tc"):
                 span = cell.find("w:tcPr/w:gridSpan", NS)
                 merge = cell.find("w:tcPr/w:vMerge", NS)
+                items = self.block_items
+                text = self.blocks(cell) or "(empty)"
+                values = (None if span is None else attr(span, "val"),
+                          None if merge is None else attr(merge, "val", "continue"))
+                # A \x00 placeholder stands for a note block, which is never inline.
+                flat = (flat and self.block_items == items and "\n" not in text and "\x00" not in text
+                        and all(value is None or value.isprintable() for value in values))
+                cells.append((*values, text))
+            if flat and cells:
+                flat_rows.append(row_line(cells))
+                continue
+            if flat_rows:
+                blocks.append("\n".join(flat_rows))
+                flat_rows = []
+            blocks.append("[Row]")
+            for span_val, merge_val, text in cells:
                 label = "[Cell"
-                if span is not None:
-                    label += " span=" + attr(span, "val")
-                if merge is not None:
-                    label += " vertical-merge=" + attr(merge, "val", "continue")
-                lines.extend([label + "]", self.blocks(cell) or "(empty)"])
-            lines.append("[/Row]")
-        lines.append("[/Table]")
-        return "\n\n".join(lines)
+                if span_val is not None:
+                    label += " span=" + span_val
+                if merge_val is not None:
+                    label += " vertical-merge=" + merge_val
+                blocks.extend([label + "]", text])
+            blocks.append("[/Row]")
+        if flat_rows:
+            blocks.append("\n".join(flat_rows))
+        blocks.append("[/Table]")
+        return "\n\n".join(blocks)
 
     def deleted_content(self, node: Element) -> bool:
         """Read content prose leaves out, such as a deleted table row: record its tracked changes

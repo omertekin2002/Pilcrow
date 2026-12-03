@@ -403,6 +403,64 @@ def volatile_docx(path: Path, date: str = "1 December 2026", ref_page: str = "3"
     make_docx(path, body, extra={"word/footer1.xml": footer}, relationships=rel("footerRef", "footer", "footer1.xml"))
 
 
+def caption_docx(path: Path, titles: list[str], ref: str = "3", *, numbers: list[str] | None = None,
+                 identifier: str = "Figure") -> None:
+    """The #100 reproduction: one caption Figure { SEQ Figure \\* ARABIC }: <title>. per title, with
+    cached results ``numbers`` (1, 2, … by default), then As { REF _Ref9 \\h } shows, … whose
+    cached result is Figure ``ref``."""
+    numbers = numbers or [str(index) for index in range(1, len(titles) + 1)]
+    seq, cross_reference = code(f" SEQ {identifier} \\* ARABIC "), code(r" REF _Ref9 \h ")
+    body = "".join("<w:p>" + run("Figure ") + complex_field(seq, run(number)) + run(f": {title}.") + "</w:p>"
+                   for title, number in zip(titles, numbers, strict=True))
+    body += ("<w:p>" + run("As ") + complex_field(cross_reference, run(f"Figure {ref}"))
+             + run(" shows, the rate rises.") + "</w:p>")
+    make_docx(path, body)
+
+
+CHAPTER_STYLES = (f'<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/>'
+                  '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>')
+CHAPTER_NUMBERING = (f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                     '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading1"/>'
+                     '<w:lvlText w:val="%1"/></w:lvl></w:abstractNum>'
+                     '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>')
+
+
+def chapter_docx(path: Path, chapters: list[tuple[str, list[str]]], *, first: int = 1,
+                 instruction: str = r" STYLEREF 1 \s ") -> None:
+    """The #103 reproduction: one numbered Heading1 paragraph per chapter, each followed by its
+    captions Figure { STYLEREF 1 \\s }-{ SEQ Figure \\* ARABIC \\s 1 }: <title>., as Word's Insert
+    Caption writes them with Include chapter number, with cached chapter numbers from ``first``."""
+    seq = code(r" SEQ Figure \* ARABIC \s 1 ")
+    body = ""
+    for chapter, (heading, titles) in enumerate(chapters, start=first):
+        body += paragraph(heading, '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+        body += "".join("<w:p>" + run("Figure ") + complex_field(code(instruction), run(str(chapter))) + run("-")
+                        + complex_field(seq, run(str(index))) + run(f": {title}.") + "</w:p>"
+                        for index, title in enumerate(titles, start=1))
+    relationships = (f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+                     f'<Relationship Id="numbering" Type="{R}/numbering" Target="numbering.xml"/>')
+    make_docx(path, body, extra={"word/styles.xml": CHAPTER_STYLES, "word/numbering.xml": CHAPTER_NUMBERING},
+              relationships=relationships)
+
+
+LISTNUM_CLAUSE = r" LISTNUM NumberDefault \l 1 "
+
+
+def clause_docx(path: Path, clauses: list[str], *, instruction: str = LISTNUM_CLAUSE, suffix: str = ")",
+                first: int = 1, label: str = "") -> None:
+    """The #109 reproduction: one paragraph per clause, starting with ``label`` and a field
+    { ``instruction`` } whose cached result is its number from ``first`` followed by ``suffix``
+    (1), 2), … for LISTNUM NumberDefault; pass "." for AUTONUM), then the clause's text."""
+    make_docx(path, "".join("<w:p>" + run(label) + complex_field(code(instruction), run(f"{number}{suffix}"))
+                            + run(f" {clause}") + "</w:p>" for number, clause in enumerate(clauses, start=first)))
+
+
+def locked_field(parts: str, result: str, lock: str = "1") -> str:
+    """A complex field locked against updates (w:fldLock on its begin)."""
+    return (f'<w:r><w:fldChar w:fldCharType="begin" w:fldLock="{lock}"/></w:r>' + parts + field_char("separate")
+            + result + field_char("end"))
+
+
 HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] blocks before and after the section "
                       "that uses them, each part once, without part names; first-page and even-page ones Word "
                       "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
@@ -412,6 +470,13 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
                        "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
                    "metadata; text form field settings are not compared.")
+SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
+                  "caption is inserted; their values are not compared.")
+STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
+                       "them when a heading is inserted; their values are not compared.")
+LISTNUM_FIELD_NOTE = ("Automatic paragraph numbers from LISTNUM and AUTONUM fields are shown as [LISTNUM], "
+                      "[AUTONUM], …, because Word renumbers them when a paragraph is inserted; their values "
+                      "are not compared.")
 
 
 def make_docx(
@@ -1014,7 +1079,7 @@ class CLITests(unittest.TestCase):
         lists: list[dict[str, Any]] = json.loads(self.exported()[1])["lists"]
         return lists
 
-    def test_list_format_changes_are_stale_in_metadata_only(self) -> None:
+    def test_list_format_changes_within_a_marker_kind_are_stale_in_metadata_only(self) -> None:
         body = paragraph("Intro.") + list_item("First item.", "1") + list_item("Second item.", "1")
 
         def write(definition: str, overrides: str = "") -> None:
@@ -1041,6 +1106,7 @@ class CLITests(unittest.TestCase):
              {"format": "lowerLetter", "text": "%1)", "start": 2}),
             (level(fmt="decimal", text="%1)", start=None), "", {"format": "decimal", "text": "%1)", "start": 0}),
         ]
+        self.assertEqual(before[0], b"Intro.\n\n- First item.\n\n- Second item.\n")
         previous = before
         for definition, overrides, expected in variants:
             with self.subTest(expected=expected):
@@ -1048,7 +1114,9 @@ class CLITests(unittest.TestCase):
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
                 after = self.exported()
-                self.assertEqual(after[0], before[0], "list format changes must not alter the prose")
+                # Prose shows only the marker kind (#113): no counter, start value, letter or level text.
+                self.assertEqual(after[0], b"Intro.\n\n1. First item.\n\n1. Second item.\n",
+                                 "numbered formats must not alter the prose beyond the marker kind")
                 self.assertNotEqual(after[1], previous[1])
                 self.assertEqual(self.exported_lists()[0]["levels"], [{"level": 0, **expected}])
                 self.cli("check", "essay.docx")
@@ -1114,7 +1182,7 @@ class CLITests(unittest.TestCase):
         write("Bulleted", "Numbered", "Numbered")
         self.cli("export", "essay.docx")
         before = self.exported()
-        self.assertEqual(before[0], b"- Alpha.\n\n- Beta.\n\n- Gamma.\n")
+        self.assertEqual(before[0], b"- Alpha.\n\n1. Beta.\n\n1. Gamma.\n")
         self.assertEqual(runs(), [{"level": 0, "items": 1}, {"level": 1, "items": 2}])
         for applied in (("Numbered", "Bulleted", "Numbered"), ("Numbered", "Numbered", "Bulleted")):
             with self.subTest(applied=applied):
@@ -1122,7 +1190,11 @@ class CLITests(unittest.TestCase):
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
                 after = self.exported()
-                self.assertEqual(after[0], before[0], "the swap must not alter the prose")
+                # The marker follows each item's level (#113); the indentation does not.
+                markers = {"Bulleted": "-", "Numbered": "1."}
+                self.assertEqual(after[0].decode("utf-8"), "\n\n".join(
+                    f"{markers[style]} {text}" for text, style in zip(("Alpha.", "Beta.", "Gamma."), applied,
+                                                                     strict=True)) + "\n")
                 self.assertEqual(json.loads(after[1])["lists"], json.loads(before[1])["lists"])
                 self.assertNotEqual(after[1], before[1])
                 write("Bulleted", "Numbered", "Numbered")
@@ -1162,7 +1234,7 @@ class CLITests(unittest.TestCase):
                 write("lowerRoman")
                 self.cli("export", "essay.docx")
                 before = self.exported()
-                self.assertEqual(before[0], b"- Clause item.\n")
+                self.assertEqual(before[0], b"1. Clause item.\n")
                 recorded = self.exported_lists()[0]["levels"]
                 self.assertEqual([entry["level"] for entry in recorded], [1])
                 write("upperRoman")
@@ -1223,7 +1295,8 @@ class CLITests(unittest.TestCase):
                          extra={"word/styles.xml": styles}, relationships=relationships)
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
-        self.assertEqual(prose, b"    - Styled item.\n\n  - Unnumbered by style.\n")
+        # The marker follows the recorded level (#113): the style-associated decimal level 1.
+        self.assertEqual(prose, b"    1. Styled item.\n\n  - Unnumbered by style.\n")
         self.assertEqual(self.exported_lists(), [
             {"list": 1, "part": "word/document.xml",
              "levels": [{"level": 1, "format": "decimal", "text": "%2.", "start": 1}]},
@@ -1395,12 +1468,17 @@ class CLITests(unittest.TestCase):
             {"list": 1, "part": "word/document.xml", "level": 0, "items": 1},
             {"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
         ])
+        self.assertEqual(before[0], b"Intro.\n\n- Alpha.\n\n1. Beta.\n\n- Gamma.\n\n1. Delta.\n")
         for ids in (("1", "2", "2", "2"), ("1", "2", "2", "1")):
             with self.subTest(ids=ids):
                 write(*ids)
                 self.cli("check", "essay.docx", code=1)
                 self.cli("export", "essay.docx")
-                self.assertEqual(self.exported()[0], before[0])
+                # Each moved item's marker follows its new list (#113); nothing else in prose moves.
+                markers = {"1": "-", "2": "1."}
+                self.assertEqual(self.exported()[0].decode("utf-8"), "Intro.\n\n" + "\n\n".join(
+                    f"{markers[num_id]} {text}" for text, num_id in zip(("Alpha.", "Beta.", "Gamma.", "Delta."), ids,
+                                                                       strict=True)) + "\n")
                 write("1", "2", "1", "2")
                 self.cli("export", "essay.docx")
                 self.assertEqual(self.exported(), before)
@@ -2348,7 +2426,7 @@ class CLITests(unittest.TestCase):
         prose, meta = self.export_objects(body)
         self.assertEqual(meta["objects"], [para_entry(t) for t in "bcim"])
         # Block-level math is a paragraph of its own; only the chosen compatibility copy renders.
-        self.assertEqual(prose, "Before.\n\n[Math: b]\n\n[Table]\n\n[Row]\n\n[Cell]\n\n[Math: c]\n\n[/Row]\n\n"
+        self.assertEqual(prose, "Before.\n\n[Math: b]\n\n[Table]\n\n| [Math: c] |\n\n"
                                 "[/Table]\n\n[Math: i]\n\n[Math: m]\n")
         make_docx(self.root / "essay.docx", body.replace(equation("b", para=True), equation("B", para=True)))
         self.cli("check", "essay.docx", code=1)
@@ -3186,12 +3264,16 @@ class EquationTextTests(unittest.TestCase):
             # picture's drawing markup stopped warning (#77); the prose did not move. Re-pinned
             # when Symbol-font characters got prose (#88): the symbol reads α and its note
             # replaced the two sym warnings; nothing else moved.
-            ".prose.md": "b4adc9ed406d10cba8c818ac80d79f68407da6f259ba753df3bbab9cce7d9a50",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "4f666f0fc764a954e3536f8ac370892cd2d47b62938cbb49dc8a14db7b43dd0b",
             ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
-            ".prose.md": "654256d827794c1220e525dd56ba3682fd9b97769766e6a75e1a062e259fe906",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "e95a902b11973a0f85d78a717bdbffd723c45a6564c14548ec3c108e64892e21",
             ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
         })
 
@@ -4124,13 +4206,17 @@ class RecognisedConstructTests(unittest.TestCase):
             # Re-pinned when Symbol-font characters got prose (#88): the symbol reads α and its
             # note replaced the two sym warnings; nothing else moved. Re-pinned again when notes
             # moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "034e30114ba99aa59a0dbc5c7c02ed5fb7f825769d2453fe4c518b1c459897a9",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "66e6bd234674ee08e6e156533af509fcce38fe05c4259aaa8acf0bc7d38308f3",
             ".meta.json": "0787d74eea5de9be0d93fd8caea271cda1540cc88a06c0e0bd16b21ff077c3fd",
         })
         # Without a w:sym, the metadata is what Pilcrow wrote before #88; the prose was re-pinned
         # when notes moved after their reference without their ID (#92).
         self.assertEqual(outputs(""), {
-            ".prose.md": "261197fdc77c6ecbe8d1520de2b961b092a5ede7fb82b3c22f5ed5142f94b1c5",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
+            ".prose.md": "a40a5077c8944e8a025789f00ded369150e90e7ffa71318f1f346e88ec82ed76",
             ".meta.json": "5881ea00c1e671c24207735d3e083613a0da08220feb3f4d85fb15496baa7ea3",
         })
 
@@ -4267,7 +4353,7 @@ class PositionalTabAndRubyTests(unittest.TestCase):
                       '</w:tblCellMar></w:tblPrEx>')
         body = f'<w:tbl><w:tr>{exceptions}<w:tc>{paragraph("Cell text.")}</w:tc></w:tr></w:tbl>'
         prose, meta = self.extract(body)
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| Cell text. |\n\n[/Table]\n")
         self.assertEqual(generic_warnings(meta), [])
 
     def test_hidden_text_and_tracked_formatting_inside_exceptions_and_ruby_properties_still_note(self) -> None:
@@ -4318,7 +4404,8 @@ class PositionalTabAndRubyTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Re-pinned when notes moved after their reference without their ID (#92); metadata did not move.
-            ".prose.md": "4035c4503242ea34755a123f02f5ebac89334e3a7745b87a3bb661ced8cf901c",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "ec662d65fbdb3b16c8cdc1bd70caa0e65aeb76c6fc937c5914c28efdd9cb6821",
             ".meta.json": "76795be19c8062de342e13c4dd9af297986fdaae607cc48d1657002c021fd114",
         })
 
@@ -4439,7 +4526,7 @@ class NestedFieldTests(unittest.TestCase):
                 '<w:footerReference w:type="default" r:id="footerRef"/></w:sectPr>')
         prose, meta = self.extract(body, extra=extra, relationships=relationships)
         self.assertEqual(prose, "[Header]\n\nContinued on next page\n\n[/Header]\n\n"
-                                "[Table]\n\n[Row]\n\n[Cell]\n\nCell Continued on next page\n\n[/Row]\n\n[/Table]\n\n"
+                                "[Table]\n\n| Cell Continued on next page |\n\n[/Table]\n\n"
                                 "[Footer]\n\nPage Continued on next page\n\n[/Footer]\n")
         self.assertEqual(len(meta["fields"]), 9)
 
@@ -4579,7 +4666,7 @@ class TrackedParagraphMarkTests(unittest.TestCase):
     def test_paragraphs_join_inside_a_cell_and_a_text_box(self) -> None:
         cell = f'<w:tbl><w:tr><w:tc>{marked("Cell ")}{paragraph("text.")}</w:tc></w:tr></w:tbl>'
         prose, meta = self.extract(cell)
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nCell text.\n\n[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| Cell text. |\n\n[/Table]\n")
         self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
         prose, meta = self.extract(anchored("Box:", modern_text_box(marked("Boxed ") + paragraph("text."))))
         self.assertEqual(prose, "Box:\n\n[Text box]\n\nBoxed text.\n\n[/Text box]\n")
@@ -4591,9 +4678,9 @@ class TrackedParagraphMarkTests(unittest.TestCase):
         cases = {
             "end of a cell": (f'<w:tbl><w:tr><w:tc>{marked("Cell.")}</w:tc><w:tc>{paragraph("Next cell.")}</w:tc>'
                               "</w:tr></w:tbl>",
-                              "[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[Cell]\n\nNext cell.\n\n[/Row]\n\n[/Table]\n"),
+                              "[Table]\n\n| Cell. | Next cell. |\n\n[/Table]\n"),
             "before a table": (marked("Before.") + f'<w:tbl><w:tr><w:tc>{paragraph("Cell.")}</w:tc></w:tr></w:tbl>',
-                               "Before.\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell.\n\n[/Row]\n\n[/Table]\n"),
+                               "Before.\n\n[Table]\n\n| Cell. |\n\n[/Table]\n"),
             "end of the story": (paragraph("First.") + marked("Last.") + "<w:sectPr/>", "First.\n\nLast.\n"),
             "before a content control": (marked("Before.") + sdt, "Before.\n\nControlled.\n"),
             "before a block-level insertion": (marked("Before.") + inserted, "Before.\n\nInserted.\n"),
@@ -4773,7 +4860,7 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
     def table(self, *rows: str) -> str:
         return f"<w:tbl><w:tr><w:tc>{paragraph('A')}</w:tc></w:tr>{''.join(rows)}</w:tbl>"
 
-    KEPT_ROW = "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[/Table]\n"
+    KEPT_ROW = "[Table]\n\n| A |\n\n[/Table]\n"
 
     def test_a_deleted_rows_tracked_deletion_is_recorded(self) -> None:
         prose, meta = self.extract(self.table(tracked_row("del", f"<w:tc><w:p>{deleted('B')}</w:p></w:tc>")))
@@ -4856,8 +4943,7 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
     def test_an_inserted_row_does_not_warn(self) -> None:
         cells = f'<w:tc><w:p><w:ins w:id="86" w:author="Rev">{run("B")}</w:ins></w:p></w:tc>'
         prose, meta = self.extract(self.table(tracked_row("ins", cells)))
-        self.assertEqual(prose, "[Table]\n\n[Row]\n\n[Cell]\n\nA\n\n[/Row]\n\n[Row]\n\n[Cell]\n\nB\n\n"
-                                "[/Row]\n\n[/Table]\n")
+        self.assertEqual(prose, "[Table]\n\n| A |\n| B |\n\n[/Table]\n")
         self.assertEqual(meta["review"], [{"kind": "ins", "author": "Rev", "text": "B", "part": "word/document.xml"}])
         self.assertNotIn(TRACKED_FORMATTING, meta["warnings"])
         self.assertNotIn(TABLE_STRUCTURE, meta["warnings"])
@@ -4899,7 +4985,8 @@ class TrackedRowAndFieldDeletionTests(unittest.TestCase):
                 + "</w:tc></w:tr></w:tbl>")
         make_docx(self.path, body)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "0344655025588fb7764c432af45842d3d5d0bdd31f97ba46cc6833d963910bbc",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "655df5c7e91327ce402aa59a7657eb0f58cee1ccf3208e1fadb2c9fda7646dc3",
             ".meta.json": "f424c6f8c1edd7446015dce07aa09a3b5aba73a1548c0b3778e5ff62167a08f4",
         })
 
@@ -4962,14 +5049,15 @@ class VolatileFieldTests(unittest.TestCase):
 
     def test_non_volatile_results_still_render(self) -> None:
         body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
-                "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                "<w:p>" + run("Note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("3")) + "</w:p>"
                 '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
                 "</w:fldSimple></w:p>"
                 "<w:p>" + complex_field(code(" CREATEDATE "), run("1 May 2020")) + "</w:p>"
                 "<w:p>" + complex_field(code(" FILENAME "), run("essay.docx")) + "</w:p>")
         prose, meta = self.extract(body)
-        self.assertEqual(prose, "See section 2\n\nFigure 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
+        self.assertEqual(prose, "See section 2\n\nNote 3\n\n(Smith, 2024)\n\n1 May 2020\n\nessay.docx\n")
         self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
 
     def test_a_tocs_entries_render_and_only_its_page_numbers_are_tokens(self) -> None:
         entries = "".join(
@@ -5066,14 +5154,16 @@ class VolatileFieldTests(unittest.TestCase):
         self.assertEqual(comment["text"], "Seen on [DATE]")
 
     def test_documents_without_volatile_fields_keep_their_companions(self) -> None:
-        # Pinned from the companions Pilcrow wrote before #96: REF, SEQ, a citation, a TOC
-        # whose entries carry no page numbers, a hyperlink field, a comment over a field and
-        # tracked changes around one.
+        # Pinned from the companions Pilcrow wrote before #96: REF, NOTEREF, a locked SEQ and one
+        # with a \\r reset (pinned from v0.1.11, before #100), a citation, a TOC whose entries carry
+        # no page numbers, a hyperlink field, a comment over a field and tracked changes around one.
         toc = ("<w:p>" + field_char("begin") + code(r' TOC \o "1-3" \n ') + field_char("separate")
                + run("Introduction") + "</w:p><w:p>" + run("Method") + field_char("end") + "</w:p>")
         link = complex_field(code(' HYPERLINK "https://example.invalid" '), run("site"))
         body = ("<w:p>" + start("1") + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + end("1")
-                + "</w:p><w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \* ARABIC "), run("3")) + "</w:p>"
+                + "</w:p><w:p>" + run("Figure ") + locked_field(code(r" SEQ Figure \* ARABIC "), run("3"))
+                + run(" and ") + complex_field(code(r" SEQ Table \r 5 "), run("5"))
+                + run(", note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("2")) + "</w:p>"
                 '<w:p><w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>(Smith, 2024)</w:t></w:r>'
                 "</w:fldSimple></w:p>" + toc + "<w:p>" + link + "</w:p>"
                 '<w:p><w:ins w:id="5" w:author="Ada">' + complex_field(code(" CREATEDATE "), run("1 May 2020"))
@@ -5081,8 +5171,726 @@ class VolatileFieldTests(unittest.TestCase):
         make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
                   relationships=COMMENTS_REL)
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "9b2e69c63b6f49d3eeb1c31194531034d4ddffe6c4fbe22d6e5b4e923ffaad4b",
-            ".meta.json": "0a4f0875f4c6b24768131dba000c83a26e995197289e3500476a6b8b7a0ce5bc",
+            ".prose.md": "54a90da6834f165dab50cd3e24738ec564878dd9a411347f453f2f047ebfb109",
+            ".meta.json": "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2",
+        })
+
+
+class SeqFieldTests(unittest.TestCase):
+    """Caption numbers from SEQ fields read as [SEQ] (#100), because Word renumbers every later
+    caption as soon as one is inserted; REF and NOTEREF keep their saved text."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-seq-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "thesis.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        result = extract(self.path)
+        self.assertEqual(result.prose, "Figure [SEQ]: Setup.\n\nFigure [SEQ]: Method.\n\nFigure [SEQ]: Results.\n\n"
+                                       "As Figure 3 shows, the rate rises.\n")
+        self.assertIn(SEQ_FIELD_NOTE, result.metadata["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        # Field metadata records instructions, not results, so it is what it was before #100.
+        self.assertEqual(result.metadata["fields"], [field_entry(r"SEQ Figure \* ARABIC")] * 3
+                         + [field_entry(r"REF _Ref9 \h")])
+
+    def test_renumbered_captions_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        before = extract(self.path).outputs()
+        for numbers in (["2", "3", "4"], ["1", "1", "1"], ["", "", ""]):
+            caption_docx(self.path, ["Setup", "Method", "Results"], numbers=numbers)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_simple_seq_fields_and_any_case_read_as_the_token(self) -> None:
+        body = (f'<w:p>{run("Table ")}<w:fldSimple w:instr=" SEQ Table \\* ARABIC "><w:r><w:t>2</w:t></w:r>'
+                f'</w:fldSimple>{run(": Data.")}</w:p>'
+                f'<w:p>{run("Figure ")}{complex_field(code(" seq Figure "), run("7"))}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Table [SEQ]: Data.\n\nFigure [SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]], ["SEQ", "seq"])
+
+    def test_a_hidden_seq_shows_nothing_and_adds_no_note(self) -> None:
+        simple = '<w:fldSimple w:instr=" SEQ Chapter \\H "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        reset, hidden = code(r" SEQ Figure \r 1 \h "), code(r" SEQ Figure \h ")
+        body = ("<w:p>" + run("Intro") + complex_field(reset, run("1")) + "</w:p>"
+                "<w:p>" + run("Next") + complex_field(hidden, run("1")) + simple + run(" end") + "</w:p>")
+        prose, meta = self.extract(body)
+        # \h hides the result even with a \r reset, which would otherwise keep the saved text.
+        self.assertEqual(prose, "Intro\n\nNext end\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual(len(meta["fields"]), 3)
+
+    def test_a_format_switch_overrides_the_hide_switch(self) -> None:
+        # Word shows a \h SEQ field's result when a general format switch (\*) is also present.
+        shown, locked = code(r" SEQ Figure \h \* ARABIC "), code(r" SEQ Figure \* roman \H ")
+        simple = '<w:fldSimple w:instr=" SEQ Table \\h \\* ARABIC "><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        reset = '<w:fldSimple w:instr=" SEQ Table \\r 3 \\h \\* ARABIC "><w:r><w:t>3</w:t></w:r></w:fldSimple>'
+        body = ("<w:p>" + run("Figure ") + complex_field(shown, run("1")) + "</w:p>"
+                "<w:p>" + run("Figure ") + locked_field(locked, run("ii")) + "</w:p>"
+                "<w:p>" + run("Table ") + simple + "</w:p><w:p>" + run("Table ") + reset + "</w:p>")
+        prose, meta = self.extract(body)
+        # Shown, it is renumbered like any SEQ field, unless locked or reset.
+        self.assertEqual(prose, "Figure [SEQ]\n\nFigure ii\n\nTable [SEQ]\n\nTable 3\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_a_quoted_switch_does_not_hide_or_reset(self) -> None:
+        body = ("<w:p>" + complex_field(code(r' SEQ "My \h list" \* ARABIC '), run("1")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' SEQ Figure \* "\r 5" '), run("2")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' SEQ "Quoted \" \h" '), run("3")) + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "[SEQ]\n\n[SEQ]\n\n[SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_locked_and_reset_seq_fields_keep_their_saved_text(self) -> None:
+        locked_simple = '<w:fldSimple w:instr=" SEQ Table " w:fldLock="true"><w:r><w:t>4</w:t></w:r></w:fldSimple>'
+        body = (f'<w:p>{run("Figure ")}{locked_field(code(" SEQ Figure "), run("3"))}</w:p>'
+                f'<w:p>{run("Table ")}{locked_simple}</w:p>'
+                + "<w:p>" + run("Figure ") + complex_field(code(r" SEQ Figure \r 5 "), run("5")) + "</w:p>"
+                f'<w:p>{run("Figure ")}<w:fldSimple w:instr=" SEQ Figure \\R5 "><w:r><w:t>5</w:t></w:r></w:fldSimple></w:p>'
+                # Unlocked by an explicit false, so it is renumbered like any other.
+                f'<w:p>{run("Figure ")}{locked_field(code(" SEQ Figure "), run("6"), lock="0")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Figure 3\n\nTable 4\n\nFigure 5\n\nFigure 5\n\nFigure [SEQ]\n")
+        self.assertIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_a_lock_does_not_change_other_volatile_fields(self) -> None:
+        prose, meta = self.extract(f'<w:p>{run("Page ")}{locked_field(code(" PAGE "), run("2"))}</w:p>')
+        self.assertEqual(prose, "Page [PAGE]\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_a_seq_nested_in_a_code_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" SEQ Figure "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(" SEQ Figure \\c "), run("2")) + code(' > 1 "many" "one" '),
+                               run("many"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        prose, meta = self.extract(f'<w:p>{run("Figures: ")}{nested}</w:p><w:p>{simple_nested}</w:p>')
+        self.assertEqual(prose, "Figures: many\n\nb\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            seq = complex_field(code(" SEQ Figure "), run(number))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Figure ")}{seq}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" SEQ Table "><w:r><w:t>{number}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> SEQ Figure </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" SEQ Figure "), deleted("1", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number)}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Figure ")}{seq}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Table ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Figure ")}{refreshed}</w:p>')
+
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Figure ")}'
+                    f'{complex_field(code(" SEQ Figure "), run("9"))}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Figure [SEQ]\n\nFigure [SEQ]\n\nTable [SEQ]\n\nOld gone\n\nFigure [SEQ]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Figure [SEQ]", "Compare Figure [SEQ]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Figure [SEQ]"), ("ins", "[SEQ]"), ("del", "[SEQ]"), ("del", ""), ("ins", "")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_ref_and_noteref_keep_their_saved_text(self) -> None:
+        ref, noteref = code(r" REF _Ref9 \h "), code(r" NOTEREF _Ref2 \h ")
+        body = (f'<w:p>{run("As ")}{complex_field(ref, run("Figure 3"))}{run(" shows.")}</w:p>'
+                f'<w:p>{run("See note ")}{complex_field(noteref, run("4"))}{run(".")}</w:p>'
+                f'<w:p>{run("See ")}<w:fldSimple w:instr=" REF _Ref9 \\h "><w:r><w:t>Figure 3</w:t></w:r></w:fldSimple></w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "As Figure 3 shows.\n\nSee note 4.\n\nSee Figure 3\n")
+        self.assertNotIn(SEQ_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_documents_with_only_volatile_fields_keep_their_companions(self) -> None:
+        # Pinned from v0.1.11 (before #100): PAGE, DATE, NUMPAGES and PAGEREF only, so the
+        # [PAGE] note and prose are unchanged.
+        volatile_docx(self.path)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "435a4dcf42176543771cd998d61db314c23e30c24505075b642d7d8e860266b7",
+            ".meta.json": "8eb3bd09da969fabb2aba669a5f415eea119b9d0de2acaa94adc1e2721b65095",
+        })
+
+
+class StylerefFieldTests(unittest.TestCase):
+    """Chapter numbers from STYLEREF fields with a paragraph-number switch read as [STYLEREF] (#103),
+    because Word renumbers them when a heading is inserted; a STYLEREF that shows a heading's text
+    keeps its saved result."""
+
+    OLD = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"]), ("Results", ["Rate"])]
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-styleref-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "thesis.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        chapter_docx(self.path, self.OLD)
+        result = extract(self.path)
+        self.assertEqual(result.prose, "# Intro\n\nFigure [STYLEREF]-[SEQ]: Setup.\n\n# Method\n\n"
+                                       "Figure [STYLEREF]-[SEQ]: Design.\n\nFigure [STYLEREF]-[SEQ]: Flow.\n\n"
+                                       "# Results\n\nFigure [STYLEREF]-[SEQ]: Rate.\n")
+        self.assertIn(STYLEREF_FIELD_NOTE, result.metadata["warnings"])
+        self.assertIn(SEQ_FIELD_NOTE, result.metadata["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+        # Field metadata records instructions, not results, so it is what it was before #103.
+        self.assertEqual(result.metadata["fields"],
+                         [field_entry(r"STYLEREF 1 \s"), field_entry(r"SEQ Figure \* ARABIC \s 1")] * 4)
+
+    def test_renumbered_chapters_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        chapter_docx(self.path, self.OLD)
+        before = extract(self.path).outputs()
+        for first in (2, 7):
+            chapter_docx(self.path, self.OLD, first=first)
+            self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_number_switches_read_as_the_token_in_any_case(self) -> None:
+        instructions = [r" STYLEREF 1 \s ", r' STYLEREF "Heading 1" \n ', r" STYLEREF 1 \r ", r" STYLEREF 1 \w ",
+                        r" STYLEREF 1 \w \t ", r" STYLEREF 1 \S ", r' styleref "heading 1" \N ', r" STYLEREF 1 \p \W ",
+                        r" STYLEREF 1 \l \R "]
+        quote = {'"': "&quot;"}
+        body = "".join("<w:p>" + run("Ch. ") + complex_field(code(instruction), run("3")) + "</w:p>"
+                       + "<w:p>" + run("Ch. ") + '<w:fldSimple w:instr="' + escape(instruction, quote) + '">'
+                       + "<w:r><w:t>3</w:t></w:r></w:fldSimple></w:p>" for instruction in instructions)
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(["Ch. [STYLEREF]"] * 2 * len(instructions)) + "\n")
+        self.assertIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]][:2], ["STYLEREF", "STYLEREF"])
+
+    def test_heading_text_quoted_and_locked_styleref_fields_keep_their_saved_text(self) -> None:
+        cases = [(r" STYLEREF 1 ", "Introduction"), (r" STYLEREF 1 \p ", "above"), (r" STYLEREF 1 \l ", "Results"),
+                 (r" STYLEREF 1 \t ", "Method"), (r' STYLEREF "Heading \n 1" ', "Intro"),
+                 (r' STYLEREF "Quoted \" \s" ', "Setup"), (r" STYLEREF 1 \* MERGEFORMAT ", "Rate")]
+        body = "".join("<w:p>" + run("See ") + complex_field(code(instruction), run(result)) + "</w:p>"
+                       for instruction, result in cases)
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="true"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        locked, unlocked = code(r" STYLEREF 1 \s "), code(r" STYLEREF 1 \n ")
+        body += (f'<w:p>{run("Ch. ")}{locked_field(locked, run("4"))}</w:p>'
+                 f'<w:p>{run("Ch. ")}{locked_simple}</w:p>'
+                 f'<w:p>{run("See ")}<w:fldSimple w:instr=" STYLEREF 1 "><w:r><w:t>Intro</w:t></w:r></w:fldSimple></w:p>'
+                 # Unlocked by an explicit false, so it is renumbered like any other.
+                 f'<w:p>{run("Ch. ")}{locked_field(unlocked, run("5"), lock="0")}</w:p>')
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "See Introduction\n\nSee above\n\nSee Results\n\nSee Method\n\nSee Intro\n\n"
+                                "See Setup\n\nSee Rate\n\nCh. 4\n\nCh. 2\n\nSee Intro\n\nCh. [STYLEREF]\n")
+
+    def test_saved_text_styleref_fields_add_no_note(self) -> None:
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="1"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        body = ("<w:p>" + complex_field(code(" STYLEREF 1 "), run("Intro")) + "</w:p>"
+                "<w:p>" + complex_field(code(r" STYLEREF 1 \p "), run("above")) + "</w:p>"
+                "<w:p>" + complex_field(code(r' STYLEREF "x \s" '), run("x")) + "</w:p>"
+                "<w:p>" + locked_field(code(r" STYLEREF 1 \s "), run("4")) + locked_simple + "</w:p>")
+        _, meta = self.extract(body)
+        self.assertNotIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_styleref_nested_in_a_code_or_a_hidden_result_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(r" STYLEREF 1 \s "), run("2")) + code(' > 1 "late" "early" '),
+                               run("late"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' > 2 "a" "b" '), run("b"))
+        # A field in a volatile field's result is hidden behind that field's token.
+        in_date = complex_field(code(" DATE "), run("Chapter ") + complex_field(code(r" STYLEREF 1 \s "), run("3")))
+        in_hidden_seq = complex_field(code(r" SEQ Chapter \h "), complex_field(code(r" STYLEREF 1 \n "), run("3")))
+        prose, meta = self.extract(f'<w:p>{run("Chapter: ")}{nested}</w:p><w:p>{simple_nested}</w:p>'
+                                   f'<w:p>{run("On ")}{in_date}</w:p><w:p>{run("Next")}{in_hidden_seq}</w:p>')
+        self.assertEqual(prose, "Chapter: late\n\nb\n\nOn [DATE]\n\nNext\n")
+        self.assertNotIn(STYLEREF_FIELD_NOTE, meta["warnings"])
+        # Each nested field's code is still recorded (a complex field when it ends).
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["STYLEREF", "IF", "STYLEREF", "IF", "STYLEREF", "DATE", "STYLEREF", "SEQ"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            styleref = complex_field(code(r" STYLEREF 1 \s "), run(number))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Chapter ")}{styleref}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" STYLEREF 1 \\n "><w:r><w:t>{number}</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> STYLEREF 1 \\s </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(r" STYLEREF 1 \s "), deleted("1", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number)}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Ch. ")}{styleref}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Ch. ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Chapter ")}{refreshed}</w:p>')
+
+        commented = complex_field(code(r" STYLEREF 1 \w "), run("9"))
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Ch. ")}'
+                    f'{commented}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Ch. [STYLEREF]\n\nChapter [STYLEREF]\n\nCh. [STYLEREF]\n\nOld gone\n\n"
+                                "Chapter [STYLEREF]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Ch. [STYLEREF]", "Compare Ch. [STYLEREF]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Chapter [STYLEREF]"), ("ins", "[STYLEREF]"), ("del", "[STYLEREF]"), ("del", ""),
+                          ("ins", "")])
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_documents_without_a_numbered_styleref_keep_their_companions(self) -> None:
+        # Pinned from the stack before #103: STYLEREF fields that show a heading's text, \p, \l
+        # and \t alone, a quoted switch, locked number switches (complex and w:fldSimple), and
+        # SEQ captions, under numbered headings.
+        locked_simple = '<w:fldSimple w:instr=" STYLEREF 1 \\s " w:fldLock="true"><w:r><w:t>2</w:t></w:r></w:fldSimple>'
+        body = (paragraph("Intro", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + "<w:p>" + run("See ") + complex_field(code(" STYLEREF 1 "), run("Intro")) + run(", ")
+                + complex_field(code(r" STYLEREF 1 \p "), run("above")) + run(", ")
+                + complex_field(code(r" STYLEREF 1 \l \t "), run("Intro")) + run(" and ")
+                + complex_field(code(r' STYLEREF "Heading \n 1" '), run("Intro")) + run(".") + "</w:p>"
+                + "<w:p>" + run("Figure ") + locked_field(code(r" STYLEREF 1 \s "), run("1")) + run("-")
+                + complex_field(code(r" SEQ Figure \* ARABIC \s 1 "), run("1")) + run(": Setup.") + "</w:p>"
+                + "<w:p>" + run("Table ") + locked_simple + run("-")
+                + complex_field(code(r" SEQ Table \* ARABIC \s 1 "), run("1")) + run(": Data.") + "</w:p>")
+        make_docx(self.path, body, extra={"word/styles.xml": CHAPTER_STYLES, "word/numbering.xml": CHAPTER_NUMBERING},
+                  relationships=(f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+                                 f'<Relationship Id="numbering" Type="{R}/numbering" Target="numbering.xml"/>'))
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "298c8b2665ed46365f442cb788110982fbcaec69ff00669e86cca0cdf8b9476b",
+            ".meta.json": "7e49eb460707c42deaec42763ea0e87196eec6c7b80ffb3cb2cbf4250daf8113",
+        })
+
+    def test_seq_only_documents_keep_their_companions(self) -> None:
+        # Pinned from the stack before #103 (after #100), so a SEQ-only document's prose and
+        # warnings are unchanged.
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "73555f1590c4de5e645de60f6525eef8e33b57a69dfca30af4e791eab862dca1",
+            ".meta.json": "f5533b56bc952aba668a31b959358226568f0dd929c5335c836e6a8094e3b530",
+        })
+
+
+def saved_number_body() -> str:
+    """LISTNUM and AUTONUM fields that keep their saved number (#109): LISTNUM with a \\s start-at
+    switch (complex and w:fldSimple, any case), and locked LISTNUM and AUTONUM fields."""
+    locked_simple = '<w:fldSimple w:instr=" AUTONUMLGL " w:fldLock="true"><w:r><w:t>4.</w:t></w:r></w:fldSimple>'
+    return ("<w:p>" + complex_field(code(r" LISTNUM NumberDefault \l 1 \s 5 "), run("5)")) + run(" The term is one year.") + "</w:p>"
+            + "<w:p>" + run("Art. ") + '<w:fldSimple w:instr=" LISTNUM LegalDefault \\S6 "><w:r><w:t>6.</w:t></w:r></w:fldSimple>'
+            + run(" Notices go by post.") + "</w:p>"
+            + "<w:p>" + locked_field(code(" LISTNUM "), run("2)")) + run(" Fees apply.") + "</w:p>"
+            + "<w:p>" + locked_field(code(r" AUTONUM \s : "), run("3:")) + run(" English law applies.") + "</w:p>"
+            + "<w:p>" + locked_simple + run(" Disputes go to arbitration.") + "</w:p>")
+
+
+class ListnumFieldTests(unittest.TestCase):
+    """Automatic paragraph numbers from LISTNUM and AUTONUM fields read as [LISTNUM], [AUTONUM], …
+    (#109), because Word renumbers them when a paragraph is inserted; a LISTNUM with a \\s start-at
+    switch and a locked field keep their saved result."""
+
+    OLD = ["The tenant pays rent monthly.", "The landlord repairs the roof.", "Notices go by post.",
+           "English law applies."]
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-listnum-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "lease.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def test_the_reproduction_reads_as_tokens(self) -> None:
+        from pilcrow.extract import extract
+
+        cases = [(LISTNUM_CLAUSE, ")", "[LISTNUM]", r"LISTNUM NumberDefault \l 1"), (" AUTONUM ", ".", "[AUTONUM]", "AUTONUM"),
+                 (" AUTONUMLGL ", ".", "[AUTONUMLGL]", "AUTONUMLGL"), (" AUTONUMOUT ", ".", "[AUTONUMOUT]", "AUTONUMOUT")]
+        for instruction, suffix, token, recorded in cases:
+            with self.subTest(instruction):
+                clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix)
+                result = extract(self.path)
+                self.assertEqual(result.prose, "".join(f"{token} {clause}\n\n" for clause in self.OLD)[:-1])
+                self.assertEqual(result.metadata["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+                self.assertNotIn(VOLATILE_FIELD_NOTE, result.metadata["warnings"])
+                # Field metadata records instructions, not results, so it is what it was before #109.
+                self.assertEqual(result.metadata["fields"], [field_entry(recorded)] * 4)
+
+    def test_renumbered_clauses_leave_companions_byte_identical(self) -> None:
+        from pilcrow.extract import extract
+
+        for instruction, suffix in ((LISTNUM_CLAUSE, ")"), (" AUTONUM ", "."), (r" LISTNUM LegalDefault ", ".")):
+            with self.subTest(instruction):
+                clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix, label="Clause ")
+                before = extract(self.path).outputs()
+                for first in (2, 9):
+                    clause_docx(self.path, self.OLD, instruction=instruction, suffix=suffix, label="Clause ", first=first)
+                    self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_switches_that_do_not_fix_the_number_read_as_the_token(self) -> None:
+        instructions = [(" LISTNUM ", "[LISTNUM]"), (r" LISTNUM LegalDefault \l 2 ", "[LISTNUM]"),
+                        (r' LISTNUM "My \s list" ', "[LISTNUM]"), (r' listnum NumberDefault \l "\s 3" ', "[LISTNUM]"),
+                        (r" LISTNUM \* MERGEFORMAT ", "[LISTNUM]"), (r" AUTONUM \s . ", "[AUTONUM]"),
+                        (r" AUTONUM \e ", "[AUTONUM]"), (r" autonumlgl \e \s : ", "[AUTONUMLGL]"),
+                        (r" AutoNumOut \s 5 ", "[AUTONUMOUT]")]
+        quote = {'"': "&quot;"}
+        body = "".join("<w:p>" + run("Art. ") + complex_field(code(instruction), run("3.")) + "</w:p>"
+                       + "<w:p>" + run("Art. ") + '<w:fldSimple w:instr="' + escape(instruction, quote) + '">'
+                       + "<w:r><w:t>3.</w:t></w:r></w:fldSimple></w:p>" for instruction, _ in instructions)
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "\n\n".join(f"Art. {token}" for _, token in instructions for _ in range(2)) + "\n")
+        self.assertEqual(meta["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]][:2], ["LISTNUM", "LISTNUM"])
+
+    def test_a_start_at_switch_and_a_locked_field_keep_the_saved_text(self) -> None:
+        body = saved_number_body() + ("<w:p>" + locked_field(code(" AUTONUM "), run("7."), lock="0")
+                                      + run(" Unlocked by an explicit false.") + "</w:p>")
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "5) The term is one year.\n\nArt. 6.\nNotices go by post.\n\n2) Fees apply.\n\n"
+                                "3: English law applies.\n\n4. Disputes go to arbitration.\n\n"
+                                "[AUTONUM] Unlocked by an explicit false.\n")
+        self.assertIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+
+    def test_saved_text_fields_add_no_note(self) -> None:
+        _, meta = self.extract(saved_number_body())
+        self.assertNotIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+        self.assertNotIn(VOLATILE_FIELD_NOTE, meta["warnings"])
+
+    def test_a_listnum_nested_in_a_code_or_a_hidden_result_shows_nothing(self) -> None:
+        simple = '<w:fldSimple w:instr=" AUTONUM "><w:r><w:t>1.</w:t></w:r></w:fldSimple>'
+        nested = complex_field(code(" IF ") + complex_field(code(" LISTNUM "), run("2)")) + code(' = "2)" "two" "other" '),
+                               run("two"))
+        simple_nested = complex_field(code(" IF ") + simple + code(' = "1." "a" "b" '), run("a"))
+        in_date = complex_field(code(" DATE "), run("Clause ") + complex_field(code(" LISTNUM "), run("3)")))
+        prose, meta = self.extract(f'<w:p>{run("Clause: ")}{nested}</w:p><w:p>{simple_nested}</w:p>'
+                                   f'<w:p>{run("On ")}{in_date}</w:p>')
+        self.assertEqual(prose, "Clause: two\n\na\n\nOn [DATE]\n")
+        self.assertNotIn(LISTNUM_FIELD_NOTE, meta["warnings"])
+        self.assertEqual([field["command"] for field in meta["fields"]],
+                         ["LISTNUM", "IF", "AUTONUM", "IF", "LISTNUM", "DATE"])
+
+    def test_comment_anchors_comment_text_and_tracked_changes_use_the_token(self) -> None:
+        from pilcrow.extract import extract
+
+        def body(number: str) -> str:
+            listnum = complex_field(code(LISTNUM_CLAUSE), run(f"{number})"))
+            inserted = f'<w:ins w:id="5" w:author="Ada">{run("Clause ")}{listnum}</w:ins>'
+            simple = (f'<w:ins w:id="6" w:author="Ben"><w:fldSimple w:instr=" AUTONUM "><w:r><w:t>{number}.</w:t>'
+                      '</w:r></w:fldSimple></w:ins>')
+            deleted_field = ('<w:del w:id="7" w:author="Cy"><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                             '<w:r><w:delInstrText xml:space="preserve"> AUTONUMLGL </w:delInstrText></w:r>'
+                             f'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:delText>{number}.</w:delText></w:r>'
+                             '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>')
+            # A renumbered result tracked as a change inside the field's result.
+            refreshed = complex_field(code(" LISTNUM "), deleted("1)", "Dee")
+                                      + f'<w:ins w:id="8" w:author="Dee">{run(number + ")")}</w:ins>')
+            return (f'<w:p>{start("1")}{run("See Art. ")}{listnum}{end("1")}</w:p><w:p>{inserted}</w:p>'
+                    f'<w:p>{run("Art. ")}{simple}</w:p><w:p>{run("Old ")}{deleted_field}{run("gone")}</w:p>'
+                    f'<w:p>{run("Clause ")}{refreshed}</w:p>')
+
+        commented = complex_field(code(" AUTONUMOUT "), run("9."))
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("Compare Art. ")}'
+                    f'{commented}</w:p></w:comment></w:comments>')
+        extra = {"word/comments.xml": comments}
+        prose, meta = self.extract(body("2"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(prose, "See Art. [LISTNUM]\n\nClause [LISTNUM]\n\nArt. [AUTONUM]\n\nOld gone\n\n"
+                                "Clause [LISTNUM]\n")
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["anchor"], comment["text"]), ("See Art. [LISTNUM]", "Compare Art. [AUTONUMOUT]"))
+        self.assertEqual([(entry["kind"], entry["text"]) for entry in meta["review"] if entry["kind"] != "comment"],
+                         [("ins", "Clause [LISTNUM]"), ("ins", "[AUTONUM]"), ("del", "[AUTONUMLGL]"), ("del", ""),
+                          ("ins", "")])
+        self.assertEqual(meta["warnings"].count(LISTNUM_FIELD_NOTE), 1)
+        before = extract(self.path).outputs()
+        make_docx(self.path, body("5"), extra=extra, relationships=COMMENTS_REL)
+        self.assertEqual(extract(self.path).outputs(), before)
+
+    def test_a_token_in_a_comment_alone_reads_as_the_token(self) -> None:
+        comments = (f'<w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Ada"><w:p>{run("See ")}'
+                    f'{complex_field(code(" LISTNUM "), run("3)"))}</w:p></w:comment></w:comments>')
+        _, meta = self.extract(f'<w:p>{start("1")}{run("Rent.")}{end("1")}</w:p>',
+                               extra={"word/comments.xml": comments}, relationships=COMMENTS_REL)
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual(comment["text"], "See [LISTNUM]")
+
+    def test_documents_whose_numbers_keep_their_saved_text_keep_their_companions(self) -> None:
+        # Pinned from the stack before #109: a \s start-at LISTNUM and locked LISTNUM/AUTONUM fields.
+        make_docx(self.path, saved_number_body())
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "dc9b36da1ca46ef7f5cd912676ed78c6aa851dccbc68f32b44b210b2080b3d90",
+            ".meta.json": "4c46cd48585af504fac1bedc0bbe327fc177d35548463672a25dc33abdf639f0",
+        })
+
+def unnumbered_body() -> str:
+    """Prose with no typed paragraph number at a line start (#107): numbers mid-line, years,
+    single-letter labels, ")"-labels, Word list numbering and a table, around ordinary sentences."""
+    cell = '<w:tbl><w:tr><w:tc>' + paragraph("Left cell. 3 items.") + '</w:tc><w:tc>' + paragraph("A. Right cell.") + '</w:tc></w:tr></w:tbl>'
+    return (paragraph("Introduction", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+            + paragraph("We had 3. Then more came. Step 1. Open the file.")
+            + paragraph("2020. It was a good year. See Art. 5 of the Act and ch. 4.")
+            + paragraph("A. General terms apply. I. Scope is narrow.")
+            + paragraph("1) First option. (a) Second option.")
+            + paragraph("MD. The doctor arrived. 1234. A long number.")
+            + list_item("First item. It has two sentences.", "1") + list_item("Second item.", "1")
+            + cell)
+
+
+def unnumbered_docx(path: Path) -> None:
+    make_docx(path, unnumbered_body(),
+              extra={"word/numbering.xml": numbering(abstract_num("0", level(0, fmt="decimal", text="%1.")),
+                                                     num("1", "0"))},
+              relationships=NUMBERING_REL)
+
+
+class TypedParagraphNumberTests(unittest.TestCase):
+    """A paragraph number typed at the start of a line stays on the line with its text (#107)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-typed-numbers-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "contract.docx"
+
+    def prose(self, body: str) -> str:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body)
+        return extract(self.path).prose
+
+    def test_typed_numbers_stay_with_their_text(self) -> None:
+        cell = '<w:tbl><w:tr><w:tc>' + paragraph("IV. Results. They hold.") + '</w:tc></w:tr></w:tbl>'
+        body = (paragraph("12. The Customer shall pay. Late fees apply.") + paragraph("2.3. Methods and data")
+                + paragraph("xii. The term") + paragraph("(1. First clause.") + cell)
+        self.assertEqual(self.prose(body), "12. The Customer shall pay.\nLate fees apply.\n\n2.3. Methods and data\n\n"
+                                           "xii. The term\n\n(1. First clause.\n\n[Table]\n\n[Row]\n\n[Cell]\n\n"
+                                           "IV. Results.\nThey hold.\n\n[/Row]\n\n[/Table]\n")
+
+    def test_a_typed_number_after_a_line_break_stays_with_its_text(self) -> None:
+        body = "<w:p>" + run("Recitals.") + "<w:r><w:br/></w:r>" + run("2. The parties agree.") + "</w:p>"
+        self.assertEqual(self.prose(body), "Recitals.\n2. The parties agree.\n")
+
+    def test_an_autonum_result_stays_with_its_text(self) -> None:
+        # A locked AUTONUM keeps its saved "1." (an unlocked one reads [AUTONUM] since #109).
+        autonum = locked_field(code(" AUTONUM "), run("1."))
+        simple = '<w:fldSimple w:instr=" AUTONUM " w:fldLock="1"><w:r><w:t>2.</w:t></w:r></w:fldSimple>'
+        body = (f"<w:p>{autonum}{run(' The term is one year.')}</w:p>"
+                f"<w:p>{simple}{run(' Notices go by post. They are in writing.')}</w:p>")
+        self.assertEqual(self.prose(body), "1. The term is one year.\n\n2. Notices go by post.\nThey are in writing.\n")
+
+    def test_an_automatic_number_token_stays_with_its_text(self) -> None:
+        # Issue #109: an unlocked LISTNUM or AUTONUM reads as its token, on the line with its clause.
+        body = "".join(f"<w:p>{complex_field(code(instruction), run(result))}{run(' The term is one year. It renews.')}</w:p>"
+                       for instruction, result in ((" AUTONUM ", "1."), (LISTNUM_CLAUSE, "2)"), (" AUTONUMLGL ", "3.")))
+        self.assertEqual(self.prose(body), "[AUTONUM] The term is one year.\nIt renews.\n\n"
+                                           "[LISTNUM] The term is one year.\nIt renews.\n\n"
+                                           "[AUTONUMLGL] The term is one year.\nIt renews.\n")
+
+    def test_documents_without_a_leading_number_label_keep_their_companions(self) -> None:
+        # Pinned from the stack before #107. Re-pinned when numbered list items read "1." (#113):
+        # the two decimal list items moved; metadata did not.
+        unnumbered_docx(self.path)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "42d3c4c8f17c00bbb0e562340c00f433305d09b9a93cc4582fa2b2de37ef8976",
+            ".meta.json": "8ebd2a9abe86ad06b4fa135e8f01247c14e87d2d0e8ce456f399778fcff0e6ed",
+        })
+        caption_docx(self.path, ["Setup", "Method", "Results"])
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "73555f1590c4de5e645de60f6525eef8e33b57a69dfca30af4e791eab862dca1",
+            ".meta.json": "f5533b56bc952aba668a31b959358226568f0dd929c5335c836e6a8094e3b530",
+        })
+
+
+def custom_level(pattern: str, text: str = "%1.") -> str:
+    """A level with a custom number format, as Word writes it: in mc:Choice, with a decimal Fallback."""
+    return (f'<w:lvl w:ilvl="0"><w:start w:val="1"/><mc:AlternateContent xmlns:mc="{MC}">'
+            f'<mc:Choice Requires="w14"><w:numFmt w:val="custom" w:format="{pattern}"/></mc:Choice>'
+            f'<mc:Fallback><w:numFmt w:val="decimal"/></mc:Fallback></mc:AlternateContent>'
+            f'<w:lvlText w:val="{text}"/></w:lvl>')
+
+
+STYLES_REL = f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+FOOTNOTES_REL = f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>'
+
+
+class ListMarkerTests(unittest.TestCase):
+    """A list item's prose marker shows its kind: "1." for a numbered level, "-" for anything else (#113)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-list-markers-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "list.docx"
+
+    def prose(self, body: str, numbering_xml: str | None, *, extra: dict[str, str] | None = None,
+              relationships: str = "") -> str:
+        from pilcrow.extract import extract
+
+        parts = dict(extra or {})
+        if numbering_xml is not None:
+            parts["word/numbering.xml"] = numbering_xml
+            relationships += NUMBERING_REL
+        make_docx(self.path, body, extra=parts, relationships=relationships)
+        return extract(self.path).prose
+
+    def test_numbered_formats_read_one(self) -> None:
+        cases = {
+            "decimal": level(0, "decimal", "%1."),
+            "lowerLetter": level(0, "lowerLetter", "%1)"),
+            "upperRoman": level(0, "upperRoman", "(%1)"),
+            "decimalZero": level(0, "decimalZero", "%1."),
+            "custom 001": custom_level("001, 002, 003, ..."),
+            "absent numFmt": '<w:lvl w:ilvl="0"><w:lvlText w:val="%1."/></w:lvl>',
+            "multi-level text": level(0, "decimal", "Article %1"),
+        }
+        for name, definition in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract_num("0", definition), num("1", "0"))),
+                                 "1. Item.\n")
+
+    def test_bullets_and_unnumbered_levels_read_dash(self) -> None:
+        cases = {
+            "bullet": level(0, "bullet", "•"),
+            "bullet with placeholder": level(0, "bullet", "%1"),
+            "none": level(0, "none", "%1."),
+            "placeholder-free text": level(0, "decimal", "Note:"),
+            "empty text": level(0, "decimal", ""),
+            "no lvlText": '<w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>',
+        }
+        for name, definition in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract_num("0", definition), num("1", "0"))),
+                                 "- Item.\n")
+
+    def test_unknown_levels_read_dash(self) -> None:
+        numbered = numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"))
+        cases = {
+            "no numbering part": (list_item("Item.", "1"), None),
+            "unknown numId": (list_item("Item.", "8"), numbered),
+            "unknown abstractNum": (list_item("Item.", "1"),
+                                    numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "6"))),
+            "unknown level": (list_item("Item.", "1", ilvl=3), numbered),
+            "numStyleLink": (list_item("Item.", "1"), numbering(
+                '<w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Steps"/></w:abstractNum>', num("1", "0"))),
+        }
+        for name, (body, numbering_xml) in cases.items():
+            with self.subTest(name):
+                indent = "      " if name == "unknown level" else ""
+                self.assertEqual(self.prose(body, numbering_xml), indent + "- Item.\n")
+
+    def test_level_override_changes_the_marker(self) -> None:
+        abstract = abstract_num("0", level(0, "bullet", "•"))
+        override = f'<w:lvlOverride w:ilvl="0">{level(0, "decimal", "%1.")}</w:lvlOverride>'
+        body = list_item("Plain.", "1") + list_item("Overridden.", "2")
+        self.assertEqual(self.prose(body, numbering(abstract, num("1", "0"), num("2", "0", override))),
+                         "- Plain.\n\n1. Overridden.\n")
+        # A start override alone keeps the abstract level's format.
+        start = '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'
+        self.assertEqual(self.prose(list_item("Item.", "1"), numbering(abstract, num("1", "0", start))), "- Item.\n")
+
+    def test_style_inherited_numbering(self) -> None:
+        styles = (f'<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="Step">'
+                  '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>'
+                  '<w:style w:type="paragraph" w:styleId="NoList">'
+                  '<w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:style></w:styles>')
+        body = (paragraph("Styled step.", '<w:pPr><w:pStyle w:val="Step"/></w:pPr>')
+                + paragraph("Inherited numId.", '<w:pPr><w:pStyle w:val="Step"/><w:numPr><w:ilvl w:val="1"/></w:numPr></w:pPr>')
+                # Own numPr with only ilvl while the style switches numbering off: a "-" item, as before.
+                + paragraph("Switched off.", '<w:pPr><w:pStyle w:val="NoList"/><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr>'))
+        numbering_xml = numbering(abstract_num("0", level(0, "decimal", "%1."), level(1, "lowerLetter", "%2)")),
+                                  num("1", "0"))
+        self.assertEqual(self.prose(body, numbering_xml, extra={"word/styles.xml": styles}, relationships=STYLES_REL),
+                         "1. Styled step.\n\n  1. Inherited numId.\n\n- Switched off.\n")
+
+    def test_nested_lists_keep_their_indentation(self) -> None:
+        numbering_xml = numbering(abstract_num("0", level(0), level(1, "decimal", "%2.")),
+                                  abstract_num("1", level(0, "decimal", "%1."), level(1)),
+                                  num("1", "0"), num("2", "1"))
+        body = (list_item("Bullet.", "1") + list_item("Numbered under a bullet.", "1", 1)
+                + list_item("Numbered.", "2") + list_item("Bullet under a number.", "2", 1))
+        self.assertEqual(self.prose(body, numbering_xml),
+                         "- Bullet.\n\n  1. Numbered under a bullet.\n\n1. Numbered.\n\n  - Bullet under a number.\n")
+
+    def test_continuation_lines_align_under_the_text(self) -> None:
+        numbering_xml = numbering(abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%2.")),
+                                  abstract_num("1", level(0)), num("1", "0"), num("2", "1"))
+        body = (list_item("Open the file. Then sign it.", "1") + list_item("Check it. Send it.", "1", 1)
+                + list_item("Pen. Paper.", "2"))
+        self.assertEqual(self.prose(body, numbering_xml),
+                         "1. Open the file.\n   Then sign it.\n\n  1. Check it.\n     Send it.\n\n- Pen.\n  Paper.\n")
+
+    def test_numbered_items_in_a_table_cell_and_a_footnote(self) -> None:
+        footnotes = (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{list_item("Noted step.", "1")}'
+                     f'{list_item("Noted bullet.", "2")}</w:footnote></w:footnotes>')
+        body = ("<w:tbl><w:tr><w:tc>" + list_item("Cell step.", "1") + list_item("Cell bullet.", "2")
+                + "</w:tc><w:tc>" + paragraph("Plain.") + "</w:tc></w:tr></w:tbl>"
+                + f'<w:p>{run("See note.")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>')
+        prose = self.prose(body, numbering(abstract_num("0", level(0, "decimal", "%1.")), abstract_num("1", level(0)),
+                                           num("1", "0"), num("2", "1")),
+                           extra={"word/footnotes.xml": footnotes}, relationships=FOOTNOTES_REL)
+        lines = prose.split("\n")
+        for expected in ("1. Cell step.", "- Cell bullet.", "1. Noted step.", "- Noted bullet."):
+            self.assertIn(expected, lines, prose)
+
+    def test_inserting_a_numbered_item_adds_one_prose_line(self) -> None:
+        def items(*texts: str) -> list[str]:
+            return self.prose("".join(list_item(text, "1") for text in texts),
+                              numbering(abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"))).split("\n")
+
+        old = items("Open the file.", "Sign it.", "Send it.")
+        new = items("Read the terms.", "Open the file.", "Sign it.", "Send it.")
+        self.assertEqual(new, ["1. Read the terms.", "", *old])
+
+    def test_documents_with_only_bullets_or_no_lists_keep_their_companions(self) -> None:
+        # Pinned from the stack before #113.
+        body = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                + paragraph("Supplies. Bring them.") + list_item("Pen. A blue one.", "1") + list_item("Ink.", "1", 1)
+                + list_item("Placeholder-free.", "2") + list_item("Unknown.", "9")
+                + "<w:tbl><w:tr><w:tc>" + list_item("Cell bullet.", "1") + "</w:tc><w:tc/></w:tr></w:tbl>")
+        bullets = numbering(abstract_num("0", level(0), level(1, "bullet", "o")),
+                            abstract_num("1", level(0, "decimal", "Note:")), num("1", "0"), num("2", "1"))
+        make_docx(self.path, body, extra={"word/numbering.xml": bullets}, relationships=NUMBERING_REL)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "15d617709ed4b32c3f20f9fcb9ad6941f12e2813cbd8063c0cd129c8b1538295",
+            ".meta.json": "a46aec1deb8c293133266726eb7f516835d977873bc7e7ab5a0b6aee189ee083",
+        })
+        unnumbered = (paragraph("Title", '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+                      + paragraph("1. A typed number. Then more.")
+                      + "<w:tbl><w:tr><w:tc>" + paragraph("Cell.") + "</w:tc><w:tc/></w:tr></w:tbl>")
+        make_docx(self.path, unnumbered)
+        self.assertEqual(extract_outputs(self.path), {
+            ".prose.md": "b122fd0d33b917af807493490a7313cded7e650ea282212f297c6d4aef51b80e",
+            ".meta.json": "9f104b2b07af8d0e119cde3d507f6be7b113369550a77c4d60c5b70983ff4143",
         })
 
 
@@ -5230,7 +6038,8 @@ class NoteTests(unittest.TestCase):
         make_docx(self.path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL
                   + rel("headerRef", "header", "header1.xml") + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertEqual(extract_outputs(self.path), {
-            ".prose.md": "6eaca7313f4f7a48a548b9717acb3512888069b4f2a0fc5771b5b126697c5c29",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "5ea752e4e0a200530b0e8f11171491ebd44b438beb2b96572783f4635cc96d85",
             ".meta.json": "c26a802c2ca31c3ca7a48ba565dfb16458bd2a2b7ac86b1f63cbc7d71fe826b9",
         })
 
@@ -5472,7 +6281,7 @@ class HeaderFooterTests(unittest.TestCase):
         quote = complex_field(code(' QUOTE "x" '), run("x"))
         after = self.extraction(body, {"word/header1.xml": header, "word/footer1.xml": footer(quote)},
                                 extra=extra, relationships=relationships, name="after.docx")
-        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n[Row]\n\n[Cell]\n\nCell head\n\n[/Row]\n\n[/Table]\n\n"
+        self.assertEqual(before.prose, "[Header]\n\n[Table]\n\n| Cell head |\n\n[/Table]\n\n"
                                        "Noted head[^footnote]\n\n[Footnote]\n\nHead note.\n\n[/Footnote]\n\n[/Header]\n\n"
                                        "Body.\n\n[Footer]\n\nSigned\n\n[/Footer]\n")
         comment = next(entry for entry in before.metadata["review"] if entry["kind"] == "comment")
@@ -5511,7 +6320,8 @@ class HeaderFooterTests(unittest.TestCase):
         make_docx(path, body, extra=extra, relationships=COMMENTS_REL + NUMBERING_REL + SETTINGS_REL
                   + rel("footnotes", "footnotes", "footnotes.xml"))
         self.assertEqual(extract_outputs(path), {
-            ".prose.md": "50efc00aaf1a8cd70261158fc136acfd4e3e9e1eaad8140e4d436c348bb7c40c",
+            # Re-pinned when single-line table rows became one line (#111); metadata did not move.
+            ".prose.md": "41c559c3ae5378c620ddaabfafc963d5f3725e49e286bd47f61caf636b066f5d",
             ".meta.json": "c4979476aa2782fa5bb1b72fcb7e0e005417b9274db8ba5d6ae2476558b4a715",
         })
 

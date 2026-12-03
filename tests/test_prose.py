@@ -47,11 +47,38 @@ def legacy_sentences(text: str) -> list[str]:
     return result
 
 
-def reference_sentences(text: str) -> list[str]:
-    """``legacy_sentences`` plus the rules of issue #54, written naively as an oracle.
+def roman(number: int) -> str:
+    """``number`` (1-3999) as an uppercase Roman numeral."""
+    digits = []
+    for value, symbol in ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+                          (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+        count, number = divmod(number, value)
+        digits.append(symbol * count)
+    return "".join(digits)
+
+
+# Issue #107: Roman paragraph numbers from 1 to 399, the ones without D or M.
+ROMAN_LABELS = frozenset(roman(n) for n in range(1, 400)) | frozenset(roman(n).lower() for n in range(1, 400))
+
+
+def is_paragraph_number(prefix: str) -> bool:
+    """Whether ``prefix``, a line's text up to a boundary's whitespace, is only a typed paragraph number."""
+    if prefix[:1] in {"(", "["}:
+        prefix = prefix[1:]
+    if not prefix.endswith("."):
+        return False
+    groups = prefix[:-1].split(".")
+    if all(group and len(group) <= 3 and all(char in "0123456789" for char in group) for group in groups):
+        return True
+    return prefix[:-1] in ROMAN_LABELS
+
+
+def reference_sentences(text: str, *, paragraph_numbers: bool = True) -> list[str]:
+    """``legacy_sentences`` plus the rules of issues #54 and #107, written naively as an oracle.
 
     Each rule is a regex over the whole line before or after the boundary, not the
-    linear scan ``sentences`` uses, so the two implementations stay independent.
+    linear scan ``sentences`` uses, so the two implementations stay independent. Without
+    ``paragraph_numbers`` it is the algorithm before issue #107.
     """
     result = []
     for line in text.split("\n"):
@@ -62,6 +89,9 @@ def reference_sentences(text: str) -> list[str]:
             prefix = line[:match.start() + 1]
             suffix = line[end:]
             token = re.search(r"([\w.]+)\.$", prefix)
+            # Issue #107: a typed paragraph number at the start of the line keeps its text.
+            if paragraph_numbers and is_paragraph_number(line[:end].rstrip()):
+                continue
             # Rule 1: the next word starts lowercase.
             if re.match(r"\S", suffix) and suffix[0].islower():
                 continue
@@ -73,7 +103,9 @@ def reference_sentences(text: str) -> list[str]:
                           or (re.fullmatch(r"approx|ca|chap|ch|secs?|arts?|paras?|fn|nos|"
                                            r"jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec",
                                            token[1], re.IGNORECASE)
-                              and re.match(r"\d", suffix))):
+                              # Issue #100: a [SEQ] caption number joins like a digit, as do
+                              # issue #103's [STYLEREF] and issue #109's [LISTNUM] and [AUTONUM…].
+                              and re.match(r"\d|\[(?:SEQ|STYLEREF|LISTNUM|AUTONUM(?:LGL|OUT)?)\]", suffix))):
                 continue
             result.append(line[start: end].strip())
             start = end
@@ -103,6 +135,20 @@ JOINED = [
     "Une phrase. élégante suite.",
 ]
 
+# Issue #107: each of these is one line (they were split after the typed paragraph number before).
+NUMBERED = [
+    "1. Introduction",
+    "2.3. Methods and data",
+    "4.2.1. Scope of work.",
+    "IV. Results",
+    "xii. The term",
+    "CCCXCIX. The last one.",
+    "XL. Forty.",
+    "(1. First clause.",
+    "[ii. Second clause.",
+    "999. The Customer pays.",
+]
+
 # Exact output, including the splits issue #54 keeps.
 EXPECTED = {
     "Acme Inc. She left.": ["Acme Inc.", "She left."],
@@ -120,6 +166,49 @@ EXPECTED = {
     "Done in Dec. 2. And May. 3 more.": ["Done in Dec. 2.", "And May.", "3 more."],
     "The unit is \u212a. Next.": ["The unit is \u212a.", "Next."],
     **{text: [text] for text in JOINED},
+    # Issue #100: a caption number from a SEQ field reads [SEQ] and joins like the digits it stands for.
+    "See Ch. [SEQ] and Sec. [SEQ] for nos. [SEQ] and 4.": ["See Ch. [SEQ] and Sec. [SEQ] for nos. [SEQ] and 4."],
+    "Figure [SEQ]: Results. As Figure 4 shows, the rate rises.": ["Figure [SEQ]: Results.",
+                                                                  "As Figure 4 shows, the rate rises."],
+    "Fig. [SEQ]: Setup. Table [SEQ]. Next.": ["Fig. [SEQ]: Setup.", "Table [SEQ].", "Next."],
+    # Only [SEQ] and [STYLEREF]: other field tokens and brackets still end a sentence after a number abbreviation.
+    "It is approx. [PAGE] pages. See Ch. [1] next.": ["It is approx.", "[PAGE] pages.", "See Ch.", "[1] next."],
+    # Issue #103: a chapter number from a STYLEREF field reads [STYLEREF] and joins the same way.
+    "See Ch. [STYLEREF] for details.": ["See Ch. [STYLEREF] for details."],
+    "See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF]. Next.": ["See Sec. [STYLEREF]-[SEQ] and ch. [STYLEREF].", "Next."],
+    "Figure [STYLEREF]-[SEQ]: Setup. As Chap. [DATE] shows. See Ch. [STYLE] next.": [
+        "Figure [STYLEREF]-[SEQ]: Setup.", "As Chap.", "[DATE] shows.", "See Ch.", "[STYLE] next."],
+    # Issue #109: a paragraph number from a LISTNUM or AUTONUM field joins the same way, and a
+    # token at a line start stays on the line with its clause.
+    "See Art. [LISTNUM] for details.": ["See Art. [LISTNUM] for details."],
+    "Under Para. [AUTONUM] and art. [AUTONUMLGL]. Next.": ["Under Para. [AUTONUM] and art. [AUTONUMLGL].", "Next."],
+    "See Sec. [AUTONUMOUT] now. See Art. [LISTNUMS] next.": ["See Sec. [AUTONUMOUT] now.", "See Art.", "[LISTNUMS] next."],
+    "[LISTNUM] The tenant pays. Rent is due.": ["[LISTNUM] The tenant pays.", "Rent is due."],
+    "Clause [AUTONUM] The term is one year.": ["Clause [AUTONUM] The term is one year."],
+    **{text: [text] for text in NUMBERED},
+    # Issue #107: only the line's first boundary, and only after a number label; later ones split as before.
+    "12. The Customer shall pay. Late fees apply.": ["12. The Customer shall pay.", "Late fees apply."],
+    "IV. Results. Discussion follows.": ["IV. Results.", "Discussion follows."],
+    "1. 2. Text": ["1. 2.", "Text"],
+    "First line.\n3. Second line.": ["First line.", "3. Second line."],
+    # Not a label at the start of the line, so these split as before.
+    "We had 3. Then more came.": ["We had 3.", "Then more came."],
+    "Step 1. Open the file.": ["Step 1.", "Open the file."],
+    "2020. It was a good year.": ["2020.", "It was a good year."],
+    "1.2020. Too long a group.": ["1.2020.", "Too long a group."],
+    "MD. The doctor.": ["MD.", "The doctor."],
+    "CD. Track one.": ["CD.", "Track one."],
+    "Mix. The paint.": ["Mix.", "The paint."],
+    "IIII. Not a numeral.": ["IIII.", "Not a numeral."],
+    "IC. Not a numeral.": ["IC.", "Not a numeral."],
+    "12.) Closed. Next.": ["12.)", "Closed.", "Next."],
+    "12.. Two stops.": ["12..", "Two stops."],
+    "10! Exclamation. IV? Question.": ["10!", "Exclamation.", "IV?", "Question."],
+    "((1. Two brackets.": ["((1.", "Two brackets."],
+    "\uff11\uff12. Full-width digits.": ["\uff11\uff12.", "Full-width digits."],
+    # Already one line before #107: a single letter joins as an initial.
+    "A. General": ["A. General"],
+    "I. Scope": ["I. Scope"],
 }
 
 # CORPUS entries whose output issue #54 changes; every other entry is unchanged.
@@ -194,7 +283,9 @@ FRAGMENTS = [
     "Ω", "Жук", "日本", "snake_case", "a.b", "...", "", "“", "”", "‘", "’", "\"", "'", "(", ")",
     "[", "]", "[1]", "cf", "Cf", "VIZ", "approx", "ca", "Ch", "chap", "Sec", "secs", "Art",
     "arts", "para", "Paras", "fn", "nos", "Jan", "sept", "Sep", "DEC", "May", "Inc", "Ph.D",
-    "5", "2020", "3.2", "élan", "in", "ß",
+    "5", "2020", "3.2", "élan", "in", "ß", "[SEQ]", "[PAGE]", "[STYLEREF]", "[LISTNUM]",
+    "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]",
+    "12", "4.2.1", "1234", "IV", "xii", "XL", "IIII", "MD", "CV", "Mix", "(1", "[ii", "((2",
 ]
 PUNCTUATION = ["", "", ".", ".", ".", "!", "?", "...", "?!", ".”", ".’", '."', ".'", ".)", ".]",
                "!)", "?”", ".”)", ","]
@@ -222,6 +313,23 @@ class SentenceTests(unittest.TestCase):
         for text in JOINED:
             with self.subTest(text=text):
                 self.assertGreater(len(legacy_sentences(text)), 1)
+
+    def test_numbered_cases_were_split_before(self) -> None:
+        for text in NUMBERED:
+            with self.subTest(text=text):
+                self.assertGreater(len(reference_sentences(text, paragraph_numbers=False)), 1)
+
+    def test_text_without_a_leading_number_label_is_unchanged_by_107(self) -> None:
+        # Companions of documents without a typed paragraph number at a line start stay byte-identical.
+        rng = random.Random(20261202)
+        texts = [*CORPUS, *(random_text(rng) for _ in range(5000))]
+        unaffected = [text for text in texts
+                      if not any(is_paragraph_number(first) for first in
+                                 (normalize(line).split(" ")[0] for line in text.split("\n")))]
+        self.assertGreater(len(unaffected), 4000)
+        for text in unaffected:
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), reference_sentences(text, paragraph_numbers=False))
 
     def test_corpus_unaffected_by_54_is_unchanged(self) -> None:
         # Companions of documents without the forms issue #54 joins stay byte-identical.

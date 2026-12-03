@@ -11,6 +11,10 @@ NUMBER_ABBREVIATIONS = frozenset(
     "approx ca ch chap sec secs art arts para paras fn nos "
     "jan feb mar apr jun jul aug sep sept oct nov dec".split()
 )
+# A caption number from a SEQ field, a chapter number from a STYLEREF field or a paragraph number
+# from a LISTNUM or AUTONUM field, shown in place of its digits, so "Ch. [SEQ]", "Ch. [STYLEREF]"
+# and "Art. [LISTNUM]" stay one sentence like "Ch. 3".
+NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]")
 # Split only after terminal punctuation followed by whitespace. Keep closing quotes
 # and reference brackets with the sentence. Decimal points have no following space.
 BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
@@ -18,6 +22,15 @@ BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
 # token never reaches back past the previous boundary.
 TOKEN_CHAR = re.compile(r"[\w.]")
 INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
+# A paragraph number typed at the start of a line, with the whitespace after its full stop:
+# "12.", "2.3.", "IV." or "xii.", optionally after one "(" or "[". Each Arabic group has
+# 1-3 digits, so a year such as "2020." still ends a sentence. A Roman numeral is a valid
+# one from I to CCCXCIX, all upper or all lower case; D and M are left out, so words such as
+# "MD." or "CD." are not read as numbers. Single letters already join as initials.
+PARAGRAPH_NUMBER = re.compile(
+    r"[(\[]?(?:(?:[0-9]{1,3}\.)+"
+    r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
+    r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)\s+")
 
 
 def normalize(text: str) -> str:
@@ -43,8 +56,13 @@ def sentences(text: str) -> list[str]:
     for line in text.split("\n"):
         line = normalize(line)
         start = 0
+        # A label holds no whitespace, so only the line's first boundary can end one.
+        label = PARAGRAPH_NUMBER.match(line)
         for match in BOUNDARY.finditer(line):
             end = match.end()
+            # "12. The Customer shall pay." keeps its typed number on the line with its text.
+            if label and end == label.end():
+                continue
             # A boundary ends in whitespace, so ``end`` is the next word's first character.
             following = line[end:end + 1]
             # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
@@ -54,7 +72,8 @@ def sentences(text: str) -> list[str]:
             if token:
                 lower = token.lower()
                 if (lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
-                        or (lower in NUMBER_ABBREVIATIONS and following.isdecimal())):
+                        or (lower in NUMBER_ABBREVIATIONS
+                            and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end)))):
                     continue
             result.append(line[start: end].strip())
             start = end

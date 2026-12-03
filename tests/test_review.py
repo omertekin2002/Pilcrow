@@ -20,6 +20,7 @@ try:
     from .test_cli import (
         COMMENTS_EXT_REL,
         COMMENTS_REL,
+        LISTNUM_CLAUSE,
         NUMBERING_REL,
         OBJECT_BODY,
         OBJECT_RELS,
@@ -28,10 +29,13 @@ try:
         abstract_num,
         alt_chunk,
         anchored,
+        caption_docx,
+        chapter_docx,
         chart,
         chart_parts,
         checkbox,
         claim,
+        clause_docx,
         code,
         comments_extended,
         comments_part,
@@ -70,6 +74,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
     from test_cli import (  # type: ignore[no-redef]
         COMMENTS_EXT_REL,
         COMMENTS_REL,
+        LISTNUM_CLAUSE,
         NUMBERING_REL,
         OBJECT_BODY,
         OBJECT_RELS,
@@ -78,10 +83,13 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         abstract_num,
         alt_chunk,
         anchored,
+        caption_docx,
+        chapter_docx,
         chart,
         chart_parts,
         checkbox,
         claim,
+        clause_docx,
         code,
         comments_extended,
         comments_part,
@@ -529,7 +537,7 @@ class ReviewTests(unittest.TestCase):
                                   '<w:del w:id="2" w:author="Rev"><w:r><w:delText>B</w:delText></w:r></w:del>'
                                   "</w:p></w:tc></w:tr>"))
         report = self.review()
-        self.assertIn("\n-[Row]\n-\n-[Cell]\n-\n-B\n", report)
+        self.assertIn("\n-| B |\n", report)
         self.assertEqual(self.section(report, "Tracked changes"), ['+ added tracked deletion by Rev: "B"'])
 
     def test_hyperlink_target_change(self) -> None:
@@ -912,9 +920,57 @@ class ReviewTests(unittest.TestCase):
             make_docx(path, body, extra={"word/numbering.xml": numbering(abstract_num("0", lvl), num("1", "0"))},
                       relationships=NUMBERING_REL)
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # Since #113 the marker kind is prose: both items read as changed lines.
+        self.assertEqual(self.section(report, "Prose")[3:], ["-- First.", "+1. First.", " ", "-- Second.", "+1. Second."])
         self.assertEqual(self.section(report, "Lists"),
                          ['~ list 1 level 0: bullet → decimal; level text "•" → "%1."'])
+
+    def steps_docx(self, path: Path, steps: list[str], supplies: list[str], supplies_numbered: bool = False) -> None:
+        """The #113 reproduction: a numbered list of steps, a paragraph, then a list of supplies."""
+        body = (paragraph("Steps:") + "".join(list_item(text, "1") for text in steps)
+                + paragraph("Supplies:") + "".join(list_item(text, "2") for text in supplies))
+        definitions = numbering(abstract_num("0", level(0, "decimal", "%1.")), abstract_num("1", level(0)),
+                                abstract_num("2", level(0, "decimal", "%1.")),
+                                num("1", "0"), num("2", "2" if supplies_numbered else "1"))
+        make_docx(path, body, extra={"word/numbering.xml": definitions}, relationships=NUMBERING_REL)
+
+    def test_a_numbered_list_reads_apart_from_a_bullet_list(self) -> None:
+        self.steps_docx(self.old, ["Open the file.", "Sign it."], ["Pen.", "Paper."])
+        self.steps_docx(self.new, ["Open the file.", "Sign it."], ["Pen.", "Paper."], supplies_numbered=True)
+        from pilcrow.extract import extract
+
+        self.assertEqual(extract(self.old).prose,
+                         "Steps:\n\n1. Open the file.\n\n1. Sign it.\n\nSupplies:\n\n- Pen.\n\n- Paper.\n")
+        report = self.review()
+        self.assertNotIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Prose")[3:],
+                         [" ", " Supplies:", " ", "-- Pen.", "+1. Pen.", " ", "-- Paper.", "+1. Paper."])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual(self.section(marked, "Prose")[3:],
+                         [" ", " Supplies:", " ", "~ [---]{+1.+} Pen.", " ", "~ [---]{+1.+} Paper."])
+
+    def test_inserting_a_numbered_item_adds_one_line(self) -> None:
+        self.steps_docx(self.old, ["Open the file.", "Sign it.", "Send it."], ["Pen."])
+        self.steps_docx(self.new, ["Read the terms.", "Open the file.", "Sign it.", "Send it."], ["Pen."])
+        diff = [line for line in self.section(self.review(), "Prose")[3:] if line[:1] in {"-", "+"}]
+        # One added item line and its blank separator; no other line changes.
+        self.assertEqual(diff, ["+", "+1. Read the terms."])
+
+    def test_a_typed_number_in_a_numbered_item_lines_up(self) -> None:
+        # The #107 reproduction inside a numbered list: typed clause numbers after the "1." marker.
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join(list_item(f"{n}. {text}", "1") for n, text in enumerate(texts, start=12)),
+                      extra={"word/numbering.xml": numbering(abstract_num("0", level(0, "decimal", "%1.")),
+                                                             num("1", "0"))},
+                      relationships=NUMBERING_REL)
+
+        old = ["This agreement covers support.", "The term is one year.", "Notices go by post."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "The Customer pays monthly.", *old[1:]])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual(self.section(marked, "Prose")[3:], [
+            " 1. 12. This agreement covers support.", "+", "+1. 13. The Customer pays monthly.", " ",
+            "~ 1. [-13-]{+14+}. The term is one year.", " ", "~ 1. [-14-]{+15+}. Notices go by post."])
 
     def test_a_warning_only_in_new_is_listed(self) -> None:
         make_docx(self.old, paragraph("Figure:"))
@@ -948,9 +1004,9 @@ class ReviewTests(unittest.TestCase):
         self.pilcrow("check", source, code=1)
 
     def test_a_changed_non_volatile_result_is_still_a_prose_change(self) -> None:
-        def body(ref: str, seq: str, citation: str) -> str:
-            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Figure ")
-                    + complex_field(code(r" SEQ Figure \* ARABIC "), run(seq)) + run(" shows it ")
+        def body(ref: str, note: str, citation: str) -> str:
+            return ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run(ref)) + run(". Note ")
+                    + complex_field(code(r" NOTEREF _Ref2 \h "), run(note)) + run(" shows it ")
                     + '<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {} "><w:r><w:t>'
                     + citation + "</w:t></w:r></w:fldSimple>" + run(".") + "</w:p>")
 
@@ -959,8 +1015,162 @@ class ReviewTests(unittest.TestCase):
         report = self.review()
         self.assertIn("-See section 2.", report)
         self.assertIn("+See section 4.", report)
-        self.assertIn("+Figure 5 shows it (Jones, 2025).", report)
+        self.assertIn("+Note 5 shows it (Jones, 2025).", report)
         self.assertNotIn("Fields:", report)
+
+    def test_inserting_an_early_caption_adds_one_caption_line(self) -> None:
+        # The #100 reproduction: one figure inserted before three captioned ones.
+        caption_docx(self.old, ["Setup", "Method", "Results"])
+        caption_docx(self.new, ["Overview", "Setup", "Method", "Results"], ref="4")
+        report = self.review()
+        prose = report.split("\n\nFields:")[0]
+        diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+        # The cross-reference keeps its saved text, so its refreshed result is still one changed line.
+        self.assertEqual(diff, ["+Figure [SEQ]: Overview.", "+", "-As Figure 3 shows, the rate rises.",
+                                "+As Figure 4 shows, the rate rises."])
+        self.assertEqual(self.section(report, "Fields"), ["+ added field 4 (SEQ) in word/document.xml"])
+
+    def test_inserting_a_typed_number_clause_renumbers_the_later_ones(self) -> None:
+        # The #107 reproduction: a clause inserted before clauses with typed numbers, the later ones renumbered.
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join(paragraph(f"{n}. {text}") for n, text in enumerate(texts, start=1)))
+
+        old = ["This agreement covers support.", "The term is one year.", "Notices go by post.", "English law applies."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "The Customer pays monthly.", *old[1:]])
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose"), [
+            "--- OLD", "+++ NEW", "@@ -1,7 +1,9 @@", " 1. This agreement covers support.", "+",
+            "+2. The Customer pays monthly.", " ", "~ [-2-]{+3+}. The term is one year.", " ",
+            "~ [-3-]{+4+}. Notices go by post.", " ", "~ [-4-]{+5+}. English law applies."])
+        # Clauses of several sentences: the number stays on the clause's first line.
+        old = ["Scope. This covers support.", "Term. It lasts one year.", "Notices. Write to us."]
+        clauses(self.old, old)
+        clauses(self.new, [old[0], "Payment. The Customer pays monthly.", *old[1:]])
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose")[3:], [
+            " 1. Scope.", " This covers support.", "+", "+2. Payment.", "+The Customer pays monthly.", " ",
+            "~ [-2-]{+3+}. Term.", " It lasts one year.", " ", "~ [-3-]{+4+}. Notices.", " Write to us."])
+
+    def test_an_inserted_autonum_clause_reads_as_one_line(self) -> None:
+        def clauses(path: Path, texts: list[str]) -> None:
+            make_docx(path, "".join("<w:p>" + complex_field(code(" AUTONUM "), run(f"{n}.")) + run(f" {text}") + "</w:p>"
+                                    for n, text in enumerate(texts, start=1)))
+
+        old = ["The term is one year.", "Notices go by post."]
+        clauses(self.old, old)
+        clauses(self.new, ["The Customer pays monthly.", *old])
+        self.assertEqual(self.section(self.review(), "Fields"), ["+ added field 3 (AUTONUM) in word/document.xml"])
+        # Since #109 the number reads [AUTONUM], so the later clauses are unchanged lines.
+        result = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertEqual(self.section(result.stdout.decode("utf-8"), "Prose")[3:], [
+            "+[AUTONUM] The Customer pays monthly.", "+", " [AUTONUM] The term is one year.", " ",
+            " [AUTONUM] Notices go by post."])
+
+    def test_inserting_an_automatic_number_clause_adds_one_clause_line(self) -> None:
+        # The #109 reproduction: one clause inserted in front of four numbered by LISTNUM or AUTONUM fields.
+        old = ["The tenant pays rent monthly.", "The landlord repairs the roof.", "Notices go by post.",
+               "English law applies."]
+        cases = [(LISTNUM_CLAUSE, ")", "[LISTNUM]", "", "LISTNUM"), (" AUTONUM ", ".", "[AUTONUM]", "", "AUTONUM"),
+                 (" AUTONUMLGL ", ".", "[AUTONUMLGL]", "", "AUTONUMLGL"),
+                 (" LISTNUM LegalDefault ", ".", "[LISTNUM]", "Clause ", "LISTNUM")]
+        for instruction, suffix, token, label, command in cases:
+            with self.subTest(instruction=instruction, label=label):
+                clause_docx(self.old, old, instruction=instruction, suffix=suffix, label=label)
+                clause_docx(self.new, ["Definitions apply throughout.", *old], instruction=instruction, suffix=suffix,
+                            label=label)
+                report = self.review()
+                prose = report.split("\n\nFields:")[0]
+                diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+                self.assertEqual(diff, [f"+{label}{token} Definitions apply throughout.", "+"])
+                self.assertEqual(self.section(report, "Fields"), [f"+ added field 5 ({command}) in word/document.xml"])
+                marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+                self.assertEqual(self.section(marked, "Prose")[3:], [
+                    f"+{label}{token} Definitions apply throughout.", "+", f" {label}{token} {old[0]}", " ",
+                    f" {label}{token} {old[1]}"])
+
+    def test_renumbered_automatic_numbers_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        clauses = ["The tenant pays rent monthly.", "Notices go by post."]
+        clause_docx(self.old, clauses)
+        clause_docx(self.new, clauses, first=4)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "lease.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_listnum_start_at_switch_keeps_its_number_and_makes_check_stale(self) -> None:
+        clauses = ["The tenant pays rent monthly."]
+        clause_docx(self.old, clauses)
+        clause_docx(self.new, clauses, instruction=r" LISTNUM NumberDefault \l 1 \s 5 ", first=5)
+        report = self.review()
+        self.assertIn("-[LISTNUM] The tenant pays rent monthly.\n+5) The tenant pays rent monthly.", report)
+        self.assertEqual(self.section(report, "Fields"),
+                         ["~ field 1 (LISTNUM) in word/document.xml: instruction changed"])
+        source = self.root / "lease.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
+
+    def test_renumbered_captions_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        caption_docx(self.old, ["Setup", "Method", "Results"])
+        caption_docx(self.new, ["Setup", "Method", "Results"], numbers=["4", "5", "6"])
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_seq_fields_changed_code_is_named_and_makes_check_stale(self) -> None:
+        caption_docx(self.old, ["Setup"])
+        caption_docx(self.new, ["Setup"], identifier="Table")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"), ["~ field 1 (SEQ) in word/document.xml: instruction changed"])
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
+
+    def test_inserting_a_chapter_adds_only_its_heading_and_caption(self) -> None:
+        # The #103 reproduction: one chapter inserted before three with chapter-numbered captions.
+        chapters = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"]), ("Results", ["Rate"])]
+        chapter_docx(self.old, chapters)
+        chapter_docx(self.new, [("Background", ["Context"]), *chapters])
+        report = self.review()
+        prose = report.split("\n\nFields:")[0]
+        diff = [line for line in prose.split("\n") if line[:1] in {"-", "+"} and not line.startswith(("---", "+++"))]
+        self.assertEqual(diff, ["+# Background", "+", "+Figure [STYLEREF]-[SEQ]: Context.", "+"])
+        self.assertEqual(self.section(report, "Fields"), ["+ added field 9 (STYLEREF) in word/document.xml",
+                                                          "+ added field 10 (SEQ) in word/document.xml"])
+
+    def test_renumbered_chapters_are_not_prose_changes_and_check_stays_fresh(self) -> None:
+        chapters = [("Intro", ["Setup"]), ("Method", ["Design", "Flow"])]
+        chapter_docx(self.old, chapters)
+        chapter_docx(self.new, chapters, first=3)
+        self.assertEqual(self.review(code=0), f"Review: old.docx → new.docx\n\nProse: no changes\n\n{CAVEAT}\n")
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source)
+
+    def test_a_styleref_fields_changed_switch_is_named_and_makes_check_stale(self) -> None:
+        chapter_docx(self.old, [("Intro", ["Setup"])])
+        chapter_docx(self.new, [("Intro", ["Setup"])], instruction=r" STYLEREF 1 \n ")
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Fields"),
+                         ["~ field 1 (STYLEREF) in word/document.xml: instruction changed"])
+        source = self.root / "thesis.docx"
+        shutil.copy(self.old, source)
+        self.pilcrow("export", source)
+        shutil.copy(self.new, source)
+        self.pilcrow("check", source, code=1)
 
     def test_long_repetitive_metadata_is_aligned_quickly(self) -> None:
         # 4,000 identical field records: unchanged ones must not be aligned pairwise.
@@ -1143,6 +1353,29 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(prose), 2001)
         self.assertEqual(prose[3:6], ["~ [-Old-]{+New+} sentence 0.", " ", "~ [-Old-]{+New+} sentence 1."])
         self.assertEqual(prose[-1], "… 1002 more diff lines omitted")
+
+    def test_scattered_edits_in_a_long_document_are_one_line_each(self) -> None:
+        """Issue #115: blank and repeated lines no longer pair up the wrong copies of a long document."""
+        def body(edited: set[int]) -> str:
+            paragraphs = []
+            for k in range(40):
+                text = f"Clause {k} binds the parties."
+                edit = text.replace("binds", "bound") if k in edited else text
+                paragraphs += [f"Chapter {k}", edit, "Yes.", text, "Yes.", text]
+            return "".join(paragraph(text) for text in paragraphs)
+
+        edited = {3, 11, 19, 27, 35}
+        make_docx(self.old, body(set()))
+        make_docx(self.new, body(edited))
+        report = self.review()
+        removed = [line for line in report.splitlines() if line.startswith("-") and line != "--- OLD"]
+        added = [line for line in report.splitlines() if line.startswith("+") and line != "+++ NEW"]
+        self.assertEqual(removed, [f"-Clause {k} binds the parties." for k in sorted(edited)])
+        self.assertEqual(added, [f"+Clause {k} bound the parties." for k in sorted(edited)])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual([line for line in marked.splitlines()
+                          if line.startswith(("-", "+", "~")) and not line.startswith(("---", "+++"))],
+                         [f"~ Clause {k} [-binds-]{{+bound+}} the parties." for k in sorted(edited)])
 
     def test_help_describes_word_diff(self) -> None:
         help_text = b" ".join(self.pilcrow("review", "--help").stdout.split())
@@ -1835,3 +2068,268 @@ class WordMarksTests(unittest.TestCase):
                 new = "\n".join(rng.choice(vocabulary) for _ in range(rng.randrange(30)))
                 with self.subTest(old=old, new=new):
                     self.assertEqual(review.prose_diff(old, new, marks=True), review.prose_diff(old, new))
+
+    def test_lines_without_a_typed_number_align_as_before(self) -> None:
+        """Issue #107: NumberedLines aligns lines without a typed paragraph number exactly as ProseLines does."""
+        from pilcrow.review import NumberedLines, ProseLines
+        rng = random.Random(107)
+        vocabulary = ["", "A.", "B.", "C.", "We had 3.", "2020. Then.", "- Item.", "MD. Doctor.", "12.) Closed."]
+        for _ in range(500):
+            old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+            new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+            with self.subTest(old=old, new=new):
+                self.assertEqual(NumberedLines(old, new).get_opcodes(), ProseLines(old, new).get_opcodes())
+
+    def test_renumbered_lines_give_valid_hunks(self) -> None:
+        """With typed numbers, every hunk still holds the old and new lines its header names, in order."""
+        from unittest.mock import patch
+
+        from pilcrow import review
+        rng = random.Random(1071)
+        vocabulary = ["", "A.", "B.", "1. A.", "2. A.", "3. B.", "IV. B.", "- 2.1. C.", "  - ii. C.", "# 3. Head"]
+        with patch.object(review, "paired", return_value=None):
+            for _ in range(500):
+                old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+                new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
+                if old == new:
+                    continue
+                diff = review.word_diff(old, new)
+                with self.subTest(old=old, new=new):
+                    self.assertEqual(diff[:2], ["--- OLD", "+++ NEW"])
+                    seen_old, seen_new = [], []
+                    for line in diff[2:]:
+                        header = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+                        if header:
+                            a, a_len, b, b_len = (int(g) if g is not None else None for g in header.groups())
+                            a_start = a - 1 if a_len != 0 else a
+                            b_start = b - 1 if b_len != 0 else b
+                            hunk_old: list[str] = []
+                            hunk_new: list[str] = []
+                            seen_old.append((a_start, 1 if a_len is None else a_len, hunk_old))
+                            seen_new.append((b_start, 1 if b_len is None else b_len, hunk_new))
+                            continue
+                        if line[0] in " -":
+                            hunk_old.append(line[1:])
+                        if line[0] in " +":
+                            hunk_new.append(line[1:])
+                    for lines, seen in ((old, seen_old), (new, seen_new)):
+                        for start, length, hunk in seen:
+                            self.assertEqual(hunk, lines[start:start + length])
+                    # Hunks are in order and never overlap; the lines between them are unchanged.
+                    for seen in (seen_old, seen_new):
+                        self.assertEqual(seen, sorted(seen, key=lambda item: item[0]))
+
+    def test_renumbered_lines_pair_with_their_own_text(self) -> None:
+        from pilcrow.review import prose_diff
+        old = "1. Scope.\n\n2. Term.\n\n3. Notices.\n\n- 4. Item.\n\n# V. Annex"
+        new = "1. Scope.\n\n2. Payment.\n\n3. Term.\n\n4. Notices.\n\n- 5. Item.\n\n# VI. Annex"
+        self.assertEqual(prose_diff(old, new, marks=True), [
+            "--- OLD", "+++ NEW", "@@ -1,9 +1,11 @@", " 1. Scope.", "+", "+2. Payment.", " ",
+            "~ [-2-]{+3+}. Term.", " ", "~ [-3-]{+4+}. Notices.", " ", "~ - [-4-]{+5+}. Item.", " ",
+            "~ # [-V-]{+VI+}. Annex"])
+        # A renumbered line right after a replaced block of another size still pairs on its own.
+        self.assertEqual(prose_diff("A.\n2. X.\nB.", "Q.\nR.\n3. X.\nB.", marks=True)[3:],
+                         ["-A.", "+Q.", "+R.", "~ [-2-]{+3+}. X.", " B."])
+        # The plain diff is difflib's, unchanged by #107.
+        self.assertEqual(prose_diff(old, new)[3:8], [" 1. Scope.", " ", "-2. Term.", "+2. Payment.", " "])
+
+    def test_renumbered_flat_table_rows_pair_with_their_own_text(self) -> None:
+        from pilcrow.review import number_key, prose_diff
+        old = "\n".join([
+            "[Table]", "", "| 1. Scope. |", "| 2. Term. |", "| 3. Notices. |",
+            "| [span=2] 4. A \\| 9. B | Owner |", "| [vertical-merge=restart] # V. Annex |", "", "[/Table]",
+        ])
+        new = "\n".join([
+            "[Table]", "", "| 1. Intro. |", "| 2. Scope. |", "| 3. Term. |", "| 4. Notices. |",
+            "| [span=2] 5. A \\| 9. B | Owner |", "| [vertical-merge=restart] # VI. Annex |", "", "[/Table]",
+        ])
+        self.assertEqual(prose_diff(old, new, marks=True)[3:], [
+            " [Table]", " ", "+| 1. Intro. |",
+            "~ | [-1-]{+2+}. Scope. |", "~ | [-2-]{+3+}. Term. |", "~ | [-3-]{+4+}. Notices. |",
+            "~ | [span=2] [-4-]{+5+}. A \\| 9. B | Owner |",
+            "~ | [vertical-merge=restart] # [-V-]{+VI+}. Annex |", " ", " [/Table]",
+        ])
+        # Escaped delimiters, escaped backslashes, and merge prefixes stay distinct.
+        self.assertEqual(number_key("| 1. A \\| 2. B |"), "| \0A \\| 2. B |")
+        self.assertEqual(number_key("| 1. A \\\\ | 2. B |"), "| \0A \\\\ | \0B |")
+        self.assertEqual(number_key("| [span=2] 1. Scope. |"), "| [span=2] \0Scope. |")
+        self.assertEqual(number_key("| \\[span=2] 1. Scope. |"), "| \\[span=2] 1. Scope. |")
+        self.assertNotEqual(number_key("| [span=2] 1. Scope. |"), number_key("| 1. Scope. |"))
+
+
+class ProseAlignmentTests(unittest.TestCase):
+    """Issue #115: the prose diff aligns on lines unique to both sides (patience diff)."""
+
+    @staticmethod
+    def changed(diff: list[str]) -> list[str]:
+        return [line for line in diff[2:] if line.startswith(("-", "+", "~"))]
+
+    def test_scattered_edits_among_blank_and_repeated_lines(self) -> None:
+        from pilcrow.review import prose_diff
+
+        def prose(edited: set[int]) -> str:
+            lines = []
+            for k in range(40):
+                text = f"Clause {k} binds the parties."
+                lines += [f"Chapter {k}", text.replace("binds", "bound") if k in edited else text, "Yes.", text, "Yes.", text]
+            return "\n\n".join(lines) + "\n"
+
+        edited = {3, 11, 19, 27, 35}
+        old, new = prose(set()), prose(edited)
+        lines = old.splitlines()
+        # Over difflib's 200-line autojunk threshold, with blank and repeated lines over 1% each.
+        self.assertGreater(len(lines), 200)
+        self.assertGreater(lines.count("") / len(lines), 0.01)
+        self.assertGreater(lines.count("Yes.") / len(lines), 0.01)
+        diff = prose_diff(old, new)
+        self.assertEqual(self.changed(diff), [line for k in sorted(edited) for line in
+                                              (f"-Clause {k} binds the parties.", f"+Clause {k} bound the parties.")])
+        self.assertEqual(self.changed(prose_diff(old, new, marks=True)),
+                         [f"~ Clause {k} [-binds-]{{+bound+}} the parties." for k in sorted(edited)])
+
+    def test_adjacent_edits_in_a_block_form_table_stay_separate(self) -> None:
+        from pilcrow.review import prose_diff
+
+        def table(edited: int | None) -> str:
+            blocks = ["[Table]"]
+            for k in range(20):
+                answer, note = ("Yes." if k % 3 else "No."), f"See note {k}."
+                if k == edited:
+                    answer, note = "No.", f"See note {k} and annex B."
+                blocks += ["[Row]", "[Cell]", f"Requirement {k}: the system logs every change.",
+                           "[Cell]", answer, "[Cell]", note, "[/Row]"]
+            return "\n\n".join([*blocks, "[/Table]"]) + "\n"
+
+        old, new = table(None), table(7)
+        self.assertGreater(len(old.splitlines()), 200)
+        self.assertEqual(prose_diff(old, new)[2:], [
+            "@@ -120,11 +120,11 @@", " ", " [Cell]", " ", "-Yes.", "+No.", " ", " [Cell]", " ",
+            "-See note 7.", "+See note 7 and annex B.", " ", " [/Row]", " "])
+
+    def test_anchorless_worst_cases_stay_fast(self) -> None:
+        from pilcrow.review import ProseLines, prose_diff
+        same = ["Same."] * 5000
+        inserted = same[:1000] + ["New 1."] + same[1000:2500] + ["New 2."] + same[2500:4000] + ["New 3."] + same[4000:]
+        started = time.perf_counter()
+        diff = prose_diff("\n".join(same), "\n".join(inserted))
+        self.assertEqual(self.changed(diff), ["+New 1.", "+New 2.", "+New 3."])
+        self.assertEqual(self.changed(prose_diff("\n".join(inserted), "\n".join(same), marks=True)),
+                         ["-New 1.", "-New 2.", "-New 3."])
+        # No line occurs once on either side, so nothing anchors the alignment.
+        rng = random.Random(115)
+        cases = [
+            (["", "Para."] * 2500, ["Para.", "", ""] * 1700),
+            ([f"L{k % 100}" for k in range(10000)], [f"L{k * 7 % 100}" for k in range(10000)]),
+            ([f"L{rng.randrange(30)}" for _ in range(5000)], [f"L{rng.randrange(30)}" for _ in range(5000)]),
+            (["x", "y"] * 5000, ["y", "x"] * 5000),
+        ]
+        for old, new in cases:
+            matcher = ProseLines(old, new)
+            rebuilt = []
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                rebuilt += old[i1:i2] if tag == "equal" else new[j1:j2]
+            self.assertEqual(rebuilt, new)
+            prose_diff("\n".join(old), "\n".join(new), marks=True)
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_sparse_edits_in_a_large_repeated_table_do_not_collapse(self) -> None:
+        from pilcrow.review import prose_diff, shortest_edit
+        old = [f"| Answer {k % 5} |" for k in range(45_000)]
+        new = list(old)
+        edited = [k * 2000 + 10 for k in range(20)]
+        for index in edited:
+            new[index] = "| Changed |"
+        diff = prose_diff("\n".join(old), "\n".join(new))
+        self.assertFalse(diff[-1].startswith("…"), diff[-1])
+        self.assertEqual(
+            self.changed(diff),
+            [line for index in edited for line in (f"-{old[index]}", "+| Changed |")],
+        )
+        # Retaining the 1,000-edit cap aligns a 1,300-row table with 300 replacements (600 edits).
+        old_ends = [f"| Answer {k % 5} |" for k in range(1300)]
+        new_ends = list(old_ends)
+        for k in range(150):
+            new_ends[k] = f"| Top {k % 5} |"
+            new_ends[1150 + k] = f"| Bot {k % 5} |"
+        end_diff = prose_diff("\n".join(old_ends), "\n".join(new_ends))
+        self.assertFalse(end_diff[-1].startswith("…"), end_diff[-1])
+        self.assertEqual(sum(line.startswith("-") for line in end_diff[2:]), 300)
+        self.assertEqual(sum(line.startswith("+") for line in end_diff[2:]), 300)
+        self.assertIsNone(shortest_edit(["a"] * 100, ["b"] * 100, 200, max_steps=10))
+
+    def test_plain_diff_keeps_the_unified_diff_format(self) -> None:
+        """Without repeated lines both alignments agree, so the output is difflib.unified_diff's."""
+        import difflib
+
+        from pilcrow.review import prose_diff
+        rng = random.Random(1150)
+        fresh = (f"Line {n}." for n in range(10**6))
+        for _ in range(500):
+            old = [next(fresh) for _ in range(rng.randrange(25))]
+            new = []
+            for line in old:
+                roll = rng.random()
+                if roll < 0.15:
+                    continue  # deleted
+                if roll < 0.3:
+                    new.append(next(fresh))  # replaced
+                    continue
+                new.append(line)
+                if roll > 0.85:
+                    new += [next(fresh) for _ in range(rng.randrange(1, 3))]  # inserted after
+            if rng.random() < 0.2:
+                new.insert(0, next(fresh))
+            if old == new:
+                continue
+            with self.subTest(old=old, new=new):
+                expected = list(difflib.unified_diff(old, new, "OLD", "NEW", n=3, lineterm=""))
+                self.assertEqual(prose_diff("\n".join(old), "\n".join(new)), expected)
+        # Empty sides use difflib's "start,0" hunk ranges.
+        self.assertEqual(prose_diff("", "A.\nB."), ["--- OLD", "+++ NEW", "@@ -0,0 +1,2 @@", "+A.", "+B."])
+        self.assertEqual(prose_diff("A.", ""), ["--- OLD", "+++ NEW", "@@ -1 +0,0 @@", "-A."])
+
+    def test_alignment_is_valid_on_repeated_lines(self) -> None:
+        """Every alignment turns the old lines into the new ones and matches no unequal lines."""
+        from pilcrow.review import NumberedLines, ProseLines
+        rng = random.Random(1151)
+        vocabulary = ["", "", "A.", "B.", "Yes.", "[Cell]", "1. A.", "2. A.", "Unique."]
+        for _ in range(1000):
+            old = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
+            new = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
+            for matcher in (ProseLines(old, new), NumberedLines(old, new)):
+                with self.subTest(old=old, new=new, matcher=type(matcher).__name__):
+                    blocks = matcher.get_matching_blocks()
+                    self.assertEqual(blocks[-1], (len(old), len(new), 0))
+                    end_a = end_b = 0
+                    for i, j, size in blocks[:-1]:
+                        self.assertGreater(size, 0)
+                        self.assertGreaterEqual(i, end_a)
+                        self.assertGreaterEqual(j, end_b)
+                        self.assertFalse(i == end_a and j == end_b and (i, j) != (0, 0), "touching blocks are joined")
+                        end_a, end_b = i + size, j + size
+                    rebuilt = []
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        rebuilt += old[i1:i2] if tag == "equal" else new[j1:j2]
+                    self.assertEqual(rebuilt, new)
+
+    def test_shortest_edit_finds_a_longest_common_subsequence(self) -> None:
+        from pilcrow.review import shortest_edit
+        rng = random.Random(1152)
+        for _ in range(2000):
+            old = [rng.choice("abc") for _ in range(rng.randrange(12))]
+            new = [rng.choice("abc") for _ in range(rng.randrange(12))]
+            # Longest common subsequence length, by dynamic programming.
+            longest = [[0] * (len(new) + 1) for _ in range(len(old) + 1)]
+            for i in range(len(old) - 1, -1, -1):
+                for j in range(len(new) - 1, -1, -1):
+                    longest[i][j] = (longest[i + 1][j + 1] + 1 if old[i] == new[j]
+                                     else max(longest[i + 1][j], longest[i][j + 1]))
+            edits = len(old) + len(new) - 2 * longest[0][0]
+            with self.subTest(old=old, new=new):
+                blocks = shortest_edit(old, new, edits)
+                assert blocks is not None
+                for i, j, size in blocks:
+                    self.assertEqual(old[i:i + size], new[j:j + size])
+                self.assertEqual(sum(size for _, _, size in blocks), longest[0][0])
+                if edits:
+                    self.assertIsNone(shortest_edit(old, new, edits - 1))
