@@ -458,7 +458,8 @@ git difftool -y -x 'pilcrow review' HEAD~1 -- report.docx
 ```
 
 The report starts with a unified diff of the prose (the `.prose.md` text, capped
-at 2,000 lines), then one section per kind of review metadata that differs:
+at 2,000 lines, aligned on lines that occur once in each version, as `git diff
+--patience` does, so a few edits to a long document show as just those lines), then one section per kind of review metadata that differs:
 comments, tracked changes, hyperlinks, fields, images, equations and symbols,
 charts, diagrams and embedded objects, lists, and coverage warnings. Entries are matched by content, not by position, and described in
 words, for example `~ resolved comment by Ada on "first sentence.": "Please
