@@ -12,7 +12,6 @@ import unittest
 
 from pilcrow.prose import (
     ABBREVIATIONS,
-    BOUNDARY,
     NUMBER_ABBREVIATIONS,
     normalize,
     sentences,
@@ -20,6 +19,10 @@ from pilcrow.prose import (
 
 # The abbreviation list before issue #54 added "cf" and "viz".
 LEGACY_ABBREVIATIONS = ABBREVIATIONS - {"cf", "viz"}
+# The sentence boundary before issue #122: ".", "!" or "?" and closers, then whitespace.
+LEGACY_BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
+# Issue #122: the characters whose rules it adds. Text without them splits as before.
+NEW_IN_122 = frozenset("。！？．…»›")
 
 
 def legacy_sentences(text: str) -> list[str]:
@@ -33,7 +36,7 @@ def legacy_sentences(text: str) -> list[str]:
     for line in text.split("\n"):
         line = normalize(line)
         start = 0
-        for match in BOUNDARY.finditer(line):
+        for match in LEGACY_BOUNDARY.finditer(line):
             end = match.end()
             prefix = line[:match.start() + 1]
             token = re.search(r"([\w.]+)\.$", prefix)
@@ -73,29 +76,99 @@ def is_paragraph_number(prefix: str) -> bool:
     return prefix[:-1] in ROMAN_LABELS
 
 
-def reference_sentences(text: str, *, paragraph_numbers: bool = True) -> list[str]:
-    """``legacy_sentences`` plus the rules of issues #54 and #107, written naively as an oracle.
+LATIN_STOPS = ".!?…"
+LATIN_CLOSERS = "”’\"')]»›"
+FULL_WIDTH_CLOSERS = "」』）】〉》”’\"')]»›"
 
-    Each rule is a regex over the whole line before or after the boundary, not the
-    linear scan ``sentences`` uses, so the two implementations stay independent. Without
-    ``paragraph_numbers`` it is the algorithm before issue #107.
+
+def full_width_stop(line: str, index: int) -> bool:
+    """Whether ``line[index]`` ends a Chinese or Japanese sentence; "．" before a digit is a decimal point."""
+    char = line[index]
+    return char in "。！？" or (char == "．" and not line[index + 1:index + 2].isdecimal())
+
+
+def closing_guillemet(line: str, index: int) -> bool:
+    """Whether ``line[index]`` is a "»" or "›" with no word character right after it."""
+    after = line[index + 1:index + 2]
+    return line[index:index + 1] in {"»", "›"} and not (after.isalnum() or after == "_")
+
+
+def skip_space(line: str, index: int) -> int:
+    while index < len(line) and line[index].isspace():
+        index += 1
+    return index
+
+
+def any_stop(line: str, index: int) -> bool:
+    return line[index] in LATIN_STOPS or full_width_stop(line, index)
+
+
+def naive_boundaries(line: str) -> list[tuple[int, int, bool]]:
+    """Issue #122's boundaries as (start, end, latin), found one character at a time.
+
+    A run of terminators with any Chinese or Japanese one in it follows their rule as a whole.
+    """
+    found = []
+    index = 0
+    while index < len(line):
+        if not any_stop(line, index):
+            index += 1
+            continue
+        after = index
+        while after < len(line) and any_stop(line, after):
+            after += 1
+        if all(line[char] in LATIN_STOPS for char in range(index, after)):
+            while True:
+                if after < len(line) and line[after] in LATIN_CLOSERS:
+                    after += 1
+                    continue
+                spaced = skip_space(line, after)
+                if spaced > after and closing_guillemet(line, spaced):
+                    after = spaced + 1
+                    continue
+                break
+            end = skip_space(line, after)
+            if end > after:
+                found.append((index, end, True))
+        elif after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
+            while after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
+                after += 1
+            end = skip_space(line, after)
+            if end > after:
+                found.append((index, end, False))
+        else:
+            end = skip_space(line, after)
+            found.append((index, end, False))
+        index = max(end, after)
+    return found
+
+
+def reference_sentences(text: str, *, paragraph_numbers: bool = True, issue_122: bool = True) -> list[str]:
+    """``legacy_sentences`` plus the rules of issues #54, #107 and #122, written naively as an oracle.
+
+    Each rule is a regex over the whole line before or after the boundary, or a scan one
+    character at a time, not the regex ``sentences`` uses, so the two implementations stay
+    independent. Without ``paragraph_numbers`` it is the algorithm before issue #107; without
+    ``issue_122`` it splits only where ``LEGACY_BOUNDARY`` does, as before issue #122.
     """
     result = []
     for line in text.split("\n"):
         line = normalize(line)
         start = 0
-        for match in BOUNDARY.finditer(line):
-            end = match.end()
-            prefix = line[:match.start() + 1]
+        boundaries = (naive_boundaries(line) if issue_122
+                      else [(match.start(), match.end(), True) for match in LEGACY_BOUNDARY.finditer(line)])
+        for begin, end, latin in boundaries:
+            prefix = line[:begin + 1]
             suffix = line[end:]
             token = re.search(r"([\w.]+)\.$", prefix)
             # Issue #107: a typed paragraph number at the start of the line keeps its text.
             if paragraph_numbers and is_paragraph_number(line[:end].rstrip()):
                 continue
-            # Rule 1: the next word starts lowercase.
-            if re.match(r"\S", suffix) and suffix[0].islower():
+            # Rule 1: the next word starts lowercase. Issue #122: not after a full-width terminator.
+            if latin and re.match(r"\S", suffix) and suffix[0].islower():
                 continue
-            if token and (token[1].lower() in LEGACY_ABBREVIATIONS
+            # Issue #122: only a run of Latin terminators can end an abbreviation.
+            if latin and token and (token[1].lower() in LEGACY_ABBREVIATIONS
                           or re.fullmatch(r"(?:[A-Za-z]\.)*[A-Za-z]", token[1])
                           # Rule 2: always joined.
                           or re.fullmatch(r"cf|viz", token[1], re.IGNORECASE)
@@ -148,6 +221,33 @@ NUMBERED = [
     "[ii. Second clause.",
     "999. The Customer pays.",
 ]
+
+# Issue #122: Chinese and Japanese terminators, "…" and French closing guillemets. Each of these
+# was split differently before (see test_changed_by_122_was_split_differently_before).
+CHANGED_BY_122 = {
+    "中文句子一。中文句子二！中文句子三？": ["中文句子一。", "中文句子二！", "中文句子三？"],
+    "日本語の文です。次の文です。": ["日本語の文です。", "次の文です。"],
+    "「はい。」 次の文。": ["「はい。」", "次の文。"],
+    "中文句子一。中文句子二！中文句子三？日本語の文です。次の文です。": [
+        "中文句子一。", "中文句子二！", "中文句子三？", "日本語の文です。", "次の文です。"],
+    "本当？！ はい。。。 いいえ。": ["本当？！", "はい。。。", "いいえ。"],
+    "全角の句点．次の文．": ["全角の句点．", "次の文．"],
+    "他说：“好。”然后走了。 iPhone は便利です。macOS も。": [
+        "他说：“好。”然后走了。", "iPhone は便利です。", "macOS も。"],
+    "（注。） 次。": ["（注。）", "次。"],
+    "Il a dit « Bonjour. » Puis il est parti.": ["Il a dit « Bonjour. »", "Puis il est parti."],
+    "Il a dit «\u00a0Bonjour.\u00a0» Puis\u202fil est parti.": ["Il a dit « Bonjour. »", "Puis il est parti."],
+    "« Vraiment ? » Oui ! » Non.": ["« Vraiment ? »", "Oui ! »", "Non."],
+    "‹ Oui. › Non.": ["‹ Oui. ›", "Non."],
+    "Bonjour.» Puis.": ["Bonjour.»", "Puis."],
+    "Ellipsis… Then this.": ["Ellipsis…", "Then this."],
+    "He paused…” Then left.": ["He paused…”", "Then left."],
+    # A run mixing full-width and Latin terminators follows the full-width rule as a whole.
+    "本当？! 次。次！ Next": ["本当？!", "次。", "次！", "Next"],
+    "本当？…次。": ["本当？…", "次。"],
+    "Wait!？ yes. Hello…。次": ["Wait!？", "yes.", "Hello…。", "次"],
+    "See etc.。 Next.": ["See etc.。", "Next."],
+}
 
 # Exact output, including the splits issue #54 keeps.
 EXPECTED = {
@@ -209,6 +309,17 @@ EXPECTED = {
     # Already one line before #107: a single letter joins as an initial.
     "A. General": ["A. General"],
     "I. Scope": ["I. Scope"],
+    **CHANGED_BY_122,
+    # Issue #122: unchanged, though they hold its characters.
+    "「こんにちは。」と言った。": ["「こんにちは。」と言った。"],
+    "\uff13\uff0e\uff15": ["\uff13\uff0e\uff15"],
+    "\uff13\uff0e5 と 3．\uff15。": ["\uff13\uff0e5 と 3．\uff15。"],
+    "Absolutely… fine.": ["Absolutely… fine."],
+    "fin. « Nouveau": ["fin.", "« Nouveau"],
+    'end. "Next': ["end.", '"Next'],
+    "Er ging. »Komm!«, rief sie.": ["Er ging.", "»Komm!«, rief sie."],
+    "Il dit « Oui. », puis rien.": ["Il dit « Oui. », puis rien."],
+    "Il a dit « Bonjour. »": ["Il a dit « Bonjour. »"],
 }
 
 # CORPUS entries whose output issue #54 changes; every other entry is unchanged.
@@ -290,16 +401,25 @@ FRAGMENTS = [
 PUNCTUATION = ["", "", ".", ".", ".", "!", "?", "...", "?!", ".”", ".’", '."', ".'", ".)", ".]",
                "!)", "?”", ".”)", ","]
 WHITESPACE = [" ", " ", " ", "  ", "\t", "\n", " ", " \n ", ""]
+# Issue #122: Chinese and Japanese terminators and closers, "…", guillemets and narrow nonbreaking spaces.
+FRAGMENTS_122 = [*FRAGMENTS, "中文", "日本語", "「", "」", "『", "』", "（", "）", "【", "〉", "》",
+                 "\uff13", "\uff15", "３．５", "«", "»", "›", "‹", "« Oui", "»Komm", "Bonjour", "›x"]
+PUNCTUATION_122 = [*PUNCTUATION, "。", "！", "？", "．", "。」", "！』", "？）", "。”", "。\"", "」。",
+                   "。。", "？！", "…", "…”", ". »", "! »", "!\u00a0»", "?\u202f›", ".»", "… »", "。 」",
+                   ". » »", "。」」", "．\uff15", "？!", "？…", "!？", "…。", ".。」", "?！...", "。.5"]
+WHITESPACE_122 = [*WHITESPACE, "\u00a0", "\u202f", "", ""]
 
 
-def random_text(rng: random.Random) -> str:
+def random_text(rng: random.Random, *, issue_122: bool = False) -> str:
+    fragments, punctuation, whitespace = ((FRAGMENTS_122, PUNCTUATION_122, WHITESPACE_122) if issue_122
+                                          else (FRAGMENTS, PUNCTUATION, WHITESPACE))
     pieces = []
     for _ in range(rng.randrange(0, 40)):
-        pieces.append(rng.choice(FRAGMENTS))
-        pieces.append(rng.choice(PUNCTUATION))
-        pieces.append(rng.choice(WHITESPACE))
+        pieces.append(rng.choice(fragments))
+        pieces.append(rng.choice(punctuation))
+        pieces.append(rng.choice(whitespace))
     if rng.random() < 0.3:
-        pieces.insert(0, rng.choice(WHITESPACE))
+        pieces.insert(0, rng.choice(whitespace))
     return "".join(pieces)
 
 
@@ -334,7 +454,7 @@ class SentenceTests(unittest.TestCase):
     def test_corpus_unaffected_by_54_is_unchanged(self) -> None:
         # Companions of documents without the forms issue #54 joins stay byte-identical.
         for text in CORPUS:
-            if text in EXPECTED:
+            if text in EXPECTED or NEW_IN_122.intersection(text):
                 continue
             with self.subTest(text=text):
                 if text in CHANGED_BY_54:
@@ -353,6 +473,33 @@ class SentenceTests(unittest.TestCase):
             text = random_text(rng)
             with self.subTest(case=case, text=text):
                 self.assertEqual(sentences(text), reference_sentences(text))
+
+    def test_matches_reference_on_seeded_random_text_with_122_characters(self) -> None:
+        rng = random.Random(20261203)
+        for case in range(5000):
+            text = random_text(rng, issue_122=True)
+            with self.subTest(case=case, text=text):
+                self.assertEqual(sentences(text), reference_sentences(text))
+
+    def test_changed_by_122_was_split_differently_before(self) -> None:
+        for text, expected in CHANGED_BY_122.items():
+            with self.subTest(text=text):
+                self.assertNotEqual(reference_sentences(text, issue_122=False), expected)
+                self.assertNotEqual(legacy_sentences(text), expected)
+
+    def test_text_without_122_characters_is_unchanged_by_122(self) -> None:
+        # Companions of documents without 。！？．…»› stay byte-identical.
+        rng = random.Random(20261204)
+        # The extended alphabet without its new terminators and closing guillemets still has
+        # full-width closers, "«", "‹" and narrow nonbreaking spaces.
+        removed = dict.fromkeys(map(ord, NEW_IN_122))
+        texts = [*CORPUS, *(random_text(rng) for _ in range(2000)),
+                 *(random_text(rng, issue_122=True).translate(removed) for _ in range(5000))]
+        unaffected = [text for text in texts if not NEW_IN_122.intersection(text)]
+        self.assertGreater(len(unaffected), 7000)
+        for text in unaffected:
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), reference_sentences(text, issue_122=False))
 
     def test_matches_reference_on_abbreviation_list(self) -> None:
         for abbreviation in sorted(ABBREVIATIONS):
@@ -384,6 +531,22 @@ class SentenceTests(unittest.TestCase):
         self.assertEqual(result[0], "Sentence 0 cites Dr. Smith et al. and J. R. R. Tolkien, e.g. on pp. 0-1.")
         self.assertEqual(result[-1], f"Sentence {count - 1} cites Dr. Smith et al. and J. R. R. Tolkien, "
                                      f"e.g. on pp. {count - 1}-{count}.")
+        self.assertLess(elapsed, 5.0)
+
+    def test_long_paragraph_without_spaces_splits_in_linear_time(self) -> None:
+        # Issue #122: Chinese and Japanese sentences need no whitespace between them, and
+        # a long run of terminators is scanned once, not once per character.
+        count = 20_000
+        text = "".join(f"这是第{n}句话，引用「好。」结束。" for n in range(count))
+        runs = ["。" * 200_000 + "」x", "." * 200_000 + "x", "！" * 200_000 + "）x", "…" * 200_000 + "»x"]
+        started = time.perf_counter()
+        result = sentences(text)
+        for run in runs:
+            self.assertEqual(sentences(run), [run])
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(result), count)
+        self.assertEqual(result[0], "这是第0句话，引用「好。」结束。")
+        self.assertEqual(result[-1], f"这是第{count - 1}句话，引用「好。」结束。")
         self.assertLess(elapsed, 5.0)
 
 
