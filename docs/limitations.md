@@ -170,7 +170,8 @@ Long texts are shortened to 80 characters for display.
   digit is a decimal point (`３．５`). When closers such as `」`, `』`, `）`, `】`,
   `〉`, `》`, `”`, or `’` follow, they stay with the sentence, which then ends only
   where whitespace follows them: `「こんにちは。」と言った。` is one line, while
-  `「はい。」 次の文。` is two.
+  `「はい。」 次の文。` is two. A run of terminators that mixes these with `.`, `!`,
+  `?`, or `…` (`本当？!`, `？…`) follows this rule as a whole.
 - After `.`, `!`, `?`, or `…` there is no break when the next word starts with a
   lowercase letter (`Ph.D. in`, `Acme Inc. was`, `Max. load`, `Absolutely... fine`,
   `Absolutely… fine`), which also covers unknown abbreviations. The trade-off: a

@@ -23,15 +23,18 @@ NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]"
 CLOSING_GUILLEMET = r"[»›](?!\w)"
 # A full-width terminator; a full-width full stop before a digit is a decimal point ("３．５").
 FULL_WIDTH_STOP = r"(?:[。！？]|．(?!\d))"
+ANY_STOP = r"(?:[.!?…。！？]|．(?!\d))"
 FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
 # Split after terminal punctuation followed by whitespace. Keep closing quotes, reference
 # brackets and closing guillemets with the sentence. Decimal points have no following space.
 # Chinese and Japanese terminators need no whitespace after them; when closers follow, the
-# sentence ends after the closers, and only where whitespace follows them. A boundary starts
-# only at the first terminator of a run, so a long run is scanned once, not once per character.
+# sentence ends after the closers, and only where whitespace follows them. A run that mixes
+# the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
+# starts only at the first terminator of a run, so a long run is scanned once, not once per character.
 BOUNDARY = re.compile(
-    rf'''(?P<latin>(?<![.!?…])[.!?…]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
-    rf"|(?<![。！？．]){FULL_WIDTH_STOP}+(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{FULL_WIDTH_STOP})\s*)")
+    rf'''(?P<latin>(?<![.!?…。！？．])[.!?…]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf"|(?<![.!?…。！？．])[.!?…]*{FULL_WIDTH_STOP}{ANY_STOP}*"
+    rf"(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP})\s*)")
 # One character of the token a full stop ends; a boundary ends in whitespace or a
 # full-width terminator or closer, so a token never reaches back past the previous boundary.
 TOKEN_CHAR = re.compile(r"[\w.]")
@@ -64,6 +67,24 @@ def abbreviation_candidate(line: str, stop: int) -> str:
     return line[first:stop]
 
 
+def latin_continues(line: str, stop: int, end: int) -> bool:
+    """Whether the sentence goes on past ``.``, ``!``, ``?`` or ``…`` at ``stop``, whose boundary ends at ``end``.
+
+    A Latin boundary ends in whitespace, so ``end`` is the next word's first character.
+    """
+    following = line[end:end + 1]
+    # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
+    if following.islower():
+        return True
+    token = abbreviation_candidate(line, stop)
+    if not token:
+        return False
+    lower = token.lower()
+    return bool(lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
+                or (lower in NUMBER_ABBREVIATIONS
+                    and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
+
+
 def sentences(text: str) -> list[str]:
     """Keep explicit Word line breaks; normalize other whitespace after joining runs."""
     result = []
@@ -77,19 +98,9 @@ def sentences(text: str) -> list[str]:
             # "12. The Customer shall pay." keeps its typed number on the line with its text.
             if label and end == label.end():
                 continue
-            # A Latin boundary ends in whitespace, so ``end`` is the next word's first character.
-            following = line[end:end + 1]
-            # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
-            # Chinese and Japanese terminators are never abbreviations, so they always split.
-            if match["latin"] and following.islower():
+            # Chinese and Japanese terminators never end an abbreviation, so they always split.
+            if match["latin"] and latin_continues(line, match.start(), end):
                 continue
-            token = abbreviation_candidate(line, match.start())
-            if token:
-                lower = token.lower()
-                if (lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
-                        or (lower in NUMBER_ABBREVIATIONS
-                            and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end)))):
-                    continue
             result.append(line[start: end].strip())
             start = end
         if line[start:]:

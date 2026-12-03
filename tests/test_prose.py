@@ -99,15 +99,25 @@ def skip_space(line: str, index: int) -> int:
     return index
 
 
+def any_stop(line: str, index: int) -> bool:
+    return line[index] in LATIN_STOPS or full_width_stop(line, index)
+
+
 def naive_boundaries(line: str) -> list[tuple[int, int, bool]]:
-    """Issue #122's boundaries as (start, end, latin), found one character at a time."""
+    """Issue #122's boundaries as (start, end, latin), found one character at a time.
+
+    A run of terminators with any Chinese or Japanese one in it follows their rule as a whole.
+    """
     found = []
     index = 0
     while index < len(line):
-        if line[index] in LATIN_STOPS:
-            after = index
-            while after < len(line) and line[after] in LATIN_STOPS:
-                after += 1
+        if not any_stop(line, index):
+            index += 1
+            continue
+        after = index
+        while after < len(line) and any_stop(line, after):
+            after += 1
+        if all(line[char] in LATIN_STOPS for char in range(index, after)):
             while True:
                 if after < len(line) and line[after] in LATIN_CLOSERS:
                     after += 1
@@ -120,23 +130,16 @@ def naive_boundaries(line: str) -> list[tuple[int, int, bool]]:
             end = skip_space(line, after)
             if end > after:
                 found.append((index, end, True))
-            index = max(end, after)
-        elif full_width_stop(line, index):
-            after = index
-            while after < len(line) and full_width_stop(line, after):
+        elif after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
+            while after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
                 after += 1
-            if after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
-                while after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
-                    after += 1
-                end = skip_space(line, after)
-                if end > after:
-                    found.append((index, end, False))
-            else:
-                end = skip_space(line, after)
+            end = skip_space(line, after)
+            if end > after:
                 found.append((index, end, False))
-            index = max(end, after)
         else:
-            index += 1
+            end = skip_space(line, after)
+            found.append((index, end, False))
+        index = max(end, after)
     return found
 
 
@@ -164,7 +167,8 @@ def reference_sentences(text: str, *, paragraph_numbers: bool = True, issue_122:
             # Rule 1: the next word starts lowercase. Issue #122: not after a full-width terminator.
             if latin and re.match(r"\S", suffix) and suffix[0].islower():
                 continue
-            if token and (token[1].lower() in LEGACY_ABBREVIATIONS
+            # Issue #122: only a run of Latin terminators can end an abbreviation.
+            if latin and token and (token[1].lower() in LEGACY_ABBREVIATIONS
                           or re.fullmatch(r"(?:[A-Za-z]\.)*[A-Za-z]", token[1])
                           # Rule 2: always joined.
                           or re.fullmatch(r"cf|viz", token[1], re.IGNORECASE)
@@ -238,6 +242,11 @@ CHANGED_BY_122 = {
     "Bonjour.» Puis.": ["Bonjour.»", "Puis."],
     "Ellipsis… Then this.": ["Ellipsis…", "Then this."],
     "He paused…” Then left.": ["He paused…”", "Then left."],
+    # A run mixing full-width and Latin terminators follows the full-width rule as a whole.
+    "本当？! 次。次！ Next": ["本当？!", "次。", "次！", "Next"],
+    "本当？…次。": ["本当？…", "次。"],
+    "Wait!？ yes. Hello…。次": ["Wait!？", "yes.", "Hello…。", "次"],
+    "See etc.。 Next.": ["See etc.。", "Next."],
 }
 
 # Exact output, including the splits issue #54 keeps.
@@ -397,7 +406,7 @@ FRAGMENTS_122 = [*FRAGMENTS, "中文", "日本語", "「", "」", "『", "』", 
                  "\uff13", "\uff15", "３．５", "«", "»", "›", "‹", "« Oui", "»Komm", "Bonjour", "›x"]
 PUNCTUATION_122 = [*PUNCTUATION, "。", "！", "？", "．", "。」", "！』", "？）", "。”", "。\"", "」。",
                    "。。", "？！", "…", "…”", ". »", "! »", "!\u00a0»", "?\u202f›", ".»", "… »", "。 」",
-                   ". » »", "。」」", "．\uff15"]
+                   ". » »", "。」」", "．\uff15", "？!", "？…", "!？", "…。", ".。」", "?！...", "。.5"]
 WHITESPACE_122 = [*WHITESPACE, "\u00a0", "\u202f", "", ""]
 
 
