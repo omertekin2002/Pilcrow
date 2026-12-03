@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 try:
     from .test_cli import (
@@ -548,6 +549,36 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("Prose: no changes", report)
         self.assertEqual(self.section(report, "Hyperlinks"),
                          ['~ link "Visible label": https://example.invalid/first → https://example.invalid/second'])
+
+    def test_hyperlink_field_target_change(self) -> None:
+        # The #120 reproduction: a complex HYPERLINK field and a w:fldSimple one change target.
+        def body(target: str, simple: str) -> str:
+            instr = escape(simple, {'"': "&quot;"})
+            return (f'<w:p>{run("Visit ")}{complex_field(code(target), run("our site"))}{run(".")}</w:p>'
+                    f'<w:p><w:fldSimple w:instr="{instr}">{run("docs")}</w:fldSimple></w:p>')
+
+        make_docx(self.old, body(' HYPERLINK "https://example.invalid/a" ', ' HYPERLINK "https://example.invalid/docs" '))
+        make_docx(self.new, body(' HYPERLINK "https://example.invalid/b" \\l "top" ',
+                                 ' HYPERLINK "https://example.invalid/manual" '))
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Hyperlinks"), [
+            '~ link "our site": https://example.invalid/a → https://example.invalid/b#top',
+            '~ link "docs": https://example.invalid/docs → https://example.invalid/manual',
+        ])
+        self.assertEqual(self.section(report, "Fields"), [
+            "~ field 1 (HYPERLINK) in word/document.xml: instruction changed",
+            "~ field 2 (HYPERLINK) in word/document.xml: instruction changed",
+        ])
+
+    def test_hyperlink_field_label_change(self) -> None:
+        for path, label in ((self.old, "our site"), (self.new, "our new site")):
+            make_docx(path, f'<w:p>{run("Visit ")}{complex_field(code(" HYPERLINK https://example.invalid/a "), run(label))}</w:p>')
+        report = self.review()
+        self.assertIn("\n-Visit our site\n+Visit our new site\n", report)
+        self.assertEqual(self.section(report, "Hyperlinks"),
+                         ['~ link → https://example.invalid/a: label "our site" → "our new site"'])
+        self.assertNotIn("Fields:", report)
 
     def write_forms(self, old: str, new: str) -> None:
         for path, field in ((self.old, old), (self.new, new)):

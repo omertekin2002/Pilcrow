@@ -5170,10 +5170,163 @@ class VolatileFieldTests(unittest.TestCase):
                 + "</w:ins>" + deleted(" old", "Ben") + "</w:p>")
         make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
                   relationships=COMMENTS_REL)
+        # The .meta.json pin moved once in #120, which records the HYPERLINK field in hyperlinks
+        # metadata; without that entry the metadata is still byte-identical to the earlier pin.
         self.assertEqual(extract_outputs(self.path), {
             ".prose.md": "54a90da6834f165dab50cd3e24738ec564878dd9a411347f453f2f047ebfb109",
-            ".meta.json": "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2",
+            ".meta.json": "b149da361f0dc083d50e88d52747d4fbce7a9dcca6d13f251fec8520ff3235b3",
         })
+        from pilcrow.extract import extract
+
+        metadata = extract(self.path).metadata
+        self.assertEqual(metadata["hyperlinks"], [{"text": "site", "target": "https://example.invalid",
+                                                   "part": "word/document.xml"}])
+        before = json.dumps({**metadata, "hyperlinks": []}, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        self.assertEqual(hashlib.sha256(before.encode("utf-8")).hexdigest(),
+                         "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2")
+
+
+class HyperlinkFieldTests(unittest.TestCase):
+    """HYPERLINK fields are recorded in hyperlinks metadata like a w:hyperlink (#120): their
+    result as prose shows it and their destination from the instruction."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-hyperlink-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    @staticmethod
+    def link(text: str, target: str, part: str = "word/document.xml") -> dict[str, str]:
+        return {"text": text, "target": target, "part": part}
+
+    @staticmethod
+    def simple(instruction: str, result: str) -> str:
+        instr = escape(instruction, {'"': "&quot;"})
+        return f'<w:fldSimple w:instr="{instr}">{run(result)}</w:fldSimple>'
+
+    def test_targets_from_instructions(self) -> None:
+        from pilcrow.extract import hyperlink_target
+
+        cases = {
+            ' HYPERLINK "https://example.invalid/a" ': "https://example.invalid/a",
+            " HYPERLINK https://example.invalid/a ": "https://example.invalid/a",
+            ' HYPERLINK "C:\\\\Docs\\\\a \\"draft\\".docx" ': 'C:\\Docs\\a "draft".docx',
+            ' HYPERLINK \\l "_Toc1" ': "#_Toc1",
+            ' HYPERLINK "https://example.invalid/b" \\l "top" ': "https://example.invalid/b#top",
+            ' HYPERLINK "https://example.invalid/b" \\L "top" ': "https://example.invalid/b#top",
+            ' HYPERLINK \\l "top" "https://example.invalid/b" ': "https://example.invalid/b#top",
+            ' HYPERLINK "https://example.invalid/c" \\o "A tip" \\t "_blank" ': "https://example.invalid/c",
+            ' HYPERLINK \\o "tip" \\m \\n \\h "https://example.invalid/d" \\* MERGEFORMAT ': "https://example.invalid/d",
+            " HYPERLINK ": "",
+            " HYPERLINK \\o \"tip\" ": "",
+            ' hyperlink "https://example.invalid/e" ': "https://example.invalid/e",
+            ' HyperLink "https://example.invalid/f" \\l "x" ': "https://example.invalid/f#x",
+            ' HYPERLINK "https://example.invalid/g" "second" ': "https://example.invalid/g",
+            ' HYPERLINK "https://example.invalid/unterminated': "https://example.invalid/unterminated",
+        }
+        for instruction, target in cases.items():
+            with self.subTest(instruction=instruction):
+                self.assertEqual(hyperlink_target(instruction), target)
+        for other in (" REF _Ref1 \\h ", " HYPERLINKS x ", ' INCLUDETEXT "a.docx" ', ""):
+            with self.subTest(instruction=other):
+                self.assertIsNone(hyperlink_target(other))
+
+    def test_complex_and_simple_fields_are_links(self) -> None:
+        field = complex_field(code(' HYPERLINK "https://example.invalid/a" '), run("our site"))
+        simple = self.simple(' hyperlink "https://example.invalid/docs" \\o "Docs" ', "the docs")
+        body = f'<w:p>{run("Visit ")}{field}{run(" or ")}{simple}</w:p>'
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Visit our site or the docs\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("our site", "https://example.invalid/a"),
+                                              self.link("the docs", "https://example.invalid/docs")])
+        # Field metadata is what it was before #120.
+        self.assertEqual(meta["fields"], [field_entry('HYPERLINK "https://example.invalid/a"'),
+                                          field_entry('hyperlink "https://example.invalid/docs" \\o "Docs"')])
+
+    def test_an_instruction_split_across_runs(self) -> None:
+        parts = code(" HYPER") + code('LINK "https://exa') + code('mple.invalid/a" \\') + code('l "to') + code('p" ')
+        result = run("our ") + "<w:r><w:br/></w:r>" + run("  site")
+        _, meta = self.extract(f"<w:p>{complex_field(parts, result)}</w:p>")
+        self.assertEqual(meta["hyperlinks"], [self.link("our site", "https://example.invalid/a#top")])
+
+    def test_a_field_without_a_result_or_arguments(self) -> None:
+        no_result = field_char("begin") + code(" HYPERLINK https://example.invalid/a ") + field_char("end")
+        _, meta = self.extract(f'<w:p>{no_result}{complex_field(code(" HYPERLINK "), run("nowhere"))}</w:p>')
+        self.assertEqual(meta["hyperlinks"], [self.link("", "https://example.invalid/a"), self.link("nowhere", "")])
+
+    def test_a_link_nested_in_another_fields_code_is_recorded_without_text(self) -> None:
+        nested = complex_field(code(" HYPERLINK https://example.invalid/hidden "), run("hidden"))
+        simple = self.simple(" HYPERLINK https://example.invalid/also ", "also hidden")
+        outer = complex_field(code(" IF 1 = 1 ") + nested + simple + code(' "" '), run("shown"))
+        prose, meta = self.extract(f"<w:p>{outer}</w:p>")
+        self.assertEqual(prose, "shown\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("", "https://example.invalid/hidden"),
+                                              self.link("", "https://example.invalid/also")])
+
+    def test_a_link_in_another_fields_result_shows_its_text(self) -> None:
+        # A TOC entry as Word writes it: a HYPERLINK to the heading, holding a PAGEREF.
+        entry = complex_field(code(' HYPERLINK \\l "_Toc1" '),
+                              run("Introduction ") + complex_field(code(" PAGEREF _Toc1 \\h "), run("3")))
+        toc = complex_field(code(' TOC \\o "1-3" \\h '), entry)
+        prose, meta = self.extract(f"<w:p>{toc}</w:p>")
+        self.assertEqual(prose, "Introduction [PAGEREF]\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("Introduction [PAGEREF]", "#_Toc1")])
+
+    def test_links_follow_document_order_where_each_ends(self) -> None:
+        field = complex_field(code(" HYPERLINK https://example.invalid/field "), run("field"))
+        body = (f'<w:p><w:hyperlink w:anchor="first">{run("first")}</w:hyperlink>{field}'
+                f'<w:hyperlink w:anchor="outer">{run("outer ")}{self.simple(" HYPERLINK https://example.invalid/inner ", "inner")}'
+                f'</w:hyperlink></w:p><w:p>{run("Spans ")}{field_char("begin")}{code(" HYPERLINK #across ")}'
+                f'{field_char("separate")}{run("two")}</w:p><w:p><w:hyperlink w:anchor="middle">{run("middle")}</w:hyperlink>'
+                f'{run(" paragraphs")}{field_char("end")}</w:p>')
+        _, meta = self.extract(body)
+        self.assertEqual(meta["hyperlinks"], [
+            self.link("first", "#first"), self.link("field", "https://example.invalid/field"),
+            self.link("inner", "https://example.invalid/inner"), self.link("outer inner", "#outer"),
+            self.link("middle", "#middle"), self.link("two middle paragraphs", "#across"),
+        ])
+
+    def test_links_in_other_stories_record_the_part_a_hyperlink_does(self) -> None:
+        def links(name: str) -> str:
+            field = complex_field(code(f" HYPERLINK \\l {name} "), run(name + " field"))
+            return f'<w:p><w:hyperlink w:anchor="{name}">{run(name)}</w:hyperlink>{field}</w:p>'
+
+        extra = {
+            "word/header1.xml": f'<w:hdr xmlns:w="{W}">{links("header")}</w:hdr>',
+            "word/footnotes.xml": f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{links("note")}</w:footnote></w:footnotes>',
+        }
+        relationships = (f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>'
+                         f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>')
+        body = (anchored("Boxed:", modern_text_box(links("box")))
+                + '<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        _, meta = self.extract(body, extra=extra, relationships=relationships)
+        by_name: dict[str, list[dict[str, str]]] = {}
+        for entry in meta["hyperlinks"]:
+            by_name.setdefault(entry["target"], []).append(entry)
+        self.assertEqual(sorted(by_name), ["#box", "#header", "#note"])
+        for name, entries in by_name.items():
+            with self.subTest(story=name):
+                hyperlink, field = entries
+                self.assertEqual(hyperlink["text"], name[1:])
+                self.assertEqual(field, {**hyperlink, "text": name[1:] + " field"})
+        self.assertEqual(by_name["#note"][0]["part"], "word/footnotes.xml")
+        self.assertEqual(by_name["#header"][0]["part"], "header")
+
+    def test_a_field_link_and_a_hyperlink_with_the_same_label_and_target_read_the_same(self) -> None:
+        field = complex_field(code(' HYPERLINK "https://example.invalid/a" '), run("site"))
+        _, as_field = self.extract(f"<w:p>{field}</w:p>")
+        _, as_hyperlink = self.extract(
+            f'<w:p><w:hyperlink r:id="link">{run("site")}</w:hyperlink></w:p>',
+            relationships=rel("link", "hyperlink", "https://example.invalid/a", external=True))
+        self.assertEqual(as_field["hyperlinks"], as_hyperlink["hyperlinks"])
 
 
 class SeqFieldTests(unittest.TestCase):

@@ -27,8 +27,10 @@ try:
         PROJECT,
         R,
         abstract_num,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         end,
         level,
         list_item,
@@ -48,8 +50,10 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         PROJECT,
         R,
         abstract_num,
+        code,
         comments_extended,
         comments_part,
+        complex_field,
         end,
         level,
         list_item,
@@ -171,6 +175,22 @@ class SummaryTests(unittest.TestCase):
         full, _ = self.summarize(base, "full")
         for word in ("ProseZebraold", "CommentZebranew", "InsertedZebranew", "zebranew.example"):
             self.assertIn(word, full)
+
+    def test_a_changed_hyperlink_field_shows_its_new_target(self) -> None:
+        # HYPERLINK fields reach the summary through the same report as review (#120).
+        def write(target: str) -> None:
+            field = complex_field(code(f' HYPERLINK "{target}" '), run("our site"))
+            make_docx(self.repo / "links.docx", f"<w:p>{run('Visit ')}{field}</w:p>")
+
+        write("https://old.example/a")
+        base = self.commit("first")
+        write("https://new.example/b")
+        self.commit("retarget")
+        outline, _ = self.summarize(base, "outline")
+        self.assertIn("- `links.docx` — changed: Hyperlinks (", outline)
+        self.assertNotIn("new.example", outline)
+        full, _ = self.summarize(base, "full")
+        self.assertIn("https://old.example/a → https://new.example/b", full.replace("\\", ""))
 
     def test_outline_counts_one_comment_change_for_an_edited_parent(self) -> None:
         def thread(parent: str) -> None:
