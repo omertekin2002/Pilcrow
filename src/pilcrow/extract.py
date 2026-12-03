@@ -1914,7 +1914,8 @@ class Reader:
         """
         self.features["tables"] += 1
         blocks = ["[Table]"]
-        previous_flat = False
+        # The current run of flat row lines, joined once when a block row or the table ends.
+        flat_rows: list[str] = []
         for row in self.table_items(node, "tr"):
             if any(mark.tag == w("del") for mark in row_marks(row)):
                 if self.deleted_content(row):
@@ -1934,14 +1935,11 @@ class Reader:
                         and all(value is None or value.isprintable() for value in values))
                 cells.append((*values, text))
             if flat and cells:
-                line = row_line(cells)
-                if previous_flat:
-                    blocks[-1] += "\n" + line
-                else:
-                    blocks.append(line)
-                previous_flat = True
+                flat_rows.append(row_line(cells))
                 continue
-            previous_flat = False
+            if flat_rows:
+                blocks.append("\n".join(flat_rows))
+                flat_rows = []
             blocks.append("[Row]")
             for span_val, merge_val, text in cells:
                 label = "[Cell"
@@ -1951,6 +1949,8 @@ class Reader:
                     label += " vertical-merge=" + merge_val
                 blocks.extend([label + "]", text])
             blocks.append("[/Row]")
+        if flat_rows:
+            blocks.append("\n".join(flat_rows))
         blocks.append("[/Table]")
         return "\n\n".join(blocks)
 
