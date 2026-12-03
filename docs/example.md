@@ -14,17 +14,7 @@ The control was unchanged.
 
 [Table]
 
-[Row]
-
-[Cell]
-
-Treatment
-
-[Cell]
-
-12 participants
-
-[/Row]
+| Treatment | 12 participants |
 
 [/Table]
 ```
@@ -33,7 +23,7 @@ After changing one sentence, ordinary `git diff` produced:
 
 ```diff
 diff --git a/.pilcrow/research.docx.prose.md b/.pilcrow/research.docx.prose.md
-index 7f199a2..c8bf275 100644
+index 0e719c3..7159403 100644
 --- a/.pilcrow/research.docx.prose.md
 +++ b/.pilcrow/research.docx.prose.md
 @@ -1,7 +1,7 @@
@@ -45,4 +35,28 @@ index 7f199a2..c8bf275 100644
  The control was unchanged.
 
  - Review the result.
+```
+
+A table row whose cells are each one line is one prose line, so changing a cell
+from 12 to 14 participants shows the whole row:
+
+```diff
+diff --git a/.pilcrow/research.docx.prose.md b/.pilcrow/research.docx.prose.md
+index 7159403..d57ef25 100644
+--- a/.pilcrow/research.docx.prose.md
++++ b/.pilcrow/research.docx.prose.md
+@@ -8,6 +8,6 @@ The control was unchanged.
+
+ [Table]
+
+-| Treatment | 12 participants |
++| Treatment | 14 participants |
+
+ [/Table]
+```
+
+and `pilcrow review --word-diff --rev HEAD~1 research.docx` marks only the changed cell:
+
+```text
+~ | Treatment | [-12-]{+14+} participants |
 ```

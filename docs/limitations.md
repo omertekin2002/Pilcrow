@@ -13,7 +13,7 @@ Word XML dialects are unsupported. They must not be relabeled `.docx`.
 | Paragraphs | Runs joined without artificial spaces; blank line between nonempty paragraphs; a tab (`w:tab`, or the positional `w:ptab` of Word's header and footer layouts) is a space; ruby (`w:ruby`, a phonetic guide over East Asian text) is its base text followed by the guide in parentheses, `漢字(かんじ)`, or the base alone when the guide has no visible text (empty, or only spaces or breaks), the same in comment anchors and tracked-change text, so editing only the guide makes companions stale, while the guide's alignment, size and language (`w:rubyPr`) are not compared; text in bidirectional embeddings and overrides (`w:dir`, `w:bdo`) is shown in stored order, as for any run |
 | Headings | Outline level, inherited paragraph styles, and conventional Heading1–9 style IDs; capped at six Markdown levels; heading numbering (e.g. `Chapter 1`) is neither rendered nor recorded in list metadata |
 | Lists | Item and indentation boundaries from direct/inherited `numPr`; generic `-` marker in prose; each used list's effective format per used level (`numFmt`, `lvlText`, start value, after `lvlOverride`/`startOverride`) recorded in metadata, together with which list and level each item belongs to, so bullet/number/start changes and moves between lists or levels make companions stale; the recorded level is the paragraph's own `ilvl`, else the level the numbering definition, after `lvlOverride`, associates with its paragraph style (`w:lvl/w:pStyle`), while prose indentation follows only the nearest `numPr`'s `ilvl`, so the two can differ; counter values and bullet glyphs are not reconstructed and trigger a warning; unresolvable formats (no numbering part, unknown list or level, `numStyleLink`) are recorded as `unknown` with a warning; custom formats such as `001, 002, …` record their pattern; bullet fonts, legal numbering, suffixes, and level restarts are not recorded |
-| Tables | Explicit table, row, and cell markers, including empty cells; nested tables and content-control wrappers; grid spans/vertical merge markers retained, no rendered grid/layout |
+| Tables | Between `[Table]` and `[/Table]` markers, decided row by row (see [Tables in prose](#tables-in-prose)): a row whose every cell is one prose line is one line, so an edited cell shows its whole row and an inserted or deleted row is one added or removed line; other rows keep explicit `[Row]`, `[Cell]` and `[/Row]` markers; empty cells read `(empty)`; nested tables follow the same rule; content-control wrappers are unwrapped; grid spans and vertical merges are kept as prefixes or cell labels; no rendered grid, header separator or layout; companions of documents with tables go stale once after upgrading to row lines |
 | Footnotes/endnotes | A reference shows as `[^footnote]` or `[^endnote]`, without its raw ID (`w:id`), in prose and comment anchors; the note's text follows the paragraph holding its reference, between `[Footnote]` and `[/Footnote]` (or `[Endnote]` and `[/Endnote]`) markers, rendered with the normal paragraph/table rules, several in one paragraph in reference order, as for text boxes, and inside the table cell or text box that holds the reference; so the renumbering Word and LibreOffice do on save, and a note added earlier in the document, no longer change every later footnoted sentence; an empty note reads `(empty)`; a reference inside a tracked deletion (`w:del`, `w:moveFrom`) or in a field nested in another field's code shows neither marker nor note; a second reference to a note already shown, and a reference inside a note (Word writes neither), show the marker only; a reference whose ID matches no note keeps its marker, with one coverage warning; a note no shown reference uses (a damaged or hand-built file, or a second note with the same ID) is listed at the end of prose under `## Unreferenced notes`, footnotes first, each in part order, with one coverage warning, so its text never disappears; separator, continuation-separator and continuation-notice notes are omitted; images, fields, objects, tracked changes and comment anchors inside notes are recorded in metadata as before, in part order; Word's displayed note numbers, custom reference marks (`w:customMarkFollows`), note placement on the page and section-level endnote placement are not compared; companions of documents with footnotes or endnotes go stale once after upgrading to this behaviour |
 | Headers/footers | Shown with the section that uses them, not by part name: sections are read in document order (each body-level paragraph whose `w:pPr` holds a `w:sectPr` ends one, including inside content controls and tracked insertions; the body's final `w:sectPr` ends the last; `w:sectPrChange` is ignored), a section's headers render right before its first content (the top of prose for the first section; otherwise right after the paragraph ending the previous section, after the note, text box, chart and diagram blocks that paragraph gets) and its footers right after the paragraph ending it (or the end of the body), between `[Header]`…`[/Header]`, `[First-page header]`…, `[Even-page header]`…, `[Footer]`…, `[First-page footer]`…, `[Even-page footer]`… markers in that order (default, first, even; headers before footers), with the part rendered by the normal paragraph, table, note and text box rules inside (an empty part shows `(empty)`); only what Word shows counts: a `first` reference only when its section has `w:titlePg` on, an `even` reference only when `word/settings.xml` has `w:evenAndOddHeaders` on, a section without a reference of a type inherits the previous section's (Link to Previous) and shows no block for a part already shown, and each part shows once, where it first shows; parts no active reference reaches (unused first-page and even-page parts, unreferenced parts), and the images, charts and other parts only they relate to, are left out of prose and metadata, warn nothing and are not compared, and one coverage note covers every document with header or footer relationships; metadata records content in a header or footer by its block label (`header`, `first-page header`, `even-page header`, `footer`, …) instead of its part name, in `part` (review, links, fields, lists, list runs, images, objects) and in a comment's `anchor_part`, so `review` says `in footer`; LibreOffice's renumbered parts (`header1`–`header3`) and a new section's shifted part names do not change companions; which physical pages show a header, page layout and the headers of tracked section changes are not compared |
 | Tracked text | Include `ins` and `moveTo`, omit `del` and `moveFrom`; separate kind, author, and text records, without dates or revision IDs; a tracked change to a paragraph mark (`w:pPr/w:rPr`) is applied as Word accepts it: a paragraph whose mark is deleted (`w:del` or `w:moveFrom`) joins the next paragraph in the same container with nothing in between, in prose and in comment anchors, and a chain of them reads as one paragraph, with each paragraph's text boxes, charts and diagrams after it in order; the joined paragraph takes the heading or list rendering of the last paragraph in the chain, whose mark survives, so a deleted heading joined to body text reads as body text; only markers without text (comment ranges, bookmarks, proofing marks) may sit between the two, so a deleted mark at a section break, at the end of a table cell, note, header, footer, text box or story, or before a table, content control, block-level tracked change or equation is not joined and keeps the tracked-formatting warning; an inserted mark (`w:ins` or `w:moveTo`) starts a paragraph, as prose already shows, so it no longer warns; paragraph-mark changes are not listed as review entries, and property, run formatting, numbering and table structure changes (`w:pPrChange`, `w:rPrChange`, …) still warn |
@@ -198,13 +198,63 @@ Long texts are shortened to 80 characters for display.
   ellipses, and unusual scientific notation may need later tuning. An incorrect
   split changes line boundaries, not the underlying words.
 - Heading text stays on one line. Each list item starts with `-`; subsequent
-  sentences are indented. Table cells contain normal sentence/paragraph text.
+  sentences are indented. A table row whose cells are each one line is one
+  `| … | … |` line; other rows keep their cells' normal sentence/paragraph text.
   There are no per-sentence positional IDs or automatic counters.
 - An equation's `[Math: …]` text is never split, even when it holds `. ` before a
   capital letter, `!`, or `?`; sentence breaks around it follow the rules above.
 - The `.md` is optimized for the ordinary text diff, not faithful Markdown rendering:
   literal Markdown metacharacters in Word are not escaped, and table/text box/unsupported
   markers can coincide with literal document text.
+
+## Tables in prose
+
+A table reads between `[Table]` and `[/Table]` markers, one row at a time. Each row is
+laid out on its own, by its structure, not by its length:
+
+- **A flat row**, one whose every cell renders as exactly one prose line (one paragraph
+  of one sentence, without an explicit line break, list item, nested table, footnote or
+  endnote block, text box, chart or diagram), is one line:
+
+  ```text
+  [Table]
+
+  | Item | Qty | Price |
+  | Item A | 10 | 100 |
+  | Item B | 5 | 101 |
+
+  [/Table]
+  ```
+
+  Consecutive flat rows sit on adjacent lines. Blank lines still separate them from block
+  rows and from the `[Table]` and `[/Table]` markers. So a changed cell is one removed and
+  one added row line, and an inserted or deleted row is one added or removed line.
+- **Every other row** keeps the block layout: `[Row]`, then `[Cell]` (or
+  `[Cell span=N vertical-merge=…]`) and the cell's text for each cell, then `[/Row]`, each
+  on its own blank-line-separated line. A row without cells is `[Row]` and `[/Row]`.
+- There is no length threshold: a cell gaining a second sentence switches only its own
+  row to the block layout.
+- Nested tables follow the same rule: a flat inner row is a line inside the outer row's
+  `[Cell]` block, since a cell holding a table is never one line.
+
+Inside a row line, the text of different cells never reads the same:
+
+- A backslash in cell text reads `\\`, and a pipe reads `\|`, so a cell never splits.
+- An empty cell reads `(empty)`, as in the block layout (a cell holding the text `(empty)`
+  reads the same, as before).
+- A merged cell's text follows a `[span=N] ` prefix (`w:gridSpan`) and/or a
+  `[vertical-merge=restart] ` or `[vertical-merge=continue] ` prefix (`w:vMerge`), in that
+  order: `[span=2] Total`, `[vertical-merge=continue] (empty)`. A `\`, `|` or `]` in a
+  merge value is escaped with a backslash. Cell text that itself starts with `[span=` or
+  `[vertical-merge=` reads `\[span=…` or `\[vertical-merge=…`, so it is never a prefix.
+
+`review --word-diff` does not count the `|` delimiters when deciding whether a removed
+and an added line pair up: an edited row, `| Item D | 10 | 103 |` to
+`| Item D | 12 | 103 |`, is one `~` line with only the changed cell marked, and an
+unrelated row replaced in place is shown as whole `-` and `+` lines.
+
+Companions of documents with tables go stale once after upgrading to row lines;
+companions of documents without tables do not change.
 
 ## Equations as linear text
 

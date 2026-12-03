@@ -123,7 +123,9 @@ def pairable(old: str, new: str) -> bool:
     """True when ``old`` and ``new`` can be shown as one marked line (see MIN_WORD_SIMILARITY)."""
     if any(mark in line for line in (old, new) for mark in MARKS):
         return False
-    a, b = words(tokens(old)), words(tokens(new))
+    # A table row line's cell delimiters say nothing about its text, so two unrelated rows
+    # never pair on their pipes alone.
+    a, b = ([t for t in words(tokens(line)) if t != "|"] for line in (old, new))
     if len(a) > MAX_WORD_TOKENS or len(b) > MAX_WORD_TOKENS:
         return False
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= MIN_WORD_SIMILARITY

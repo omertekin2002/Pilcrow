@@ -537,7 +537,7 @@ class ReviewTests(unittest.TestCase):
                                   '<w:del w:id="2" w:author="Rev"><w:r><w:delText>B</w:delText></w:r></w:del>'
                                   "</w:p></w:tc></w:tr>"))
         report = self.review()
-        self.assertIn("\n-[Row]\n-\n-[Cell]\n-\n-B\n", report)
+        self.assertIn("\n-| B |\n", report)
         self.assertEqual(self.section(report, "Tracked changes"), ['+ added tracked deletion by Rev: "B"'])
 
     def test_hyperlink_target_change(self) -> None:
