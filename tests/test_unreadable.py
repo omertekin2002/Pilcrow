@@ -224,7 +224,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", result.stderr)
         if not writes:
             self.assertEqual(tree(self.repo), before)
-        return result.stderr.decode("utf-8")
+        return result.stderr.decode("utf-8").replace("\r\n", "\n")  # Windows consoles end lines with CRLF
 
     def test_export_check_review_and_textconv_name_a_work_tree_file(self) -> None:
         for name, (_, worktree, _) in CASES.items():
