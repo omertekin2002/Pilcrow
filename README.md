@@ -978,6 +978,15 @@ one under `hyperlinks` with its label and destination, as for other links, so
 `pilcrow review` shows where a changed field link now points. Run
 `pilcrow export` and commit the refreshed companions. Prose and field metadata
 are unchanged, and documents without `HYPERLINK` fields are unaffected.
+
+Upgrading from a version that kept Chinese and Japanese paragraphs on one line:
+documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale companions
+once, because Chinese and Japanese sentences, sentences ending in `…`, and French
+quotations ending in `»` now get their own lines (see
+[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
+Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
+and other documents are unaffected.
+
 Run the generated-fixture suite:
 
 ```sh

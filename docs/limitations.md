@@ -155,15 +155,28 @@ Long texts are shortened to 80 characters for display.
   Explicit Word line breaks create separate lines. XML source newlines are spaces.
   Empty paragraphs are omitted. Thus spacing and blank-paragraph layout changes
   are intentionally not reviewed. Nonbreaking and soft hyphen characters remain.
-- Sentence breaks occur at `.`, `!`, or `?` followed by whitespace; closing quotes
+- Sentence breaks occur at `.`, `!`, `?`, or `…` followed by whitespace; closing quotes
   or brackets stay with the sentence. A small English abbreviation list (including
   `cf.` and `viz.`) and single-letter/initialism heuristic suppress common false
   splits. Decimals such as `3.14` have no whitespace and stay intact.
   Question/exclamation sentences and ordinary Unicode text are retained.
-- There is no break when the next word starts with a lowercase letter (`Ph.D. in`,
-  `Acme Inc. was`, `Max. load`, `Absolutely... fine`), which also covers unknown
-  abbreviations. The trade-off: a sentence that really starts lowercase after
-  `.`, `!`, or `?` (for example one starting with `iPhone`) joins the previous line.
+- A French closing guillemet `»` or `›` stays with the sentence it closes, even after
+  a space or nonbreaking space: `Il a dit « Bonjour. » Puis il est parti.` is
+  `Il a dit « Bonjour. »` and `Puis il est parti.` A guillemet attached to the next
+  word (`Er ging. »Komm!«`) opens the next sentence, as does `«`. A straight `"` or
+  `'` after a space also opens the next sentence (`end. "Next`).
+- The Chinese and Japanese terminators `。`, `！`, `？`, and `．` end a sentence with no
+  whitespace after them, so `中文句子一。中文句子二！` is two lines. A `．` before a
+  digit is a decimal point (`３．５`). When closers such as `」`, `』`, `）`, `】`,
+  `〉`, `》`, `”`, or `’` follow, they stay with the sentence, which then ends only
+  where whitespace follows them: `「こんにちは。」と言った。` is one line, while
+  `「はい。」 次の文。` is two.
+- After `.`, `!`, `?`, or `…` there is no break when the next word starts with a
+  lowercase letter (`Ph.D. in`, `Acme Inc. was`, `Max. load`, `Absolutely... fine`,
+  `Absolutely… fine`), which also covers unknown abbreviations. The trade-off: a
+  sentence that really starts lowercase after them (for example one starting with
+  `iPhone`) joins the previous line. After a Chinese or Japanese terminator a
+  lowercase word still starts a new line.
 - After `approx.`, `ca.`, `ch.`, `chap.`, `sec.`, `secs.`, `art.`, `arts.`,
   `para.`, `paras.`, `fn.`, `nos.`, or a month abbreviation (`Jan.` to `Dec.`,
   `Sept.`; any case) there is no break when the next word starts with a digit
@@ -195,11 +208,19 @@ Long texts are shortened to 80 characters for display.
   typed paragraph number or an `AUTONUM` result at the start of a line report
   stale companions once. Run `pilcrow export` and commit the refreshed
   companions. Documents without one produce byte-identical companions.
-- This is English-oriented, not universal sentence detection. Unknown abbreviations
+- Upgrading from a version without the `…`, guillemet, and Chinese and Japanese
+  rules: documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale
+  companions once, because their sentence lines can change. A table cell that now
+  holds two sentence lines also moves its row from the `| … |` line to the
+  `[Row]`/`[Cell]` block. Run `pilcrow export` and commit the refreshed companions.
+  Documents without these characters produce byte-identical companions.
+- This is English-oriented, not universal sentence detection. The abbreviation
+  rules know only English forms ending in `.`, so a non-English abbreviation
+  (`Nr. 5`, `рис. 5`) can split too soon. Unknown abbreviations
   can still split too soon before a capitalized word or a number; an abbreviation
-  at sentence end can suppress a valid split.
-  CJK text without whitespace stays on one line. Citation punctuation, initials,
-  ellipses, and unusual scientific notation may need later tuning. An incorrect
+  at sentence end can suppress a valid split. Korean has no rules of its own beyond
+  `.`, `!`, and `?`. Citation punctuation, initials, and unusual scientific
+  notation may need later tuning. An incorrect
   split changes line boundaries, not the underlying words.
 - Heading text stays on one line. Each list item starts with `1.` when its level is
   numbered and with `-` otherwise; subsequent sentences are indented under the item's
