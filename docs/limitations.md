@@ -259,8 +259,16 @@ Long texts are shortened to 80 characters for display.
   200 such characters is shown as whole `-` and `+` lines. `git diff --word-diff`
   still treats a run of Chinese or Japanese text up to the next space or
   punctuation mark as one word; `git diff --word-diff-regex=.` marks it
-  character by character. Thai, Lao, Khmer and other scripts without spaces keep
-  their runs as one word.
+  character by character. Vowel signs, viramas, diacritics, Arabic and Hebrew
+  points and other combining marks, and the zero-width non-joiner and joiner, stay
+  inside the word they follow, so `हिन्दी` → `हिंदी` marks `[-हिन्दी-]{+हिंदी+}`,
+  `كَتَبَ` → `كُتِبَ` marks the whole word, and a Persian word written with a
+  zero-width non-joiner is one word. A decomposed accent (`e` followed by U+0301)
+  belongs to its word, but still differs from the precomposed `é`, as it does in
+  the DOCX. A combining mark with no letter or digit before it is its own word.
+  Thai, Lao, Khmer, Myanmar and other scripts without spaces keep each run up to the
+  next space or punctuation mark as one word: there are no syllable or dictionary
+  word boundaries for them.
 - This is English-oriented, not universal sentence detection. The abbreviation
   rules know only English forms ending in `.`, so a non-English abbreviation
   (`Nr. 5`, `рис. 5`, `डॉ. शर्मा`) can split too soon. Unknown abbreviations

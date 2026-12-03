@@ -1,5 +1,6 @@
 """Sentence lines in exported prose for Chinese and Japanese, ellipses and French quotes (issue #122),
-and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128).
+and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128),
+and whole-word --word-diff marks for words with vowel signs (issue #130).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -104,6 +105,18 @@ class ReviewTests(unittest.TestCase):
         report = self.pilcrow("review", "old.docx", "new.docx", code=1)
         prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
         self.assertEqual(changed_lines(prose), ["-बीच का वाक्य छोटा है।", "+बीच का वाक्य लंबा है।"])
+
+    def test_word_diff_marks_whole_hindi_words(self) -> None:
+        """Issue #130: vowel signs stay inside their word, so --word-diff marks the whole changed word."""
+        make_docx(self.root / "old.docx", paragraph(OLD_HINDI))
+        make_docx(self.root / "new.docx", paragraph(NEW_HINDI))
+        hunk = ("--- OLD\n+++ NEW\n@@ -1,3 +1,3 @@\n यह पहला वाक्य है।\n"
+                "~ बीच का वाक्य [-छोटा-]{+लंबा+} है।\n यह अंतिम वाक्य है।\n")
+        report = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        self.assertEqual(prose + "\n", "Prose:\n" + hunk)
+        markdown = self.pilcrow("review", "--format", "markdown", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertIn("### Prose\n\n```diff\n" + hunk + "```\n", markdown)
 
     def test_git_diff_of_the_exported_hindi_prose(self) -> None:
         make_docx(self.root / "old.docx", paragraph(OLD_HINDI))
