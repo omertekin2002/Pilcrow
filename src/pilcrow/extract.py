@@ -5,13 +5,15 @@ This is a prose view, not a Word renderer. All omissions are reported in metadat
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import posixpath
 import re
+import struct
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeAlias
@@ -165,6 +167,13 @@ HASH_CHUNK_BYTES = 1 * MIB
 # output: it inflates a whole BZIP2, LZMA or Zstandard chunk at once, so a small
 # compressed part could expand to gigabytes in memory before any limit applies.
 BOUNDED_COMPRESSION = frozenset({ZIP_STORED, ZIP_DEFLATED})
+# Inputs that are not ZIP packages, named in read errors instead of advising to finish saving.
+OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # an OLE compound file: legacy Office, or encrypted OOXML
+LFS_POINTER = b"version https://git-lfs.github.com/spec/"
+# Sectors read to list an OLE compound file's directory (directory, FAT and DIFAT sectors
+# together): at most 256 KiB, however large or hostile the file.
+MAX_OLE_SECTORS = 64
+OLE_END = 0xFFFFFFFA  # sector numbers from here up mark the end of a chain or a free sector
 # Relationship Id -> (type suffix, target, is external).
 Relationships: TypeAlias = dict[str | None, tuple[str, str, bool]]
 
@@ -2406,8 +2415,125 @@ class Reader:
         return Extraction(text.rstrip() + "\n", metadata)
 
 
+def ole_names(read: Callable[[int, int], bytes], size: int, names: set[str]) -> None:
+    """Add the names in an OLE compound file's directory to ``names``, as far as it can be read.
+
+    ``read(offset, length)`` reads from the file, which is ``size`` bytes long. Reads at most
+    MAX_OLE_SECTORS sectors; raises ValueError (or struct.error) at the first
+    malformed or truncated structure or when the budget runs out, keeping the names
+    found so far, so a hostile file only stops the listing early.
+    """
+    header = read(0, 512)
+    if len(header) < 512:
+        raise ValueError("truncated header")
+    (major,) = struct.unpack_from("<H", header, 0x1A)
+    (shift,) = struct.unpack_from("<H", header, 0x1E)
+    if (major, shift) not in ((3, 9), (4, 12)):
+        raise ValueError("unknown sector size")
+    sector = 1 << shift
+    per_sector = sector // 4
+    (first_directory,) = struct.unpack_from("<I", header, 0x30)
+    (next_difat,) = struct.unpack_from("<I", header, 0x44)
+    difat = list(struct.unpack_from("<109I", header, 0x4C))  # where the FAT sectors are
+    fat: dict[int, bytes] = {}
+    budget = MAX_OLE_SECTORS
+
+    def load(number: int) -> bytes:
+        nonlocal budget
+        offset = (number + 1) * sector  # the header takes the first sector's place
+        if number >= OLE_END or budget == 0 or offset + sector > size:
+            raise ValueError("sector out of range")
+        budget -= 1
+        data = read(offset, sector)
+        if len(data) != sector:
+            raise ValueError("truncated sector")
+        return data
+
+    def following(number: int) -> int:
+        nonlocal next_difat
+        index, slot = divmod(number, per_sector)
+        while index >= len(difat):
+            entries = struct.unpack(f"<{per_sector}I", load(next_difat))
+            difat.extend(entries[:-1])
+            next_difat = entries[-1]
+        if index not in fat:
+            fat[index] = load(difat[index])
+        return int(struct.unpack_from("<I", fat[index], slot * 4)[0])
+
+    seen: set[int] = set()
+    current = first_directory
+    while current < OLE_END and current not in seen:
+        seen.add(current)
+        entries = load(current)
+        for start in range(0, sector, 128):
+            length, kind = struct.unpack_from("<HB", entries, start + 64)
+            if kind in (1, 2) and 2 <= length <= 64 and length % 2 == 0:  # a storage or a stream
+                names.add(entries[start:start + length - 2].decode("utf-16-le", "replace"))
+        current = following(current)
+
+
+def not_a_package(stream: BinaryIO, committed: bool) -> tuple[str | None, bytes]:
+    """Why ``stream`` is plainly not a DOCX package (or None if it may be one), and its first bytes.
+
+    ``committed`` says it is a Git blob rather than a file, which changes the advice
+    for a Git LFS pointer. Reads a bounded amount and leaves the stream at its start.
+    """
+    size = stream.seek(0, io.SEEK_END)
+    stream.seek(0)
+    start = stream.read(len(LFS_POINTER))
+    try:
+        if size == 0:
+            return "the file is empty; if it is still being saved, finish saving and retry", start
+        if start.startswith(LFS_POINTER):
+            if committed:
+                return ("it is a Git LFS pointer, not the document; Pilcrow reads committed documents without Git LFS, "
+                        "so documents stored in Git LFS can't be reviewed from history"), start
+            return 'it is a Git LFS pointer, not the document; run "git lfs pull" and retry', start
+        if not start.startswith(OLE_SIGNATURE):
+            return None, start
+        names: set[str] = set()
+
+        def read(offset: int, length: int) -> bytes:
+            stream.seek(offset)
+            return stream.read(length)
+
+        # A truncated or malformed directory stops the listing: name what was found, else the file in general.
+        with contextlib.suppress(ValueError, struct.error):
+            ole_names(read, size, names)
+        if "EncryptedPackage" in names:
+            return ("it is a password-protected (encrypted) Office file; Pilcrow can't read encrypted documents. "
+                    "Save a copy without a password and export that"), start
+        if "WordDocument" in names:
+            return ("it is a legacy Word 97-2003 .doc file with a .docx name; save it in Word Document (.docx) "
+                    "format"), start
+        return "it is an OLE compound file (such as a legacy Office file), not a DOCX package", start
+    finally:
+        stream.seek(0)
+
+
+def open_package(file: Path | BinaryIO) -> ZipFile:
+    """Open a DOCX package, naming what the input is instead when it is plainly not one.
+
+    A file is read as it is in the work tree; anything else is a committed Git blob.
+    """
+    if isinstance(file, Path):
+        with file.open("rb") as stream:
+            problem, start = not_a_package(stream, committed=False)
+    else:
+        problem, start = not_a_package(file, committed=True)
+    if problem is not None:
+        raise DocumentError(f"cannot read DOCX: {problem}")
+    try:
+        return ZipFile(file)
+    except BadZipFile as exc:
+        if start.startswith(b"PK"):  # a ZIP still being written, or damaged: say what zipfile found
+            raise
+        raise DocumentError("cannot read DOCX: not a ZIP-based DOCX package; finish saving, check permissions, "
+                            "and retry") from exc
+
+
 def read_package(file: Path | BinaryIO) -> Extraction:
-    with ZipFile(file) as package:
+    with open_package(file) as package:
         infos = package.infolist()
         if len(infos) > MAX_ENTRIES:
             raise DocumentError(f"package has {len(infos)} entries; the safety limit is {MAX_ENTRIES}")
