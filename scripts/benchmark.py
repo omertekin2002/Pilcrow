@@ -1,4 +1,5 @@
-"""Time extraction of a generated large document and of one very long paragraph.
+"""Time extraction of a generated large document and of one very long paragraph, and the review
+of 20 scattered one-word edits to the large document.
 
 Usage (Pilcrow must be importable by this Python, e.g. after ``pip install .``)::
 
@@ -19,6 +20,7 @@ from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from pilcrow.extract import extract
+from pilcrow.review import prose_diff
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -106,6 +108,32 @@ def timed(label: str, path: Path) -> None:
     print(f"{label}: {elapsed:.2f} s ({path.stat().st_size / 1024:.0f} KiB DOCX, {lines} prose lines)")
 
 
+def timed_review(pages: int) -> None:
+    """The prose diff of the large document against a copy with 20 sentences edited by one word."""
+    old = "".join(page(number) for number in range(pages))
+    new = old
+    step = max(1, pages // 20)
+    for number in range(0, step * 20, step):
+        first = f"Section {number * 100} cites"
+        new = new.replace(first, f"Section {number * 100} quotes", 1)
+    with tempfile.TemporaryDirectory() as temporary:
+        before, after = Path(temporary, "old.docx"), Path(temporary, "new.docx")
+        write_docx(before, old, comments=pages)
+        write_docx(after, new, comments=pages)
+        old_prose, new_prose = extract(before).prose, extract(after).prose
+    for marks in (False, True):
+        started = time.perf_counter()
+        diff = prose_diff(old_prose, new_prose, marks)
+        elapsed = time.perf_counter() - started
+        removed = sum(line.startswith("-") for line in diff[2:])
+        added = sum(line.startswith("+") for line in diff[2:])
+        marked = sum(line.startswith("~") for line in diff[2:])
+        omitted = " (cut, more lines omitted)" if diff[-1].startswith("…") else ""
+        label = "review --word-diff" if marks else "review"
+        print(f"{label} of 20 one-word edits to the {pages}-page document: {elapsed:.2f} s "
+              f"({removed} removed, {added} added, {marked} marked lines){omitted}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pages", type=int, default=500, help="pages in the large document (default 500)")
@@ -125,6 +153,7 @@ def main() -> None:
 
         timed(f"{args.pages}-page document ({args.pages * PARAGRAPHS_PER_PAGE} body blocks)", large)
         timed(f"one paragraph of about {args.sentences} sentences ({len(text)} characters)", long)
+    timed_review(args.pages)
 
 
 if __name__ == "__main__":

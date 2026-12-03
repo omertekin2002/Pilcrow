@@ -1354,6 +1354,29 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(prose[3:6], ["~ [-Old-]{+New+} sentence 0.", " ", "~ [-Old-]{+New+} sentence 1."])
         self.assertEqual(prose[-1], "… 1002 more diff lines omitted")
 
+    def test_scattered_edits_in_a_long_document_are_one_line_each(self) -> None:
+        """Issue #115: blank and repeated lines no longer pair up the wrong copies of a long document."""
+        def body(edited: set[int]) -> str:
+            paragraphs = []
+            for k in range(40):
+                text = f"Clause {k} binds the parties."
+                edit = text.replace("binds", "bound") if k in edited else text
+                paragraphs += [f"Chapter {k}", edit, "Yes.", text, "Yes.", text]
+            return "".join(paragraph(text) for text in paragraphs)
+
+        edited = {3, 11, 19, 27, 35}
+        make_docx(self.old, body(set()))
+        make_docx(self.new, body(edited))
+        report = self.review()
+        removed = [line for line in report.splitlines() if line.startswith("-") and line != "--- OLD"]
+        added = [line for line in report.splitlines() if line.startswith("+") and line != "+++ NEW"]
+        self.assertEqual(removed, [f"-Clause {k} binds the parties." for k in sorted(edited)])
+        self.assertEqual(added, [f"+Clause {k} bound the parties." for k in sorted(edited)])
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual([line for line in marked.splitlines()
+                          if line.startswith(("-", "+", "~")) and not line.startswith(("---", "+++"))],
+                         [f"~ Clause {k} [-binds-]{{+bound+}} the parties." for k in sorted(edited)])
+
     def test_help_describes_word_diff(self) -> None:
         help_text = b" ".join(self.pilcrow("review", "--help").stdout.split())
         for words in (b"[--word-diff] OLD NEW", b"[--word-diff] --rev REV", b"[-...-]", b"{+...+}", b"whole"):
@@ -2047,17 +2070,15 @@ class WordMarksTests(unittest.TestCase):
                     self.assertEqual(review.prose_diff(old, new, marks=True), review.prose_diff(old, new))
 
     def test_lines_without_a_typed_number_align_as_before(self) -> None:
-        """Issue #107: NumberedLines aligns lines without a typed paragraph number exactly as difflib does."""
-        import difflib
-
-        from pilcrow.review import NumberedLines
+        """Issue #107: NumberedLines aligns lines without a typed paragraph number exactly as ProseLines does."""
+        from pilcrow.review import NumberedLines, ProseLines
         rng = random.Random(107)
         vocabulary = ["", "A.", "B.", "C.", "We had 3.", "2020. Then.", "- Item.", "MD. Doctor.", "12.) Closed."]
         for _ in range(500):
             old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
             new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
             with self.subTest(old=old, new=new):
-                self.assertEqual(NumberedLines(old, new).get_opcodes(), difflib.SequenceMatcher(None, old, new).get_opcodes())
+                self.assertEqual(NumberedLines(old, new).get_opcodes(), ProseLines(old, new).get_opcodes())
 
     def test_renumbered_lines_give_valid_hunks(self) -> None:
         """With typed numbers, every hunk still holds the old and new lines its header names, in order."""
@@ -2111,3 +2132,156 @@ class WordMarksTests(unittest.TestCase):
                          ["-A.", "+Q.", "+R.", "~ [-2-]{+3+}. X.", " B."])
         # The plain diff is difflib's, unchanged by #107.
         self.assertEqual(prose_diff(old, new)[3:8], [" 1. Scope.", " ", "-2. Term.", "+2. Payment.", " "])
+
+
+class ProseAlignmentTests(unittest.TestCase):
+    """Issue #115: the prose diff aligns on lines unique to both sides (patience diff)."""
+
+    @staticmethod
+    def changed(diff: list[str]) -> list[str]:
+        return [line for line in diff[2:] if line.startswith(("-", "+", "~"))]
+
+    def test_scattered_edits_among_blank_and_repeated_lines(self) -> None:
+        from pilcrow.review import prose_diff
+
+        def prose(edited: set[int]) -> str:
+            lines = []
+            for k in range(40):
+                text = f"Clause {k} binds the parties."
+                lines += [f"Chapter {k}", text.replace("binds", "bound") if k in edited else text, "Yes.", text, "Yes.", text]
+            return "\n\n".join(lines) + "\n"
+
+        edited = {3, 11, 19, 27, 35}
+        old, new = prose(set()), prose(edited)
+        lines = old.splitlines()
+        # Over difflib's 200-line autojunk threshold, with blank and repeated lines over 1% each.
+        self.assertGreater(len(lines), 200)
+        self.assertGreater(lines.count("") / len(lines), 0.01)
+        self.assertGreater(lines.count("Yes.") / len(lines), 0.01)
+        diff = prose_diff(old, new)
+        self.assertEqual(self.changed(diff), [line for k in sorted(edited) for line in
+                                              (f"-Clause {k} binds the parties.", f"+Clause {k} bound the parties.")])
+        self.assertEqual(self.changed(prose_diff(old, new, marks=True)),
+                         [f"~ Clause {k} [-binds-]{{+bound+}} the parties." for k in sorted(edited)])
+
+    def test_adjacent_edits_in_a_block_form_table_stay_separate(self) -> None:
+        from pilcrow.review import prose_diff
+
+        def table(edited: int | None) -> str:
+            blocks = ["[Table]"]
+            for k in range(20):
+                answer, note = ("Yes." if k % 3 else "No."), f"See note {k}."
+                if k == edited:
+                    answer, note = "No.", f"See note {k} and annex B."
+                blocks += ["[Row]", "[Cell]", f"Requirement {k}: the system logs every change.",
+                           "[Cell]", answer, "[Cell]", note, "[/Row]"]
+            return "\n\n".join([*blocks, "[/Table]"]) + "\n"
+
+        old, new = table(None), table(7)
+        self.assertGreater(len(old.splitlines()), 200)
+        self.assertEqual(prose_diff(old, new)[2:], [
+            "@@ -120,11 +120,11 @@", " ", " [Cell]", " ", "-Yes.", "+No.", " ", " [Cell]", " ",
+            "-See note 7.", "+See note 7 and annex B.", " ", " [/Row]", " "])
+
+    def test_anchorless_worst_cases_stay_fast(self) -> None:
+        from pilcrow.review import ProseLines, prose_diff
+        same = ["Same."] * 5000
+        inserted = same[:1000] + ["New 1."] + same[1000:2500] + ["New 2."] + same[2500:4000] + ["New 3."] + same[4000:]
+        started = time.perf_counter()
+        diff = prose_diff("\n".join(same), "\n".join(inserted))
+        self.assertEqual(self.changed(diff), ["+New 1.", "+New 2.", "+New 3."])
+        self.assertEqual(self.changed(prose_diff("\n".join(inserted), "\n".join(same), marks=True)),
+                         ["-New 1.", "-New 2.", "-New 3."])
+        # No line occurs once on either side, so nothing anchors the alignment.
+        rng = random.Random(115)
+        cases = [
+            (["", "Para."] * 2500, ["Para.", "", ""] * 1700),
+            ([f"L{k % 100}" for k in range(10000)], [f"L{k * 7 % 100}" for k in range(10000)]),
+            ([f"L{rng.randrange(30)}" for _ in range(5000)], [f"L{rng.randrange(30)}" for _ in range(5000)]),
+            (["x", "y"] * 5000, ["y", "x"] * 5000),
+        ]
+        for old, new in cases:
+            matcher = ProseLines(old, new)
+            rebuilt = []
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                rebuilt += old[i1:i2] if tag == "equal" else new[j1:j2]
+            self.assertEqual(rebuilt, new)
+            prose_diff("\n".join(old), "\n".join(new), marks=True)
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_plain_diff_keeps_the_unified_diff_format(self) -> None:
+        """Without repeated lines both alignments agree, so the output is difflib.unified_diff's."""
+        import difflib
+
+        from pilcrow.review import prose_diff
+        rng = random.Random(1150)
+        fresh = (f"Line {n}." for n in range(10**6))
+        for _ in range(500):
+            old = [next(fresh) for _ in range(rng.randrange(25))]
+            new = []
+            for line in old:
+                roll = rng.random()
+                if roll < 0.15:
+                    continue  # deleted
+                if roll < 0.3:
+                    new.append(next(fresh))  # replaced
+                    continue
+                new.append(line)
+                if roll > 0.85:
+                    new += [next(fresh) for _ in range(rng.randrange(1, 3))]  # inserted after
+            if rng.random() < 0.2:
+                new.insert(0, next(fresh))
+            if old == new:
+                continue
+            with self.subTest(old=old, new=new):
+                expected = list(difflib.unified_diff(old, new, "OLD", "NEW", n=3, lineterm=""))
+                self.assertEqual(prose_diff("\n".join(old), "\n".join(new)), expected)
+        # Empty sides use difflib's "start,0" hunk ranges.
+        self.assertEqual(prose_diff("", "A.\nB."), ["--- OLD", "+++ NEW", "@@ -0,0 +1,2 @@", "+A.", "+B."])
+        self.assertEqual(prose_diff("A.", ""), ["--- OLD", "+++ NEW", "@@ -1 +0,0 @@", "-A."])
+
+    def test_alignment_is_valid_on_repeated_lines(self) -> None:
+        """Every alignment turns the old lines into the new ones and matches no unequal lines."""
+        from pilcrow.review import NumberedLines, ProseLines
+        rng = random.Random(1151)
+        vocabulary = ["", "", "A.", "B.", "Yes.", "[Cell]", "1. A.", "2. A.", "Unique."]
+        for _ in range(1000):
+            old = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
+            new = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
+            for matcher in (ProseLines(old, new), NumberedLines(old, new)):
+                with self.subTest(old=old, new=new, matcher=type(matcher).__name__):
+                    blocks = matcher.get_matching_blocks()
+                    self.assertEqual(blocks[-1], (len(old), len(new), 0))
+                    end_a = end_b = 0
+                    for i, j, size in blocks[:-1]:
+                        self.assertGreater(size, 0)
+                        self.assertGreaterEqual(i, end_a)
+                        self.assertGreaterEqual(j, end_b)
+                        self.assertFalse(i == end_a and j == end_b and (i, j) != (0, 0), "touching blocks are joined")
+                        end_a, end_b = i + size, j + size
+                    rebuilt = []
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        rebuilt += old[i1:i2] if tag == "equal" else new[j1:j2]
+                    self.assertEqual(rebuilt, new)
+
+    def test_shortest_edit_finds_a_longest_common_subsequence(self) -> None:
+        from pilcrow.review import shortest_edit
+        rng = random.Random(1152)
+        for _ in range(2000):
+            old = [rng.choice("abc") for _ in range(rng.randrange(12))]
+            new = [rng.choice("abc") for _ in range(rng.randrange(12))]
+            # Longest common subsequence length, by dynamic programming.
+            longest = [[0] * (len(new) + 1) for _ in range(len(old) + 1)]
+            for i in range(len(old) - 1, -1, -1):
+                for j in range(len(new) - 1, -1, -1):
+                    longest[i][j] = (longest[i + 1][j + 1] + 1 if old[i] == new[j]
+                                     else max(longest[i + 1][j], longest[i][j + 1]))
+            edits = len(old) + len(new) - 2 * longest[0][0]
+            with self.subTest(old=old, new=new):
+                blocks = shortest_edit(old, new, edits)
+                assert blocks is not None
+                for i, j, size in blocks:
+                    self.assertEqual(old[i:i + size], new[j:j + size])
+                self.assertEqual(sum(size for _, _, size in blocks), longest[0][0])
+                if edits:
+                    self.assertIsNone(shortest_edit(old, new, edits - 1))

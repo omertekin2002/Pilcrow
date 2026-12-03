@@ -7,6 +7,7 @@ worded as an edit to one entry only when the metadata identifies that entry.
 
 from __future__ import annotations
 
+import bisect
 import difflib
 import json
 import re
@@ -156,16 +157,201 @@ def number_key(line: str) -> str:
     return line if match is None else f"{match[1]}\0{line[match.end():]}"
 
 
-class NumberedLines(difflib.SequenceMatcher[str]):
+# A gap with no line unique to both sides is aligned by difflib when it has at most this many
+# line pairs: difflib's time grows faster than the pairs, so larger gaps use shortest_edit.
+MAX_DIFFLIB_PAIRS = 40_000
+# shortest_edit gives up past about this many steps (gap lines times edits); the gap is then
+# aligned with difflib's popular-line heuristic (autojunk), which can miss matches, when it has
+# at most MAX_JUNK_PAIRS line pairs, and is otherwise shown as replaced, so the time stays bounded.
+MAX_EDIT_STEPS = 2_000_000
+MAX_EDITS = 1000
+MAX_JUNK_PAIRS = 1_000_000
+
+
+def shortest_edit(a: Sequence[str], b: Sequence[str], limit: int) -> list[tuple[int, int, int]] | None:
+    """The (i, j, size) matching blocks of a shortest edit script turning ``a`` into ``b``
+    (Myers' O((N+M)D) algorithm), or None when that script needs more than ``limit`` edits.
+    """
+    n, m = len(a), len(b)
+    offset = limit + 1
+    # x[k + offset] is the furthest a-position reached on diagonal k = x - y; rounds[d] keeps
+    # the reach of diagonals -d..d after d edits, to walk the path back.
+    x_on = [0] * (2 * limit + 3)
+    rounds: list[list[int]] = []
+    for d in range(limit + 1):
+        for k in range(-d, d + 1, 2):
+            if k == -d or (k != d and x_on[offset + k - 1] < x_on[offset + k + 1]):
+                x = x_on[offset + k + 1]
+            else:
+                x = x_on[offset + k - 1] + 1
+            y = x - k
+            while x < n and y < m and a[x] == b[y]:
+                x, y = x + 1, y + 1
+            x_on[offset + k] = x
+            if x >= n and y >= m:
+                rounds.append(x_on[offset - d:offset + d + 1])
+                return walked_back(rounds, n, m)
+        rounds.append(x_on[offset - d:offset + d + 1])
+    return None
+
+
+def walked_back(rounds: list[list[int]], n: int, m: int) -> list[tuple[int, int, int]]:
+    """The matching blocks of the edit path whose diagonal reaches are ``rounds`` (see shortest_edit)."""
+    blocks: list[tuple[int, int, int]] = []
+    x, y = n, m
+    for d in range(len(rounds) - 1, 0, -1):
+        previous = rounds[d - 1]  # diagonal k is previous[k + d - 1]
+        k = x - y
+        down = k == -d or (k != d and previous[k - 1 + d - 1] < previous[k + 1 + d - 1])
+        k_before = k + 1 if down else k - 1
+        x_before = previous[k_before + d - 1]
+        y_before = x_before - k_before
+        # One insertion (down) or deletion (right), then a run of equal lines up to (x, y).
+        start = x_before if down else x_before + 1
+        if x > start:
+            blocks.append((start, y - (x - start), x - start))
+        x, y = x_before, y_before
+    if x:
+        blocks.append((0, 0, x))
+    return blocks[::-1]
+
+
+def unique_anchors(a: Sequence[str], alo: int, ahi: int,
+                   b: Sequence[str], blo: int, bhi: int) -> list[tuple[int, int]]:
+    """The longest in-order run of (i, j) pairs of lines that occur exactly once in each range."""
+    count_a: Counter[str] = Counter(a[alo:ahi])
+    count_b: Counter[str] = Counter(b[blo:bhi])
+    position_b = {b[j]: j for j in range(blo, bhi) if count_b[b[j]] == 1 and count_a[b[j]] == 1}
+    pairs = [(i, position_b[a[i]]) for i in range(alo, ahi) if a[i] in position_b]
+    # Longest increasing subsequence of the j's, by patience sorting: tops[k] is the pair
+    # index that ends the best run of length k + 1, and back links each pair to its predecessor.
+    tops: list[int] = []
+    top_js: list[int] = []
+    back: list[int] = []
+    for n, (_, j) in enumerate(pairs):
+        k = bisect.bisect_left(top_js, j)
+        back.append(tops[k - 1] if k else -1)
+        if k == len(tops):
+            tops.append(n)
+            top_js.append(j)
+        else:
+            tops[k], top_js[k] = n, j
+    run: list[tuple[int, int]] = []
+    n = tops[-1] if tops else -1
+    while n >= 0:
+        run.append(pairs[n])
+        n = back[n]
+    return run[::-1]
+
+
+def gap_alignment(a: Sequence[str], b: Sequence[str]) -> Sequence[tuple[int, int, int]]:
+    """The (i, j, size) matching blocks of two runs of lines with no line unique to both."""
+    pairs = len(a) * len(b)
+    if pairs <= MAX_DIFFLIB_PAIRS:
+        return difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+    edits = shortest_edit(a, b, min(MAX_EDITS, MAX_EDIT_STEPS // (len(a) + len(b))))
+    if edits is not None:
+        return edits
+    if pairs <= MAX_JUNK_PAIRS:
+        return difflib.SequenceMatcher(None, a, b, autojunk=True).get_matching_blocks()
+    return []
+
+
+class ProseLines(difflib.SequenceMatcher[str]):
+    """Aligns prose lines on the lines that occur once on each side (patience diff), so the
+    many blank and repeated lines of a long document never pair up the wrong copies.
+
+    The common head and tail are matched first; the rest is split at the longest in-order run
+    of lines unique to both sides, and each gap between them is aligned the same way. A small
+    gap without such a line is aligned by ``difflib.SequenceMatcher`` without its popular-line
+    heuristic, and a larger one as ``gap_alignment`` says, so the time stays bounded.
+    ``get_opcodes`` and ``get_grouped_opcodes`` work as in difflib, on this alignment.
+    """
+
+    def __init__(self, a: list[str], b: list[str]) -> None:
+        super().__init__(None, a, b, autojunk=False)
+        self.lines = a, b
+        self.blocks: list[difflib.Match] | None = None
+
+    def get_matching_blocks(self) -> list[difflib.Match]:
+        if self.blocks is not None:
+            return self.blocks
+        a, b = self.lines
+        found: list[tuple[int, int, int]] = []
+        gaps = [(0, len(a), 0, len(b))]
+        while gaps:
+            alo, ahi, blo, bhi = gaps.pop()
+            head = 0
+            while alo + head < ahi and blo + head < bhi and a[alo + head] == b[blo + head]:
+                head += 1
+            if head:
+                found.append((alo, blo, head))
+                alo, blo = alo + head, blo + head
+            tail = 0
+            while alo < ahi - tail and blo < bhi - tail and a[ahi - 1 - tail] == b[bhi - 1 - tail]:
+                tail += 1
+            if tail:
+                ahi, bhi = ahi - tail, bhi - tail
+                found.append((ahi, bhi, tail))
+            if alo == ahi or blo == bhi:
+                continue
+            anchors = unique_anchors(a, alo, ahi, b, blo, bhi)
+            if anchors:
+                for i, j in anchors:
+                    gaps.append((alo, i, blo, j))
+                    found.append((i, j, 1))
+                    alo, blo = i + 1, j + 1
+                gaps.append((alo, ahi, blo, bhi))
+                continue
+            found += [(alo + i, blo + j, size) for i, j, size in gap_alignment(a[alo:ahi], b[blo:bhi]) if size]
+        # Join touching blocks, as difflib does, and end with its (len(a), len(b), 0) sentinel.
+        joined: list[list[int]] = []
+        for i, j, size in sorted(found):
+            if joined and joined[-1][0] + joined[-1][2] == i and joined[-1][1] + joined[-1][2] == j:
+                joined[-1][2] += size
+            else:
+                joined.append([i, j, size])
+        self.blocks = [difflib.Match(i, j, size) for i, j, size in slid_up(joined, a, b)]
+        return self.blocks
+
+
+def slid_up(blocks: list[list[int]], a: Sequence[str], b: Sequence[str]) -> list[list[int]]:
+    """``blocks`` with each inserted or deleted run moved up as far as equal lines allow, plus the
+    (len(a), len(b), 0) sentinel.
+
+    An added paragraph and its blank line can be shown either way round; difflib shows the blank
+    line first, and so does this, so a block of lines added before a like block stays whole.
+    The first block may be used up; any other keeps a line, so two changes never merge.
+    """
+    result: list[list[int]] = []
+    for i, j, size in [*blocks, [len(a), len(b), 0]]:
+        if result:
+            previous = result[-1]
+            end_a, end_b = previous[0] + previous[2], previous[1] + previous[2]
+            side, before, last = (a, end_a - 1, i - 1) if i > end_a else (b, end_b - 1, j - 1)
+            if (i > end_a) != (j > end_b):
+                keep = 0 if previous[:2] == [0, 0] else 1
+                while previous[2] > keep and side[before] == side[last]:
+                    previous[2], before, last = previous[2] - 1, before - 1, last - 1
+                    i, j, size = i - 1, j - 1, size + 1
+                if not previous[2]:
+                    result.pop()
+        result.append([i, j, size])
+    if result[-1][2]:
+        result.append([len(a), len(b), 0])
+    return result
+
+
+class NumberedLines(ProseLines):
     """Aligns prose lines as if their typed paragraph numbers were equal, so inserting a clause
     pairs each renumbered clause with itself instead of with the clause that took its number.
 
     A line whose text matched but whose number changed is a one-line replacement. Lines without
-    a typed number are aligned exactly as ``difflib.SequenceMatcher(None, old, new)`` aligns them.
+    a typed number are aligned exactly as ``ProseLines`` aligns them.
     """
 
     def __init__(self, old: list[str], new: list[str]) -> None:
-        super().__init__(None, [number_key(line) for line in old], [number_key(line) for line in new])
+        super().__init__([number_key(line) for line in old], [number_key(line) for line in new])
         self.old, self.new = old, new
 
     def get_opcodes(self) -> list[Opcode]:
@@ -196,8 +382,25 @@ def span(start: int, stop: int) -> str:
     return f"{start if length == 0 else start + 1},{length}"
 
 
+def unified_diff(old: list[str], new: list[str]) -> list[str]:
+    """``difflib.unified_diff(old, new, "OLD", "NEW", n=3, lineterm="")``, aligned by ``ProseLines``."""
+    lines: list[str] = []
+    for group in ProseLines(old, new).get_grouped_opcodes(3):
+        if not lines:
+            lines = ["--- OLD", "+++ NEW"]
+        first, last = group[0], group[-1]
+        lines.append(f"@@ -{span(first[1], last[2])} +{span(first[3], last[4])} @@")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                lines += [f" {line}" for line in old[i1:i2]]
+                continue
+            lines += [f"-{line}" for line in old[i1:i2]]
+            lines += [f"+{line}" for line in new[j1:j2]]
+    return lines
+
+
 def word_diff(old: list[str], new: list[str]) -> list[str]:
-    """The unified diff of difflib.unified_diff, with each pairable replaced block as marked lines.
+    """The unified diff of ``unified_diff``, with each pairable replaced block as marked lines.
 
     Lines are aligned by ``NumberedLines``, so a renumbered clause is one marked line.
     """
@@ -228,7 +431,7 @@ def prose_diff(old: str, new: str, marks: bool = False) -> list[str]:
     if marks:
         diff = word_diff(old.splitlines(), new.splitlines())
     else:
-        diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "OLD", "NEW", n=3, lineterm=""))
+        diff = unified_diff(old.splitlines(), new.splitlines())
     lines = diff[:MAX_DIFF_LINES]
     if len(diff) > MAX_DIFF_LINES:
         lines.append(f"… {len(diff) - MAX_DIFF_LINES} more diff lines omitted")
