@@ -84,7 +84,8 @@ no documents proves nothing. Commit the DOCX and its two companions under
 
 **3. Review the next edit.** Save your edit in Word, export again, and read the
 `.prose.md` diff in GitHub Desktop's **Changes** view or with Git (`--word-diff`
-marks the changed words in each line):
+marks the changed words in each line; Git treats a run of Chinese or Japanese
+text as one word, so use `--word-diff-regex=.` to mark it character by character):
 
 ```sh
 pilcrow export "report.docx" --root .
@@ -550,10 +551,18 @@ A replaced sentence that pairs up with its new version is printed once, after
  Payment is due on receipt.
 ```
 
+A word is a run of letters, digits and `_`; each other character, such as
+punctuation, is its own word. Chinese and Japanese put no spaces between words,
+so each Han character, hiragana and katakana is its own word, and a
+one-character edit marks one character: `~ 真ん中の文は[-短-]{+長+}いです。`.
+Latin words and numbers inside such text stay whole, and Korean words, which are
+separated by spaces, stay whole too.
+
 Sentences pair one-to-one, in order, only inside one block of replaced lines
 with as many new lines as old ones, and only when, for every pair, at least half
 of the two sentences' words and punctuation match. Otherwise, and whenever a
-sentence has more than 200 words or already contains `[-`, `-]`, `{+` or `+}`,
+sentence has more than 200 words (for Chinese and Japanese, about 200
+characters) or already contains `[-`, `-]`, `{+` or `+}`,
 the whole old and new lines are shown as `-` and `+`, exactly as without the
 flag. With the flag, lines that start with a typed paragraph number (`12.`,
 `2.3.`, `IV.`) are lined up as if their numbers matched, so inserting a clause

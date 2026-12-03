@@ -72,6 +72,18 @@ class ReviewTests(unittest.TestCase):
         prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
         self.assertEqual(changed_lines(prose), ["-真ん中の文は短いです。", "+真ん中の文は長いです。"])
 
+    def test_word_diff_marks_the_changed_character(self) -> None:
+        """Issue #126: --word-diff marks the one changed character, in both formats."""
+        make_docx(self.root / "old.docx", paragraph(OLD_JAPANESE))
+        make_docx(self.root / "new.docx", paragraph(NEW_JAPANESE))
+        hunk = ("--- OLD\n+++ NEW\n@@ -1,3 +1,3 @@\n 日本語の最初の文です。\n"
+                "~ 真ん中の文は[-短-]{+長+}いです。\n 最後の文もあります。\n")
+        report = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        self.assertEqual(prose + "\n", "Prose:\n" + hunk)
+        markdown = self.pilcrow("review", "--format", "markdown", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertIn("### Prose\n\n```diff\n" + hunk + "```\n", markdown)
+
     def test_git_diff_of_the_exported_prose(self) -> None:
         make_docx(self.root / "old.docx", paragraph(OLD_JAPANESE))
         make_docx(self.root / "new.docx", paragraph(NEW_JAPANESE))
