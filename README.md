@@ -636,6 +636,8 @@ Word does not show are not compared. Tracked
 insertions/move destinations are included and deletions/move sources omitted.
 A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
 shows it once accepted, with the last paragraph's heading or list rendering.
+A drop cap (Word's frame holding a paragraph's dropped first letter or word) reads
+as part of its paragraph, so `O` + `nce upon a time` reads `Once upon a time`.
 List bullet/number formats are recorded in metadata, so changing them makes
 companions stale. In prose a numbered list item reads `1. ` and any other list item
 `- `, so a numbered list next to a bulleted one reads as two lists and a bullet ↔
@@ -913,6 +915,13 @@ also lose the `Tracked formatting or structure changes …` warning where the
 change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
 commit the refreshed companions. Documents without tracked paragraph-mark changes
 are unaffected.
+
+Upgrading from a version that showed a drop cap as a paragraph of its own:
+documents with a drop cap (`w:dropCap` of `drop` or `margin`) report stale
+companions once, because their prose now joins the dropped letter or word to the
+rest of its paragraph (`Once upon a time`, not `O` and `nce upon a time`), in
+comment anchors too. Run `pilcrow export` and commit the refreshed companions.
+Documents without a drop cap are unaffected.
 
 Upgrading from a version that showed the saved results of page-number, date,
 time and document-statistics fields: documents containing one (`PAGE`,
