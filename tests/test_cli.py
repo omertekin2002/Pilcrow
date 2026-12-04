@@ -2081,7 +2081,7 @@ class CLITests(unittest.TestCase):
             image_entry(media["logo"], "header"),
         ])
         self.assertIn(f"[Text box]\n\nBoxed caption.\n\n[Image {short_hash(media['boxed'])}]\n\n[/Text box]", prose)
-        self.assertIn("Legacy:[Unsupported pict]", prose)
+        self.assertIn(f"Legacy:[Image {short_hash(media['legacy'])}]", prose)
         self.assertIn(f"Wrapped:[Image {short_hash(media['choice'])}]", prose)
         # Only the unread Fallback copy is still an unrendered part.
         unrendered = [wn for wn in meta["warnings"] if "Unrendered package part" in wn]
@@ -2100,12 +2100,14 @@ class CLITests(unittest.TestCase):
         write("fallback bytes")
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
-        # Prose still reads both copies, as before; only the mc:Choice image is recorded.
-        self.assertEqual(prose.decode("utf-8"),
-                         f"Before.\n\nChoice:[Image {short_hash('choice bytes')}]\n\nFallback:[Unsupported pict]\n")
+        # Prose still reads both copies, as before; only the mc:Choice image is recorded. The
+        # fallback's VML picture shows its line too (#134), as a DrawingML one would (#132).
+        self.assertEqual(prose.decode("utf-8"), f"Before.\n\nChoice:[Image {short_hash('choice bytes')}]\n\n"
+                                                f"Fallback:[Image {short_hash('fallback bytes')}]\n")
         self.assertEqual(json.loads(meta)["images"], [image_entry("choice bytes")])
+        # So a changed fallback picture changes prose, though not the recorded images.
         write("changed fallback bytes")
-        self.cli("check", "essay.docx")
+        self.cli("check", "essay.docx", code=1)
 
     def test_external_and_dangling_images_are_recorded_without_reading_bytes(self) -> None:
         body = (anchored("Linked:", picture("linked", "link")) + anchored("No relationship:", picture("nowhere"))
@@ -2253,13 +2255,16 @@ class CLITests(unittest.TestCase):
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
         # Re-pinned when pictures got prose lines (#132): the two DrawingML pictures moved, from
-        # [Unsupported drawing] to [Image <hash>], and their placeholder warning left the metadata.
+        # [Unsupported drawing] to [Image <hash>], and their placeholder warning left the metadata;
+        # and again when VML pictures did (#134), for the VML picture.
         self.assertEqual(hashlib.sha256(prose).hexdigest(),
-                         "34b9049304f6ee8ecf4b73233377c2b6c5f7ee8d615a76f82c9e5fd1c67dd609", prose)
+                         "e8374e87799a1252e0429931f2a3c732cec7b78948fe59f041f5d4b02d5a6c74", prose)
         # Re-pinned when recognised drawings stopped warning about their wrapper markup (#77):
-        # only the generic drawing, inline, graphic and picture warnings left the metadata.
+        # only the generic drawing, inline, graphic and picture warnings left the metadata; and
+        # when VML pictures got prose lines (#134): only the VML picture's shape and imagedata
+        # warnings left (the shape type's w:pict still warns).
         self.assertEqual(hashlib.sha256(meta).hexdigest(),
-                         "d4309e5bd7c83285a041a20eafc299963ce021fbe5226b9ef0f209709be2ffdb", meta)
+                         "3936e94d5264d63996d479bdf7ad97a3181c2802704d7f4f270d96369028e626", meta)
         self.assertNotIn("objects", json.loads(meta))
 
     def test_wordart_text_edits_make_check_stale_and_review_names_them(self) -> None:
@@ -2596,16 +2601,17 @@ class CLITests(unittest.TestCase):
                  "word/embeddings/oleObject1.bin": "ole bytes"}
         relationships = (rel("chart", "chart", "charts/chart1.xml") + image_rel("fallback", "media/fallback.png")
                          + rel("ole", "oleObject", "embeddings/oleObject1.bin"))
-        for body in (inline, block):
+        ole = "Unrendered package part: word/embeddings/oleObject1.bin; changes to its content are not compared."
+        picture = "Unrendered package part: word/media/fallback.png; changes to its content are not compared."
+        # A block-level copy's prose is still read, so its VML picture shows its line (#134) and
+        # its part is read for it, though not recorded.
+        for body, expected in ((inline, [ole, picture]), (block, [ole])):
             with self.subTest(body=body):
                 _, meta = self.export_objects(body, extra=extra, relationships=relationships)
                 self.assertEqual(meta["objects"], [chart_entry("<chart/>")])
                 self.assertEqual(meta["images"], [])
                 unrendered = [wn for wn in meta["warnings"] if "Unrendered package part" in wn]
-                self.assertEqual(unrendered, [
-                    "Unrendered package part: word/embeddings/oleObject1.bin; changes to its content are not compared.",
-                    "Unrendered package part: word/media/fallback.png; changes to its content are not compared.",
-                ])
+                self.assertEqual(unrendered, expected)
 
     def test_an_imported_chunk_inside_a_paragraph_is_recorded(self) -> None:
         body = f'<w:p>{run("Before.")}{alt_chunk("chunk")}</w:p>'
