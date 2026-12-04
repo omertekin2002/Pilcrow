@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import itertools
 import json
 import re
 import unicodedata
@@ -626,6 +627,11 @@ def moves(a: Sequence[str], b: Sequence[str], opcodes: Iterable[Opcode]) -> list
     follow each other on both sides, with only removed (or added) lines between them, form a
     block; a block counts only with at least 2 anchors that make up at least half of its
     non-blank lines on each side. Anything less is left as removed and added lines.
+
+    A counted block then takes in the removed and added lines just before and after it, a pair
+    at a time, while each pair is equal or pairs up as one edited line (see ``pairable``), so a
+    renamed heading or an edited last sentence belongs to the block it moved with. Blank and
+    STRUCTURAL_LINE pairs are taken only on the way to such a line.
     """
     removed: dict[int, int] = {}  # old line -> its opcode
     added: dict[int, int] = {}  # new line -> its opcode
@@ -649,14 +655,37 @@ def moves(a: Sequence[str], b: Sequence[str], opcodes: Iterable[Opcode]) -> list
                 blocks[-1].append((i, j))
                 continue
         blocks.append([(i, j)])
-    found = []
+    spans = []
     for block in blocks:
         (i1, j1), (i2, j2) = block[0], block[-1]
         old_lines, new_lines = a[i1:i2 + 1], b[j1:j2 + 1]
         if len(block) >= 2 and all(2 * len(block) >= sum(1 for line in lines if line.strip())
                                    for lines in (old_lines, new_lines)):
-            found.append((i1, i2 + 1, j1, j2 + 1))
-    return found
+            spans.append([i1, i2 + 1, j1, j2 + 1])
+    taken_a = {i for i1, i2, _, _ in spans for i in range(i1, i2)}
+    taken_b = {j for _, _, j1, j2 in spans for j in range(j1, j2)}
+
+    def joins(i: int, j: int) -> bool:
+        """Whether old line i and new line j, both changed and in no block, can join one."""
+        return (i in removed and j in added and i not in taken_a and j not in taken_b
+                and (a[i] == b[j] or pairable(a[i], b[j])))
+
+    for span in spans:
+        for step in (-1, 1):
+            i, j = (span[0] - 1, span[2] - 1) if step < 0 else (span[1], span[3])
+            reach = 0
+            for k in itertools.count():
+                if not joins(i + step * k, j + step * k):
+                    break
+                if any(line.strip() and not STRUCTURAL_LINE.fullmatch(line) for line in (a[i + step * k], b[j + step * k])):
+                    reach = k + 1
+            taken_a.update(i + step * k for k in range(reach))
+            taken_b.update(j + step * k for k in range(reach))
+            if step < 0:
+                span[0], span[2] = span[0] - reach, span[2] - reach
+            else:
+                span[1], span[3] = span[1] + reach, span[3] + reach
+    return [(i1, i2, j1, j2) for i1, i2, j1, j2 in spans]
 
 
 def moved_lines(a: list[str], b: list[str], matcher: ProseLines, marks: bool = False) -> tuple[list[str], int]:
@@ -1158,8 +1187,9 @@ def change_run(old: Entry, new: Entry, _: int, __: int) -> str | None:
 
 @dataclass
 class Section:
-    """One report section after the prose diff (invisible changes or metadata): a title and its
-    lines, each a self-contained statement."""
+    """One report section after the prose diff (moved prose, invisible changes or metadata): a title
+    and its lines, each a self-contained statement, or in a ``nested`` section a statement and the
+    indented lines under it."""
 
     title: str
     lines: list[str]

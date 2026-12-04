@@ -297,8 +297,11 @@ comparing the work tree's copy, which holds only one side.
   chart, diagram, header or footer, and `(empty)` placeholders, never count. A
   single moved line, a moved block whose lines also occur elsewhere (repeated
   boilerplate), and a block mostly rewritten on the way are still shown only as
-  removed and added lines. A block runs from its first to its last such line, so
-  a sentence added just before or after a moved paragraph is a separate `+` line.
+  removed and added lines. A block runs from its first to its last such line,
+  plus any removed and added lines right before or after it that pair up one to
+  one as edits of the same line (a renamed heading, an edited last sentence);
+  a sentence only added or only removed just before or after a moved paragraph
+  is a separate `+` or `-` line in the diff, not part of the block.
   Moves of review metadata (comments, links, tracked changes) are still listed as
   removed and added, and `review --conflict`'s **Both sides changed** list does
   not mention moves. Line numbers follow the prose diff's alignment, which with

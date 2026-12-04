@@ -300,7 +300,8 @@ inputs first shipped in v0.1.8.
   the path, its status (changed, no supported changes, added, removed, or could
   not be read; why a document could not be read goes only to a warning
   annotation) and the report sections that differ, each with its count of
-  described lines, such as `` `report.docx` — changed: Prose changed, Comments (2) ``.
+  described lines (of moved blocks for Moved prose), such as
+  `` `report.docx` — changed: Prose changed, Comments (2) ``.
 - `full` publishes each changed document's complete
   [`pilcrow review --format markdown`](#review-a-change-in-words) report, comparing
   the document at the merge base of `base` and `HEAD` with `HEAD`. **The report
@@ -601,7 +602,8 @@ Moved prose:
 
 A block is reported only when it is anchored by at least two non-blank lines that
 occur exactly once in each version, and those lines make up at least half of the
-block on each side. A single moved line, boilerplate that also occurs elsewhere,
+block on each side. Changed lines right before or after it that pair up with
+each other as one edited line, such as a renamed heading, belong to the block. A single moved line, boilerplate that also occurs elsewhere,
 and a block mostly rewritten on the way stay plain removed and added lines. The
 prose diff itself, exit codes and companions are the same with or without the
 section. In Markdown it is a `### Moved prose` list, each changed block's lines

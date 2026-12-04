@@ -2958,6 +2958,36 @@ class MovedProseTests(unittest.TestCase):
         self.assertEqual(self.moved([*boxed, *self.REST], [*self.REST, *boxed])[0],
                          ['~ old lines 3–4 → new lines 13–14, unchanged: "First line." … "Second line."'])
 
+    def test_an_edited_first_or_last_line_belongs_to_the_block(self) -> None:
+        block = ["# Methods", "", "Methods one.", "Methods two.", "Methods three."]
+        renamed = ["# Method", *block[1:]]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *renamed]), (
+            ["~ old lines 1–5 → new lines 11–15, 1 line changed:", "  - # Methods", "  + # Method"], 1))
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *renamed], marks=True)[0],
+                         ["~ old lines 1–5 → new lines 11–15, 1 line changed:", "  ~ # [-Methods-]{+Method+}"])
+        ending = [*block[:4], "Methods three, edited."]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *ending])[0], [
+            "~ old lines 1–5 → new lines 11–15, 1 line changed:", "  - Methods three.", "  + Methods three, edited."])
+        # Unrelated changed lines next to the block, or a blank pair alone, stay outside it.
+        old = ["Removed for good.", "", *block[2:], "", "Gone too.", *self.REST]
+        new = [*self.REST, "Something else entirely here.", "", *block[2:], "", "Brand new words."]
+        self.assertEqual(self.moved(old, new)[0],
+                         ['~ old lines 3–5 → new lines 13–15, unchanged: "Methods one." … "Methods three."'])
+
+    def test_the_cap_cuts_inside_a_changed_block(self) -> None:
+        from unittest.mock import patch
+
+        from pilcrow import review
+        block = ["Kept first.", *(f"Changed line {k} old." for k in range(2)), "Kept last."]
+        edited = ["Kept first.", *(f"Changed line {k} new." for k in range(2)), "Kept last."]
+        for marks in (False, True):
+            with self.subTest(marks=marks), patch.object(review, "MAX_DIFF_LINES", 2):
+                lines, count = self.moved([*block, *self.REST], [*self.REST, *edited], marks)
+                self.assertEqual(count, 1)
+                self.assertEqual(lines[0], "~ old lines 1–4 → new lines 11–14, 2 lines changed:")
+                self.assertEqual(lines[1], "  ~ Changed line 0 [-old-]{+new+}." if marks else "  - Changed line 0 old.")
+                self.assertEqual(lines[2:], [f"… {1 if marks else 3} more moved prose lines omitted"])
+
     def test_several_blocks_are_listed_in_old_order(self) -> None:
         a, b = ["A one.", "A two."], ["B one.", "B two."]
         old = [*a, *self.REST[:5], *b, *self.REST[5:]]
