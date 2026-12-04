@@ -412,7 +412,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, VML images, WordArt text, dropdown
+comments, list formats, images in groups, shapes or OLE object previews, WordArt text, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -666,9 +666,11 @@ hex digits of its media part's SHA-256, then its alt text (its description, else
 its title), or just `[Image 3fa2c1d0]` without alt text; a linked picture reads
 `[Image linked: …]` and one whose media part is missing `[Image missing: …]`. So
 swapping a picture or editing its alt text changes one prose line, and `review
---word-diff` marks just the hash or the changed words. Pixels, size, position, and
-cropping are not compared, and pictures in VML (`[Unsupported pict]`), groups,
-canvases, and shapes keep their placeholder. Every image is also recorded in
+--word-diff` marks just the hash or the changed words. Legacy VML pictures (as in
+picture watermarks and documents converted from `.doc`) read the same way, with
+their shape's alt text as the label. Pixels, size, position, and cropping are not
+compared, and pictures in groups, canvases, and shapes, and VML WordArt, groups,
+shapes with an image fill, and OLE object previews, keep their placeholder. Every image is also recorded in
 metadata by content hash, with its alt text, so swapping, adding, removing, or
 reordering one, or editing its alt text, makes companions stale. Embedded objects
 are not rendered. Legacy VML WordArt is not rendered either; its text is recorded
@@ -1019,6 +1021,16 @@ their prose now shows each picture as `[Image <hash>: <alt text>]` and the
 `pilcrow export` and commit the refreshed companions. Image metadata is
 unchanged, and documents without pictures, or with only VML pictures, grouped
 pictures, or pictures in a canvas, are unaffected.
+
+Upgrading from a version that showed VML pictures as `[Unsupported pict]`:
+documents containing a legacy VML picture (a `w:pict` holding only pictures, as
+Word writes picture watermarks and pictures in documents converted from `.doc`)
+report stale companions once, because their prose now shows each one as
+`[Image <hash>: <alt text>]` and the `Unsupported pict` and VML markup warnings
+are gone for them. Run `pilcrow export` and commit the refreshed companions.
+Image metadata is unchanged, and documents without VML pictures, or with only
+VML WordArt, text boxes, groups, other VML shapes, or OLE object previews, are
+unaffected.
 
 Run the generated-fixture suite:
 
