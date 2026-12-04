@@ -96,7 +96,7 @@ def sections(report: Report) -> list[str]:
     """The titles of the sections that differ, each with its count of described lines; no document text."""
     counts: dict[str, int] = {}
     for section in report.sections:
-        counts[section.title] = counts.get(section.title, 0) + len(section.lines)
+        counts[section.title] = counts.get(section.title, 0) + section.size
     return (["Prose changed"] if report.diff else []) + [f"{title} ({n})" for title, n in counts.items()]
 
 

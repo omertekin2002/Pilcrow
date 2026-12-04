@@ -612,6 +612,22 @@ class SummaryTests(unittest.TestCase):
         outline, _ = self.summarize(base, "outline")
         self.assertIn("- `a.docx` — changed: Prose changed, Invisible changes (1)\n", outline)
 
+    def test_moved_prose_is_shown_in_full_and_counted_in_outline(self) -> None:
+        """Issue #145: a moved paragraph is a Moved prose block; outline counts blocks, without text."""
+        moved = "The moved paragraph opens here. It closes here."
+        rest = [f"Paragraph {k} stays put. It has a second sentence {k}." for k in range(3)]
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, [moved, *rest])))
+        base = self.commit("first")
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, [*rest, moved.replace(" It", " It gained this. It")])))
+        self.commit("second")
+        full, _ = self.summarize(base, "full")
+        self.assertIn("\n\n### Moved prose\n\n- `~` old lines 1–2 → new lines 10–12, 1 line changed\\:\n"
+                      "  ```diff\n  + It gained this.\n  ```\n\n", full)
+        outline, _ = self.summarize(base, "outline")
+        self.assertIn("- `a.docx` — changed: Prose changed, Moved prose (1)\n", outline)
+        self.assertNotIn("moved paragraph", outline)
+        self.assertNotIn("gained", outline)
+
     def test_paths_are_code_spans(self) -> None:
         make_docx(self.repo / "a`b _c_.docx", paragraph("One."))
         base = self.commit("first")

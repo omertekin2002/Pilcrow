@@ -42,6 +42,7 @@ sys.path.insert(0, str(PROJECT / "src"))
 from pilcrow.review import MAX_DIFF_LINES, escape, overlaps  # noqa: E402
 
 NO_OVERLAP = "No prose line was changed on both sides.\n"
+BOTH = "Review metadata changed on both sides"
 CLOSING = "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison)."
 FIRST = "The supplier shall deliver the goods within 30 days."
 SECOND = "Payment is due on receipt."
@@ -245,6 +246,22 @@ class ReviewConflictTests(unittest.TestCase):
                         head)
         self.assertIn('"Ours note."', ours)
         self.assertIn('"Theirs note."', theirs)
+
+    def test_moved_prose_is_reported_per_side_but_never_as_metadata(self) -> None:
+        """Issue #145: both sides moving prose is a prose change, already in the overlap list."""
+        fifth = "Notices go by email."
+        self.merge((THIRD, FOURTH, FIRST, SECOND, fifth), (THIRD, FOURTH, fifth, FIRST, SECOND),
+                   base=(FIRST, SECOND, THIRD, FOURTH, fifth))
+        report = self.out("doc.docx")
+        head, ours, theirs = self.sections(report)
+        self.assertNotIn("Moved prose", head)
+        self.assertNotIn(BOTH, head)
+        self.assertIn("\n\nMoved prose:\n~ ", ours)
+        self.assertIn("\n\nMoved prose:\n~ ", theirs)
+        markdown = self.pilcrow("review", "--format", "markdown", "--conflict", "doc.docx",
+                                code=1).stdout.decode("utf-8")
+        self.assertEqual(markdown.count("### Moved prose"), 2)
+        self.assertNotIn(BOTH, markdown)
 
     def test_a_rebase_names_the_upstream_ours_and_the_replayed_commit_theirs(self) -> None:
         self.diverge((FIRST.replace("30", "60"), SECOND, THIRD, FOURTH),
