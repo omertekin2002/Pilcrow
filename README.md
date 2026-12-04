@@ -366,9 +366,14 @@ More-specific nested attributes can override these rules; inspect with
 When branches conflict:
 
 1. Preserve copies of both versions of the DOCX outside the conflicted path.
-2. Choose the authoritative version or reconcile the documents manually in Word.
-   If using Git commands to select a side, make sure you understand that side in
-   the current merge/rebase. Pilcrow does not make this choice.
+2. See what each side changed: `pilcrow review --conflict report.docx` reads the
+   base and both sides from Git's index and lists the prose lines both sides
+   changed (see [Review a conflicted document](#review-a-conflicted-document)).
+   During a rebase, "ours" (stage 2) is the branch you are rebasing onto and
+   "theirs" (stage 3) is your commit being replayed. Then choose the
+   authoritative version or reconcile the documents manually in Word. If using
+   Git commands to select a side, make sure you understand that side in the
+   current merge/rebase. Pilcrow does not make this choice.
 3. Put the resolved DOCX at its repository path. Regenerate its companions, even
    if Git did not flag them as conflicted. Never independently accept a merged
    prose artifact as the Word document.
@@ -659,6 +664,72 @@ changed, it prints `No DOCX documents changed.` and exits 0.
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).
+
+### Review a conflicted document
+
+When both branches edit one document, the `-merge` rule from `pilcrow setup`
+makes Git stop with a binary conflict. To see what each side changed from their
+common base (`--conflict` first shipped in v0.1.14):
+
+```sh
+git merge feature                      # CONFLICT (content): Merge conflict in report.docx
+pilcrow review --conflict report.docx
+pilcrow review --conflict --format markdown --word-diff report.docx
+```
+
+It reads the three versions Git keeps in the index for a conflicted path: stage
+1 (the base), stage 2 (ours) and stage 3 (theirs), with the same read-only Git
+commands and size limit as `--rev`. The copy in your working folder is not read,
+so it works even when that file is missing or holds conflict junk. The report
+starts with the path, the stages, and the operation in progress, if any:
+
+```text
+Conflict: report.docx (stage 1: base, stage 2: ours, stage 3: theirs)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Both sides changed:
+~ base line 1:
+  base: The supplier shall deliver the goods within 30 days.
+  ours: The supplier shall deliver the goods within 60 days.
+  theirs: The supplier may deliver the goods within 30 days.
+
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours (base → stage 2): report.docx
+
+Prose:
+…
+```
+
+**Both sides changed** lists each range of base prose lines that both sides
+changed, with the base, ours and theirs lines; an insertion at the same base
+position, or right next to the other side's change, counts. A line follows
+naming the review metadata sections both sides changed, such as
+`Review metadata changed on both sides: Comments, Images`. When no prose line
+overlaps, it says `No prose line was changed on both sides.` This is not a claim
+that the rest merges cleanly: each side's own changes can still contradict the
+other's, and formatting and layout are not compared. Then come two ordinary
+reports, `Ours (base → stage 2)` and `Theirs (base → stage 3)`, the same as
+`pilcrow review` prints for those versions; `--format markdown` and
+`--word-diff` apply to both.
+
+Which side is "ours" depends on the operation, so the header names it:
+
+- **merge**: ours is `HEAD`, theirs is the branch being merged.
+- **rebase**: ours is the branch you are rebasing onto, and theirs is your
+  commit being replayed, the reverse of what the names suggest.
+- **cherry-pick**: the base is the picked commit's parent, not the merge base,
+  and theirs is the picked commit.
+- **revert**: the base is the commit being reverted, and theirs is its parent.
+
+It exits 1 when either side changed something, 0 when neither did, and 2 when
+the path is not conflicted, is not in a Git repository, or a stage cannot be
+read (for example a Git LFS pointer). A conflict where one stage is missing,
+such as both branches adding the document (add/add) or one deleting it
+(modify/delete), also exits 2, naming the stages that exist: those are not
+supported yet. `--conflict` takes one path and cannot be combined with `--rev`,
+`--all`, `--merge-base` or `--root`. It writes nothing and does not resolve the
+conflict.
 
 ## Coverage and maintenance
 
