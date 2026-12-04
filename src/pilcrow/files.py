@@ -184,16 +184,18 @@ def conflict_stages(path: Path) -> tuple[Path, dict[int, tuple[str, str]]]:
 
 
 def unmerged_problem(path: Path, stages: dict[int, tuple[str, str]]) -> str | None:
-    """Why ``stages`` cannot be reviewed as a three-way conflict of one document, or None if they can."""
+    """Why ``stages`` cannot be reviewed as a conflict of one document, or None if they can.
+
+    Three stages, or two of them (modify/delete: the base and one side; add/add:
+    both sides and no base), can be reviewed when every stage is a regular file.
+    """
     if not stages:
         return f"{path}: not a conflicted path; the index has no unmerged entries for it"
-    present = sorted(stages)
-    absent = [n for n in STAGES if n not in stages]
-    if absent:
-        held = " and ".join(stage_name(n) for n in present)
-        lacking = " or ".join(stage_name(n) for n in absent)
-        return (f"{path}: the index holds only {held}, no {lacking}; "
-                "add/add and modify/delete conflicts are not supported yet")
+    if len(stages) == 1:
+        (only,) = stages
+        lacking = " or ".join(stage_name(n) for n in STAGES if n != only)
+        return (f"{path}: the index holds only {stage_name(only)}, no {lacking}; "
+                "there is no other version to compare it with")
     for stage, (mode, _) in sorted(stages.items()):
         if mode not in REGULAR:
             return f"{path}: {stage_name(stage)} is {MODES.get(mode, f'mode {mode}')}, not a file"

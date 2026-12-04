@@ -173,8 +173,13 @@ next to the other side's change counts as an overlap. Metadata overlap is named
 by section only (`Comments`, `Images`), not by entry. "No prose line was changed
 on both sides" says nothing about formatting, layout, or whether the two sides'
 changes make sense together; Pilcrow never merges or resolves the document.
-Add/add and modify/delete conflicts (a stage missing), conflicted `.pilcrow/`
-companions, and `--conflict --all` are not supported yet.
+A modify/delete conflict (the base and one side) prints only the kept side's
+report against the base and exits 1 for the deletion; an add/add conflict (both
+sides, no base) compares ours with theirs directly, so nothing tells which
+side's lines are new. Only the stages Git leaves at the named path are read, so
+rename conflicts are not paired with the other path, and a path with one stage
+left exits 2. Conflicted `.pilcrow/` companions and `--conflict --all` are not
+supported yet.
 
 ## Normalization and sentence lines
 

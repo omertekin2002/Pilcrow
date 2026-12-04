@@ -368,7 +368,9 @@ When branches conflict:
 1. Preserve copies of both versions of the DOCX outside the conflicted path.
 2. See what each side changed: `pilcrow review --conflict report.docx` reads the
    base and both sides from Git's index and lists the prose lines both sides
-   changed (see [Review a conflicted document](#review-a-conflicted-document)).
+   changed; when one side deleted the document it shows the kept side's
+   changes, and when both added it, it compares the two added versions (see
+   [Review a conflicted document](#review-a-conflicted-document)).
    During a rebase, "ours" (stage 2) is the branch you are rebasing onto and
    "theirs" (stage 3) is your commit being replayed. Then choose the
    authoritative version or reconcile the documents manually in Word. If using
@@ -722,14 +724,56 @@ Which side is "ours" depends on the operation, so the header names it:
   and theirs is the picked commit.
 - **revert**: the base is the commit being reverted, and theirs is its parent.
 
-It exits 1 when either side changed something, 0 when neither did, and 2 when
-the path is not conflicted, is not in a Git repository, or a stage cannot be
-read (for example a Git LFS pointer). A conflict where one stage is missing,
-such as both branches adding the document (add/add) or one deleting it
-(modify/delete), also exits 2, naming the stages that exist: those are not
-supported yet. `--conflict` takes one path and cannot be combined with `--rev`,
-`--all`, `--merge-base` or `--root`. It writes nothing and does not resolve the
-conflict.
+When one side deleted the document and the other changed it (modify/delete),
+the index holds only the base and the side that kept it. The report names the
+side that deleted it, then prints that kept side's ordinary report against the
+base, so you can decide whether its edits are worth keeping before accepting the
+deletion:
+
+```text
+Conflict: report.docx (stage 1: base, stage 2: ours)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Theirs (stage 3) deleted the document; ours (stage 2) changed it.
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours (base → stage 2): report.docx
+
+Prose:
+…
+```
+
+During a rebase the roles invert as above: when the branch you are rebasing
+onto deleted the document, the report says `Ours (stage 2) deleted the
+document; theirs (stage 3) changed it.` and prints `Theirs (base → stage 3)`.
+
+When both branches added a document at the same path (add/add), there is no
+base (no stage 1), so the report compares the two added versions directly:
+
+```text
+Conflict: report.docx (stage 2: ours, stage 3: theirs)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Both sides added the document and there is no common base (no stage 1), so ours is compared with theirs directly.
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours → theirs (stage 2 → stage 3): report.docx
+
+Prose:
+…
+```
+
+`--format markdown` and `--word-diff` apply to these reports too.
+
+It exits 1 when a report shows a change or one side deleted the document, 0
+when nothing changed (all three stages, or an add/add whose two versions have
+the same prose and review metadata), and 2 when the path is not conflicted, is
+not in a Git repository, only one stage is left (there is nothing to compare it
+with), a stage is not a regular file (a symlink or submodule), or a stage cannot
+be read (for example a Git LFS pointer); an exit of 2 prints no report. Rename
+conflicts are not paired: only the stages Git leaves at the path you name are
+read. `--conflict` takes one path and cannot be combined with `--rev`, `--all`,
+`--merge-base` or `--root`. It writes nothing and does not resolve the conflict.
 
 ## Coverage and maintenance
 

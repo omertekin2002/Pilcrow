@@ -13,7 +13,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -1333,7 +1333,12 @@ def build_conflict(base: Extraction, ours: Extraction, theirs: Extraction, marks
     return Conflict(overlaps(base.prose, ours.prose, theirs.prose), titles, mine, other)
 
 
-STAGE_NAMES = "stage 1: base, stage 2: ours, stage 3: theirs"
+ROLES = {1: "base", 2: "ours", 3: "theirs"}  # what each index stage holds
+
+
+def stage_names(stages: Iterable[int]) -> str:
+    """The stages present, as "stage 1: base, stage 2: ours"."""
+    return ", ".join(f"stage {n}: {ROLES[n]}" for n in stages)
 
 
 def operation_line(operation: tuple[str, str | None] | None) -> str | None:
@@ -1353,10 +1358,21 @@ def both_sides(conflict: Conflict) -> list[str]:
     return [*lines, CLOSING]
 
 
+def header_text(path: str, stages: Iterable[int], operation: tuple[str, str | None] | None) -> list[str]:
+    """The first lines of a conflict report: the path and its stages, then the operation, if any."""
+    doing = operation_line(operation)
+    return [f"Conflict: {path} ({stage_names(stages)})", *([doing] if doing else [])]
+
+
+def header_markdown(path: str, stages: Iterable[int], operation: tuple[str, str | None] | None) -> list[str]:
+    """``header_text`` as Markdown blocks."""
+    doing = operation_line(operation)
+    return [f"## Conflict: {code(path)}", escape(f"Stages: {stage_names(stages)}"), *([escape(doing)] if doing else [])]
+
+
 def conflict_text(conflict: Conflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
     """The whole plain-text report: header, the changes on both sides, then each side's review."""
-    doing = operation_line(operation)
-    blocks = [[f"Conflict: {path} ({STAGE_NAMES})", *([doing] if doing else [])]]
+    blocks = [header_text(path, ROLES, operation)]
     if conflict.overlaps:
         blocks.append(["Both sides changed:", *conflict.overlaps])
     blocks.append(both_sides(conflict))
@@ -1368,12 +1384,62 @@ def conflict_text(conflict: Conflict, path: str, operation: tuple[str, str | Non
 
 def conflict_markdown(conflict: Conflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
     """The whole report as CommonMark that renders document text literally."""
-    doing = operation_line(operation)
-    blocks = [f"## Conflict: {code(path)}", escape(f"Stages: {STAGE_NAMES}"), *([escape(doing)] if doing else [])]
+    blocks = header_markdown(path, ROLES, operation)
     if conflict.overlaps:
         fence = "`" * max(3, longest_backticks("\n".join(conflict.overlaps)) + 1)
         blocks += ["### Both sides changed", "\n".join([f"{fence}text", *conflict.overlaps, fence])]
     blocks += [escape(line) for line in both_sides(conflict)]
     blocks += [markdown(conflict.ours, "", "", f"{escape(OURS)}: {code(path)}").rstrip("\n"),
                markdown(conflict.theirs, "", "", f"{escape(THEIRS)}: {code(path)}").rstrip("\n")]
+    return "\n\n".join(blocks) + "\n"
+
+
+# A conflict with one stage missing: modify/delete or add/add.
+
+DELETED = {2: "Ours (stage 2) deleted the document; theirs (stage 3) changed it.",
+           3: "Theirs (stage 3) deleted the document; ours (stage 2) changed it."}
+NO_BASE = ("Both sides added the document and there is no common base (no stage 1), "
+           "so ours is compared with theirs directly.")
+BETWEEN = "Ours → theirs (stage 2 → stage 3)"
+
+
+@dataclass
+class PartialConflict:
+    """A conflict with two stages, as one report: modify/delete (the base and the side that kept the
+    document, against it) or add/add (ours against theirs, with no base)."""
+
+    stages: list[int]  # the stages present, in order
+    note: str  # what happened to the document: which side deleted it, or that both added it
+    title: str  # the report's label
+    report: Report
+    deleted: bool  # one side deleted the document, which is a change whatever the other side did
+
+    @property
+    def changed(self) -> bool:
+        return self.deleted or self.report.changed
+
+
+def build_partial(stages: dict[int, Extraction], marks: bool = False) -> PartialConflict:
+    """Review a two-stage conflict; render with ``partial_text`` or ``partial_markdown``."""
+    present = sorted(stages)
+    if len(present) != 2:
+        raise ValueError(f"expected two stages, got {present}")
+    if 1 not in stages:
+        return PartialConflict(present, NO_BASE, BETWEEN, build(stages[2], stages[3], marks), False)
+    kept = present[1]
+    report = build(stages[1], stages[kept], marks)
+    return PartialConflict(present, DELETED[5 - kept], OURS if kept == 2 else THEIRS, report, True)
+
+
+def partial_text(conflict: PartialConflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
+    """The whole plain-text report: header, what happened to the document, then the one review."""
+    blocks = ["\n".join(header_text(path, conflict.stages, operation)), f"{conflict.note}\n{CLOSING}",
+              f"{conflict.title}: {path}\n\n{text(conflict.report)}".rstrip("\n")]
+    return "\n\n".join(blocks) + "\n"
+
+
+def partial_markdown(conflict: PartialConflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
+    """The whole report as CommonMark that renders document text literally."""
+    blocks = [*header_markdown(path, conflict.stages, operation), escape(conflict.note), escape(CLOSING),
+              markdown(conflict.report, "", "", f"{escape(conflict.title)}: {code(path)}").rstrip("\n")]
     return "\n\n".join(blocks) + "\n"
