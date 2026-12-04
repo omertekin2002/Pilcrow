@@ -574,6 +574,31 @@ companion, `textconv` output, or Action job summary. The Action has its own
 opt-in input for the same marks in its `full` job summary: see
 [`word-diff`](#review-report-in-the-job-summary-optional).
 
+Some edits change no visible character: a zero-width space or soft hyphen pasted
+into a word, a byte order mark at the start of a paragraph, or `é` stored as `e`
+plus a combining accent instead of one character. Their `-` and `+` lines look
+identical, so the report (first shipped in v0.1.14) adds an **Invisible changes**
+section after the prose diff, with one line per changed sentence that differs
+only that way, named by its line number in the new prose:
+
+```text
+Invisible changes:
+~ line 2: zero-width space (U+200B) added
+```
+
+It covers the soft hyphen (U+00AD), zero-width space (U+200B), word joiner
+(U+2060), byte order mark (U+FEFF), the direction marks (U+200E, U+200F, U+061C)
+and the bidirectional embedding, override and isolate controls (U+202A–U+202E,
+U+2066–U+2069), and differences in Unicode normalization (`Unicode normalization
+changed (the text is the same once composed)`). The zero-width non-joiner and
+joiner (U+200C, U+200D) are not on the list: they change how Persian, Indic and
+emoji text renders, so adding or removing one is an ordinary change. A sentence
+that also has a visible edit gets no entry, and the change still counts as one
+(exit code 1). With `--word-diff`, each of these characters inside a mark is
+written as its code point, so `~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.` shows
+where the zero-width space went. Lookalike characters, such as a non-breaking
+hyphen (U+2011) for `-` or a Cyrillic `а` for a Latin `a`, are not detected.
+
 The report shows only what Pilcrow's extraction supports: formatting, layout,
 and anything else outside the prose and `.meta.json` are not compared, so "No
 supported prose or review changes detected" is not a claim that the documents
