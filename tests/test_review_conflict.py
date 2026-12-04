@@ -156,7 +156,7 @@ class ReviewConflictTests(unittest.TestCase):
     def error(self, *args: str | Path, cwd: Path | None = None) -> str:
         result = self.pilcrow("review", "--conflict", *args, code=2, cwd=cwd)
         self.assertEqual(result.stdout, b"")
-        return result.stderr.decode("utf-8")
+        return result.stderr.decode("utf-8").replace("\r\n", "\n")  # Windows writes CRLF to stderr
 
     def state(self) -> tuple[object, ...]:
         """Every file in the work tree and .git (size and mtime), the index bytes, status, refs and the temp dir."""
@@ -294,18 +294,20 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertIn("-Reverted edit.\n+" + FIRST + "\n", theirs)
 
     def test_a_path_with_spaces_and_brackets_from_a_subdirectory(self) -> None:
-        path = "my docs/[draft] report*.docx"
+        name = "[draft] report.docx"  # Windows allows no "*" in a file name
+        path = f"my docs/{name}"
         self.merge((FIRST.replace("30", "60"),), (FIRST.replace("shall", "may"),), path=path, base=(FIRST,))
         folder = self.repo / "my docs"
-        report = self.out("[draft] report*.docx", cwd=folder)
-        self.assertTrue(report.startswith("Conflict: [draft] report*.docx (stage 1"), report)
+        report = self.out(name, cwd=folder)
+        self.assertTrue(report.startswith(f"Conflict: {name} (stage 1"), report)
         self.assertIn("~ base line 1:", report)
         # The same document named from the top, and from a sibling folder.
-        self.assertEqual(self.out(Path("my docs", "[draft] report*.docx")).replace("my docs/", ""), report)
+        from_top = Path("my docs", name)
+        self.assertEqual(self.out(from_top).replace(str(from_top), name), report)
         (self.repo / "other").mkdir()
-        self.assertIn("~ base line 1:", self.out(Path("..", "my docs", "[draft] report*.docx"), cwd=self.repo / "other"))
-        # A glob that would match it names no conflicted path.
-        self.assertIn("not a conflicted path", self.error("[d]raft] report*.docx", cwd=folder))
+        self.assertIn("~ base line 1:", self.out(Path("..", "my docs", name), cwd=self.repo / "other"))
+        # A glob that would match it names no conflicted path: the path is literal.
+        self.assertIn("not a conflicted path", self.error("[[]draft] report.docx", cwd=folder))
 
     def test_the_work_tree_copy_is_not_read(self) -> None:
         self.merge((FIRST.replace("30", "60"), SECOND), (FIRST.replace("shall", "may"), SECOND),
