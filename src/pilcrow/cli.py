@@ -35,10 +35,13 @@ from .review import (
     FORMATS,
     build,
     build_conflict,
+    build_partial,
     code,
     conflict_markdown,
     conflict_text,
     markdown,
+    partial_markdown,
+    partial_text,
     text,
 )
 
@@ -90,7 +93,9 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--conflict", action="store_true",
                          help="review PATH, a DOCX a merge, rebase or cherry-pick left conflicted: read the base "
                               "(stage 1), ours (stage 2) and theirs (stage 3) from the index, list the prose lines "
-                              "both sides changed, and print a report for each side (read-only)")
+                              "both sides changed, and print a report for each side (read-only). When one side "
+                              "deleted it (modify/delete), print the other side's report and name the deleting side; "
+                              "when both sides added it (add/add, no base), compare ours with theirs")
     command.add_argument("--format", choices=FORMATS, default="text",
                          help="text (the default) or markdown, for pasting into a pull request, issue or chat")
     command.add_argument("--word-diff", action="store_true",
@@ -172,14 +177,16 @@ def review_command(paths: list[Path], revisions: list[str], output: str = "text"
 
 
 def conflict_command(path: Path, output: str = "text", marks: bool = False) -> int:
-    """Print a three-way report of one conflicted DOCX, read from the index; never write files.
+    """Print a report of one conflicted DOCX, read from the index; never write files.
 
-    Stages 1 (base), 2 (ours) and 3 (theirs) are read with read-only Git plumbing,
-    so the work-tree copy, which may be missing or hold conflict junk, is not
-    read. Exit codes as for ``review``: 2 when the path is not unmerged, a stage
-    is missing (add/add, modify/delete) or not a file, a stage cannot be read,
-    or the path is not in a repository; 1 when either side reports a change; 0
-    otherwise.
+    The stages present, of 1 (base), 2 (ours) and 3 (theirs), are read with
+    read-only Git plumbing, so the work-tree copy, which may be missing or hold
+    conflict junk, is not read. All three give a three-way report; the base and
+    one side (modify/delete) give that side's report against the base; both
+    sides without a base (add/add) give ours → theirs. Exit codes as for
+    ``review``: 2 when the path is not unmerged, only one stage is left, a stage
+    is not a file or cannot be read, or the path is not in a repository; 1 when
+    a report shows a change or one side deleted the document; 0 otherwise.
     """
     try:
         directory, stages = conflict_stages(path)
@@ -190,18 +197,22 @@ def conflict_command(path: Path, output: str = "text", marks: bool = False) -> i
     except ValueError as exc:  # Git missing, not a repository, or not a supported conflict
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    results = []
+    results = {}
     for stage in sorted(stages):
         label = f"{path}, {stage_name(stage)}"
         try:
-            results.append(extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}")))
+            results[stage] = extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}"))
         except (OSError, ValueError) as exc:  # DocumentError is a ValueError
             print(f"error: {label}: {exc}", file=sys.stderr)
-    if len(results) != 3:
+    if len(results) != len(stages):
         return 2  # no partial report
-    base, ours, theirs = results
-    conflict = build_conflict(base, ours, theirs, marks)
     shown = str(path)
+    if len(results) == 2:  # modify/delete or add/add
+        partial = build_partial(results, marks)
+        write(partial_markdown(partial, shown, operation) if output == "markdown"
+              else partial_text(partial, shown, operation))
+        return 1 if partial.changed else 0
+    conflict = build_conflict(results[1], results[2], results[3], marks)
     write(conflict_markdown(conflict, shown, operation) if output == "markdown"
           else conflict_text(conflict, shown, operation))
     return 1 if conflict.changed else 0

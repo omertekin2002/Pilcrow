@@ -39,15 +39,16 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
     from test_textconv import tree  # type: ignore[no-redef]
 
 sys.path.insert(0, str(PROJECT / "src"))
-from pilcrow.review import MAX_DIFF_LINES, overlaps  # noqa: E402
+from pilcrow.review import MAX_DIFF_LINES, escape, overlaps  # noqa: E402
 
 NO_OVERLAP = "No prose line was changed on both sides.\n"
 CLOSING = "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison)."
-UNSUPPORTED = "add/add and modify/delete conflicts are not supported yet"
 FIRST = "The supplier shall deliver the goods within 30 days."
 SECOND = "Payment is due on receipt."
 THIRD = "Disputes go to arbitration."
 FOURTH = "This agreement ends in 2027."
+NO_BASE = ("Both sides added the document and there is no common base (no stage 1), "
+           "so ours is compared with theirs directly.")
 LFS = b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"0" * 64 + b"\nsize 1234\n"
 
 
@@ -369,7 +370,189 @@ class ReviewConflictTests(unittest.TestCase):
         make_docx(self.outside / "doc.docx", paragraph(FIRST))
         self.assertIn("not a git repository", self.error("doc.docx", cwd=self.outside))
 
-    def test_add_add_names_the_stages_present(self) -> None:
+    # Modify/delete and add/add: two stages.
+
+    def delete_on(self, deleter: str, kept: tuple[str, ...] = (FIRST.replace("30", "60"), SECOND),
+                  base: tuple[str, ...] = (FIRST, SECOND)) -> None:
+        """main and feature diverge from ``base``: ``deleter`` (a branch) deletes doc.docx, the other edits it."""
+        self.doc("doc.docx", *base)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        for branch in ("feature", "main"):
+            self.git("checkout", "-q", branch)
+            if branch == deleter:
+                self.git("rm", "-q", "doc.docx")
+            else:
+                self.doc("doc.docx", *kept)
+            self.commit(branch)
+
+    def add_on_both(self, ours: tuple[str, ...], theirs: tuple[str, ...]) -> None:
+        """main and feature each add doc.docx; main is checked out."""
+        self.commit("empty")
+        self.git("checkout", "-q", "-b", "feature")
+        self.doc("doc.docx", *theirs)
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        self.doc("doc.docx", *ours)
+        self.commit("main")
+
+    def operation(self, kind: str, head: str) -> str:
+        return {"merge": f"Operation: merge MERGE_HEAD {head}; ours (stage 2) is HEAD, "
+                         "theirs (stage 3) is the branch being merged",
+                "rebase": f"Operation: rebase REBASE_HEAD {head}; ours (stage 2) is the branch being rebased "
+                          "onto, theirs (stage 3) is the commit being replayed"}[kind]
+
+    def test_modify_delete_where_theirs_deleted(self) -> None:
+        self.delete_on("feature")
+        self.git("merge", "-q", "feature", code=1)
+        self.assertEqual(self.git("ls-files", "-u").count("\n"), 2)
+        before = self.state()
+        report = self.out("doc.docx")
+        self.assertEqual(self.state(), before)
+        feature = self.git("rev-parse", "--short", "feature").strip()
+        head, ours = report.split("\n\nOurs (base → stage 2): doc.docx\n\n", 1)
+        self.assertEqual(head, "Conflict: doc.docx (stage 1: base, stage 2: ours)\n"
+                               f"{self.operation('merge', feature)}\n\n"
+                               "Theirs (stage 3) deleted the document; ours (stage 2) changed it.\n" + CLOSING)
+        # The side's report is the one `review OLD NEW` prints for the base and ours.
+        self.assertTrue(ours.startswith("Prose:\n--- OLD\n+++ NEW\n"), ours)
+        self.assertIn("-" + FIRST + "\n+" + FIRST.replace("30", "60") + "\n", ours)
+        self.assertNotIn("Theirs (base", report)
+        self.assertNotIn("Both sides changed", report)
+        self.assertNotIn("No prose line", report)
+        self.assertIn("~ The supplier shall deliver the goods within [-30-]{+60+} days.",
+                      self.out("--word-diff", "doc.docx"))
+        markdown = self.out("--format", "markdown", "doc.docx")
+        self.assertEqual(markdown.split("\n\n")[:5],
+                         ["## Conflict: `doc.docx`", escape("Stages: stage 1: base, stage 2: ours"),
+                          escape(self.operation("merge", feature)),
+                          escape("Theirs (stage 3) deleted the document; ours (stage 2) changed it."), escape(CLOSING)])
+        self.assertIn("\n\n## Ours (base → stage 2): `doc.docx`\n\n### Prose\n\n```diff\n", markdown)
+        self.assertEqual(self.state(), before)
+
+    def test_modify_delete_where_ours_deleted(self) -> None:
+        self.delete_on("main")
+        self.git("merge", "-q", "feature", code=1)
+        before = self.state()
+        report = self.out("doc.docx")
+        self.assertEqual(self.state(), before)
+        head, theirs = report.split("\n\nTheirs (base → stage 3): doc.docx\n\n", 1)
+        self.assertTrue(head.startswith("Conflict: doc.docx (stage 1: base, stage 3: theirs)\nOperation: merge "),
+                        head)
+        self.assertTrue(head.endswith("\n\nOurs (stage 2) deleted the document; theirs (stage 3) changed it.\n"
+                                      + CLOSING), head)
+        self.assertIn("-" + FIRST + "\n+" + FIRST.replace("30", "60") + "\n", theirs)
+        self.assertNotIn("Ours (base", report)
+        self.assertIn("[-30-]{+60+}", self.out("--format", "markdown", "--word-diff", "doc.docx"))
+        self.assertEqual(self.state(), before)
+
+    def test_a_rebase_where_the_upstream_deleted_the_document(self) -> None:
+        # feature edits the document, main deletes it; rebasing feature onto main makes
+        # ours (stage 2) the deleting upstream and theirs (stage 3) the replayed edit.
+        self.delete_on("main")
+        replayed = self.git("rev-parse", "--short", "feature").strip()
+        self.git("checkout", "-q", "feature")
+        self.git("rebase", "-q", "main", code=1)
+        before = self.state()
+        report = self.out("doc.docx")
+        self.assertEqual(self.state(), before)
+        self.assertTrue(report.startswith("Conflict: doc.docx (stage 1: base, stage 3: theirs)\n"
+                                          f"{self.operation('rebase', replayed)}\n\n"
+                                          "Ours (stage 2) deleted the document; theirs (stage 3) changed it.\n"),
+                        report)
+        self.assertIn("\n\nTheirs (base → stage 3): doc.docx\n\n", report)
+        self.assertIn("+" + FIRST.replace("30", "60") + "\n", report)
+        self.git("rebase", "--abort")
+
+    def test_modify_delete_exits_one_even_when_the_kept_side_shows_no_change(self) -> None:
+        # The kept side changed only bytes Pilcrow does not compare; the deletion is still a change.
+        self.doc("doc.docx", FIRST)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("rm", "-q", "doc.docx")
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        make_docx(self.repo / "doc.docx", paragraph(FIRST), churn=True)
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+        report = self.out("doc.docx", code=1)
+        self.assertIn("Theirs (stage 3) deleted the document", report)
+        self.assertIn("No supported prose or review changes detected", report)
+
+    def test_add_add_compares_ours_with_theirs(self) -> None:
+        self.add_on_both((FIRST.replace("30", "60"), SECOND), (FIRST.replace("shall", "may"), SECOND))
+        self.git("merge", "-q", "feature", code=1)
+        self.assertEqual(sorted(line.split()[2] for line in self.git("ls-files", "-u").splitlines()), ["2", "3"])
+        before = self.state()
+        report = self.out("doc.docx")
+        self.assertEqual(self.state(), before)
+        feature = self.git("rev-parse", "--short", "feature").strip()
+        head, between = report.split("\n\nOurs → theirs (stage 2 → stage 3): doc.docx\n\n", 1)
+        self.assertEqual(head, "Conflict: doc.docx (stage 2: ours, stage 3: theirs)\n"
+                               f"{self.operation('merge', feature)}\n\n{NO_BASE}\n{CLOSING}")
+        self.assertIn("-" + FIRST.replace("30", "60") + "\n+" + FIRST.replace("shall", "may") + "\n", between)
+        self.assertNotIn("Both sides changed", report)
+        self.assertIn("~ The supplier [-shall-]{+may+} deliver the goods within [-60-]{+30+} days.",
+                      self.out("--word-diff", "doc.docx"))
+        markdown = self.out("--format", "markdown", "--word-diff", "doc.docx")
+        self.assertTrue(markdown.startswith("## Conflict: `doc.docx`\n\n"
+                                            f"{escape('Stages: stage 2: ours, stage 3: theirs')}\n\n"), markdown)
+        self.assertIn(f"\n\n{escape(NO_BASE)}\n\n{escape(CLOSING)}\n\n", markdown)
+        self.assertIn("\n\n## Ours → theirs (stage 2 → stage 3): `doc.docx`\n\n### Prose\n\n```diff\n", markdown)
+        self.assertIn("[-shall-]{+may+}", markdown)
+        self.assertEqual(self.state(), before)
+
+    def test_add_add_with_the_same_prose_exits_zero(self) -> None:
+        core = ('<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+                'xmlns:dcterms="http://purl.org/dc/terms/"><dcterms:modified>2031-01-01T00:00:00Z</dcterms:modified>'
+                '</cp:coreProperties>')
+        self.commit("empty")
+        self.git("checkout", "-q", "-b", "feature")
+        make_docx(self.repo / "doc.docx", paragraph(FIRST), churn=True)
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        make_docx(self.repo / "doc.docx", paragraph(FIRST), extra={"docProps/core.xml": core})
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+        report = self.out("doc.docx", code=0)
+        self.assertIn("\n\nOurs → theirs (stage 2 → stage 3): doc.docx\n\n", report)
+        self.assertIn("No supported prose or review changes detected", report)
+        self.out("--format", "markdown", "doc.docx", code=0)
+
+    def test_two_stage_formats_and_word_diff_are_deterministic(self) -> None:
+        self.add_on_both((FIRST, SECOND), (FIRST.replace("30", "60"), SECOND))
+        self.git("merge", "-q", "feature", code=1)
+        for args in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
+            first = self.pilcrow("review", "--conflict", *args, "doc.docx", code=1).stdout
+            self.assertEqual(self.pilcrow("review", *args, "--conflict", "doc.docx", code=1).stdout, first)
+
+    def test_a_single_stage_left(self) -> None:
+        # Git leaves one stage after some rename conflicts; build that index directly.
+        self.doc("doc.docx", FIRST)
+        oid = self.git("hash-object", "-w", "doc.docx").strip()
+        (self.repo / "doc.docx").unlink()
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.repo, env=self.env, check=True,
+                       input=f"100644 {oid} 2\tdoc.docx\n".encode(), timeout=60)
+        self.assertEqual(self.error("doc.docx"),
+                         "error: doc.docx: the index holds only stage 2 (ours), no stage 1 (base) or "
+                         "stage 3 (theirs); there is no other version to compare it with\n")
+
+    def test_modify_delete_with_an_lfs_pointer(self) -> None:
+        self.doc("doc.docx", FIRST)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("rm", "-q", "doc.docx")
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        (self.repo / "doc.docx").write_bytes(LFS)
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+        message = self.error("doc.docx")
+        self.assertTrue(message.startswith("error: doc.docx, stage 2 (ours): "), message)
+        self.assertIn("it is a Git LFS pointer, not the document", message)
+        self.assertEqual(message.count("\n"), 1)
+
+    def test_add_add_with_a_symlink_or_submodule_stage(self) -> None:
         self.commit("empty")
         self.git("checkout", "-q", "-b", "feature")
         self.doc("doc.docx", "Theirs.")
@@ -378,23 +561,13 @@ class ReviewConflictTests(unittest.TestCase):
         self.doc("doc.docx", "Ours.")
         self.commit("main")
         self.git("merge", "-q", "feature", code=1)
-        self.assertEqual(self.error("doc.docx"),
-                         "error: doc.docx: the index holds only stage 2 (ours) and stage 3 (theirs), "
-                         f"no stage 1 (base); {UNSUPPORTED}\n")
-
-    def test_modify_delete_names_the_stages_present(self) -> None:
-        self.doc("doc.docx", FIRST)
-        self.commit("base")
-        self.git("checkout", "-q", "-b", "feature")
-        self.git("rm", "-q", "doc.docx")
-        self.commit("feature")
-        self.git("checkout", "-q", "main")
-        self.doc("doc.docx", "Ours.")
-        self.commit("main")
-        self.git("merge", "-q", "feature", code=1)
-        self.assertEqual(self.error("doc.docx"),
-                         "error: doc.docx: the index holds only stage 1 (base) and stage 2 (ours), "
-                         f"no stage 3 (theirs); {UNSUPPORTED}\n")
+        theirs = self.git("rev-parse", "feature:doc.docx").strip()
+        commit = self.git("rev-parse", "HEAD").strip()
+        for mode, kind, oid in (("120000", "a symlink", theirs), ("160000", "a submodule", commit)):
+            # Replace ours (stage 2) with a non-file entry, keeping theirs (stage 3).
+            subprocess.run(["git", "update-index", "--index-info"], cwd=self.repo, env=self.env, check=True,
+                           input=f"{mode} {oid} 2\tdoc.docx\n".encode(), timeout=60)
+            self.assertEqual(self.error("doc.docx"), f"error: doc.docx: stage 2 (ours) is {kind}, not a file\n")
 
     def test_a_git_lfs_pointer_stage(self) -> None:
         self.doc("doc.docx", FIRST)
