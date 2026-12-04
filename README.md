@@ -412,7 +412,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, images and their alt text, WordArt text, dropdown
+comments, list formats, VML images, WordArt text, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -660,14 +660,19 @@ the guide in parentheses, `漢字(かんじ)`, so editing only the guide makes
 companions stale; its alignment and size are not compared.
 Complex tracked structure/layout is limited and reported. Text box text is shown
 between `[Text box]` and `[/Text box]` markers after its anchoring paragraph; the
-box's position, wrapping, and shape formatting are not compared. Images and
-embedded objects are not rendered; images are recorded in
-metadata by content hash, so swapping, adding, removing, or reordering one makes
-companions stale (size, position, and cropping are not compared). An image's alt
-text (its description, and its title when it has one) is recorded with it, so
-editing, adding, or removing alt text makes companions stale too; screen readers
-read it, but it is not shown in the prose. Legacy VML WordArt is not rendered
-either; its text is recorded in metadata, so editing it makes companions stale.
+box's position, wrapping, and shape formatting are not compared. A picture
+shows in prose where it sits as `[Image 3fa2c1d0: Sales by region.]`: the first 8
+hex digits of its media part's SHA-256, then its alt text (its description, else
+its title), or just `[Image 3fa2c1d0]` without alt text; a linked picture reads
+`[Image linked: …]` and one whose media part is missing `[Image missing: …]`. So
+swapping a picture or editing its alt text changes one prose line, and `review
+--word-diff` marks just the hash or the changed words. Pixels, size, position, and
+cropping are not compared, and pictures in VML (`[Unsupported pict]`), groups,
+canvases, and shapes keep their placeholder. Every image is also recorded in
+metadata by content hash, with its alt text, so swapping, adding, removing, or
+reordering one, or editing its alt text, makes companions stale. Embedded objects
+are not rendered. Legacy VML WordArt is not rendered either; its text is recorded
+in metadata, so editing it makes companions stale.
 Equations are shown in prose as linear text, for example `[Math: E=mc^2]` or
 `[Math: ∑_(i=1)^n x_i]` (the notation is in
 [Equations as linear text](docs/limitations.md#equations-as-linear-text)), so an edit
@@ -1006,6 +1011,14 @@ line, so a one-word edit shows one changed sentence (see
 [Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
 Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
 and other documents are unaffected.
+
+Upgrading from a version that showed every picture as `[Unsupported drawing]`:
+documents containing a DrawingML picture report stale companions once, because
+their prose now shows each picture as `[Image <hash>: <alt text>]` and the
+`Unsupported drawing` warning is gone for drawings that hold only pictures. Run
+`pilcrow export` and commit the refreshed companions. Image metadata is
+unchanged, and documents without pictures, or with only VML pictures, grouped
+pictures, or pictures in a canvas, are unaffected.
 
 Run the generated-fixture suite:
 

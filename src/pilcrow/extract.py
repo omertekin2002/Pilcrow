@@ -251,7 +251,8 @@ SYMBOL_FONT: dict[int, str] = {
     0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
 }
 SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
-# An equation's text is held between these marks inside a paragraph until its sentences are split.
+# An equation's text, or a picture line, is held between these marks inside a paragraph until its
+# sentences are split, so neither is ever broken across lines.
 # XML 1.0 text cannot contain either character, so document text never holds them.
 MATH_START, MATH_END = "\x01", "\x02"
 MATH_SPAN = re.compile("\x01([^\x02]*)\x02")
@@ -344,14 +345,15 @@ def with_guide(base: str, guide: str) -> str:
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text."""
+    """``text`` without the marks around equation text and picture lines."""
     return text.replace(MATH_START, "").replace(MATH_END, "")
 
 
 def math_sentences(text: str) -> list[str]:
-    """Sentence lines of ``text`` that never split inside an equation's [Math: …] text.
+    """Sentence lines of ``text`` that never split inside an equation's [Math: …] text or a
+    picture's [Image …] line.
 
-    Each marked equation is swapped for a short token while sentences are split, then put
+    Each marked equation or picture is swapped for a short token while sentences are split, then put
     back without its marks, so splitting stays linear in the paragraph's length.
     """
     held: list[str] = []
@@ -752,6 +754,25 @@ def alt_text(node: Element, inherited: AltText) -> AltText:
     return inherited
 
 
+def picture_drawing(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing whose every graphic holds only pictures (pic:pic)."""
+    if node.tag != w("drawing"):
+        return False
+    frames = list(node.iter(GRAPHIC_DATA))
+    return bool(frames) and all(len(frame) and all(item.tag == PICTURE for item in frame) for frame in frames)
+
+
+def picture_line(entry: dict[str, Any]) -> str:
+    """A picture's prose: ``[Image <hash>: <label>]`` from its recorded image entry, where the hash
+    is the first 8 hex digits of its media part's SHA-256, or ``linked`` for an external picture
+    and ``missing`` for one whose relationship or media part is missing; the label is its alt
+    text, else its alt title, with ``\\`` and ``]`` escaped, and left out when it has neither."""
+    sha = entry.get("sha256")
+    kind = sha[:8] if sha else "linked" if "target" in entry else "missing"
+    label = (entry.get("alt") or entry.get("alt_title") or "").replace("\\", "\\\\").replace("]", "\\]")
+    return f"[Image {kind}: {label}]" if label else f"[Image {kind}]"
+
+
 @dataclass
 class OpenField:
     """A complex field read up to its end: its instruction so far, the form state of a legacy
@@ -1026,8 +1047,10 @@ class Reader:
         return (node.tag.rsplit("}", 1)[-1] in UNRENDERED_SHAPE_PARTS
                 or any(self.unrendered_shape_parts(child, rendered) for child in node))
 
-    def image_refs(self, node: Element, alt: AltText = ("", "")) -> Iterator[tuple[list[str | None], AltText]]:
-        """Relationship IDs and alt text of each image in ``node``, in document order.
+    def image_refs(self, node: Element, alt: AltText = ("", ""),
+                   picture: Element | None = None) -> Iterator[tuple[list[str | None], AltText, Element | None]]:
+        """Relationship IDs and alt text of each image in ``node``, in document order, with the
+        pic:pic holding it (None for a VML image).
 
         Text box content is skipped (it is read when the box renders), and only one
         copy of an mc:AlternateContent is read: the text box branch, else the first
@@ -1038,15 +1061,17 @@ class Reader:
         if node.tag == f"{{{MC}}}AlternateContent":
             branch = self.image_branch(node)
             if branch is not None:
-                yield from self.image_refs(branch, alt)
+                yield from self.image_refs(branch, alt, picture)
             return
         alt = alt_text(node, alt)
+        if node.tag == PICTURE:
+            picture = node
         if node.tag in {BLIP, SVG_BLIP}:
-            yield [node.get(f"{{{R}}}embed"), node.get(f"{{{R}}}link")], alt
+            yield [node.get(f"{{{R}}}embed"), node.get(f"{{{R}}}link")], alt, picture
         elif node.tag == IMAGEDATA:
-            yield [node.get(f"{{{R}}}id") or node.get(O_RELID)], alt
+            yield [node.get(f"{{{R}}}id") or node.get(O_RELID)], alt, picture
         for child in node:
-            yield from self.image_refs(child, alt)
+            yield from self.image_refs(child, alt, picture)
 
     def image_branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent whose images are recorded."""
@@ -1055,12 +1080,20 @@ class Reader:
             branch = next((c for c in alternate if c.tag == f"{{{MC}}}Choice"), alternate.find(f"{{{MC}}}Fallback"))
         return branch
 
-    def record_images(self, node: Element) -> None:
-        """Record each image in ``node`` by content hash (internal) or target (external), and its alt text."""
-        if self.unselected:
-            return
-        for ids, (description, title) in self.image_refs(node):
+    def record_images(self, node: Element) -> list[tuple[Element | None, dict[str, Any]]]:
+        """Record each image in ``node`` by content hash (internal) or target (external), and its
+        alt text; return each entry with the pic:pic holding it, for its picture line.
+
+        In an unselected mc:AlternateContent copy, whose prose is still read, only the images of
+        a picture drawing are read, for its picture lines, and they are neither recorded nor noted.
+        """
+        recording = not self.unselected
+        if not recording and self.picture_drawings(node) is None:
+            return []
+        found: list[tuple[Element | None, dict[str, Any]]] = []
+        for ids, (description, title), picture in self.image_refs(node):
             entry: dict[str, Any] = {"part": self.part}
+            missing = False
             for rid in filter(None, ids):
                 rel = self.rels.get(rid)
                 if rel is not None and rel[2]:
@@ -1070,18 +1103,52 @@ class Reader:
                         self.media[rel[1]] = self.hash_part(rel[1])
                     entry["sha256"], entry["bytes"] = self.media[rel[1]]
                 else:
-                    self.warn(MISSING_IMAGE_NOTE)
+                    missing = True
                     entry.setdefault("sha256", None)
             if len(entry) == 1:  # no relationship ID at all
-                self.warn(MISSING_IMAGE_NOTE)
+                missing = True
                 entry["sha256"] = None
             # Only when present, so documents without alt text keep their companions.
             if description:
                 entry["alt"] = description
             if title:
                 entry["alt_title"] = title
-            self.images.append(entry)
-            self.warn(IMAGE_NOTE)
+            found.append((picture, entry))
+            if recording:
+                if missing:
+                    self.warn(MISSING_IMAGE_NOTE)
+                self.images.append(entry)
+                self.warn(IMAGE_NOTE)
+        return found
+
+    def picture_drawings(self, node: Element) -> list[Element] | None:
+        """The drawings of a w:drawing that holds only pictures, or of an mc:AlternateContent whose
+        chosen copy holds only such drawings; None for anything else."""
+        if node.tag == w("drawing"):
+            drawings = [node]
+        else:
+            copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
+            drawings = [] if copy is None else list(copy)
+        return drawings if drawings and all(picture_drawing(drawing) for drawing in drawings) else None
+
+    def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
+        """The picture lines of a w:drawing that holds only pictures, or of an mc:AlternateContent
+        whose chosen copy holds only such drawings, joined by a space in document order; None for
+        anything else, which keeps its placeholder. ``images`` is what record_images returned for it.
+
+        A picture is shown by its first image, the a:blip, not the SVG copy Word stores beside it.
+        """
+        drawings = self.picture_drawings(node)
+        if drawings is None:
+            return None
+        first: dict[Element, dict[str, Any]] = {}
+        for picture, entry in images:
+            if picture is not None:
+                first.setdefault(picture, entry)
+        pictures = [picture for drawing in drawings for picture in drawing.iter(PICTURE)]
+        if any(picture not in first for picture in pictures):
+            return None  # a picture without an image reference: not one this can show
+        return " ".join(picture_line(first[picture]) for picture in pictures)
 
     def object_nodes(self, node: Element) -> Iterator[Element]:
         """Outermost equations, w:sym, charts, diagrams, OLE objects, alt chunks and VML WordArt in ``node``, in document order.
@@ -1579,8 +1646,7 @@ class Reader:
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
             text = self.equation_text(node)
             return self.emit(MATH_START + text + MATH_END, text)
-        if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"}:
-            self.record_images(node)
+        images = self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} else []
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
         if tag == w("sym") and (char := symbol_text(node)) is not None:
@@ -1601,6 +1667,9 @@ class Reader:
         elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and anchoring
               and (rendered := self.anchor_objects(node)) and not self.unrendered_shape_parts(node, rendered)):
             return ""
+        if local in {"drawing", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
+            # Marked, like an equation, so sentence splitting never breaks a picture line.
+            return self.emit(MATH_START + pictures + MATH_END, pictures)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
@@ -1973,7 +2042,7 @@ class Reader:
                 value = "\n\n".join(v for v in values if v)
             elif child.tag in {w("altChunk"), w("drawing"), w("pict"), w("object")}:
                 text, boxes = self.anchor(child)
-                value = "\n\n".join(part for part in (text, *boxes) if part)
+                value = "\n\n".join(part for part in (plain(text), *boxes) if part)
             else:
                 if child.tag in {w("ins"), w("moveTo")}:
                     self.review.append({"kind": child.tag.rsplit("}", 1)[-1], "author": attr(child, "author"),
