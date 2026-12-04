@@ -178,8 +178,11 @@ report against the base and exits 1 for the deletion; an add/add conflict (both
 sides, no base) compares ours with theirs directly, so nothing tells which
 side's lines are new. Only the stages Git leaves at the named path are read, so
 rename conflicts are not paired with the other path, and a path with one stage
-left exits 2. Conflicted `.pilcrow/` companions and `--conflict --all` are not
-supported yet.
+left exits 2. `--conflict --all` reports every conflicted DOCX the same way, one
+after another; conflicted `.pilcrow/` companions are not reviewed (re-export
+them after resolving the DOCX). While the index holds conflicts,
+`review --rev REV --all` names each conflicted DOCX on one line instead of
+comparing the work tree's copy, which holds only one side.
 
 ## Normalization and sentence lines
 

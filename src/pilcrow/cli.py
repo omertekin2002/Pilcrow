@@ -15,6 +15,7 @@ from .files import (
     changed,
     companions,
     conflict_stages,
+    conflicted,
     git_output,
     in_progress,
     merge_base,
@@ -67,14 +68,16 @@ def parser() -> argparse.ArgumentParser:
               "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH",
+              "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
+              "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
         description="Compare OLD with NEW; or PATH at REV with the PATH in the work tree; "
                     "or PATH at the first REV with PATH at the second, without reading the work tree. "
                     "One --rev may instead be a Git range, as in git diff: A..B compares A with B, and "
                     "A...B compares the merge base of A and B with B; an empty side means HEAD. "
                     "With --all, review every DOCX within --root that differs between the two sides. "
                     "With --conflict, review a DOCX that Git left conflicted: what each side changed from the "
-                    "base, and which prose lines both sides changed, read from the index.")
+                    "base, and which prose lines both sides changed, read from the index; with --conflict --all, "
+                    "every conflicted DOCX within --root.")
     command.add_argument("paths", type=Path, nargs="*", metavar="PATH",
                          help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes), "
                               "or with --rev one DOCX path relative to the current directory")
@@ -84,18 +87,21 @@ def parser() -> argparse.ArgumentParser:
                               "where an empty side means HEAD, so A.. is A..HEAD")
     command.add_argument("--all", action="store_true",
                          help="with --rev and no PATH: review every DOCX within --root that differs, in path order, "
-                              "listing added and removed documents in one line each (renames show as both)")
+                              "listing added and removed documents in one line each (renames show as both); against "
+                              "the work tree, a document Git left conflicted is one line, not compared. "
+                              "With --conflict: review every conflicted DOCX within --root")
     command.add_argument("--merge-base", action="store_true",
                          help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
     command.add_argument("--root", type=Path, default=None,
-                         help="with --all: the scope to review (default: current directory)")
+                         help="with --all or --conflict --all: the scope to review (default: current directory)")
     command.add_argument("--conflict", action="store_true",
                          help="review PATH, a DOCX a merge, rebase or cherry-pick left conflicted: read the base "
                               "(stage 1), ours (stage 2) and theirs (stage 3) from the index, list the prose lines "
                               "both sides changed, and print a report for each side (read-only). When one side "
                               "deleted it (modify/delete), print the other side's report and name the deleting side; "
-                              "when both sides added it (add/add, no base), compare ours with theirs")
+                              "when both sides added it (add/add, no base), compare ours with theirs. "
+                              "With --all instead of PATH, report every conflicted DOCX within --root, in path order")
     command.add_argument("--format", choices=FORMATS, default="text",
                          help="text (the default) or markdown, for pasting into a pull request, issue or chat")
     command.add_argument("--word-diff", action="store_true",
@@ -197,25 +203,86 @@ def conflict_command(path: Path, output: str = "text", marks: bool = False) -> i
     except ValueError as exc:  # Git missing, not a repository, or not a supported conflict
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    printed, status = conflict_report(directory, stages, str(path), operation, output, marks)
+    if printed is not None:
+        write(printed)
+    return status
+
+
+def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: str,
+                    operation: tuple[str, str | None] | None, output: str = "text",
+                    marks: bool = False) -> tuple[str | None, int]:
+    """The report of one conflicted DOCX whose ``stages`` can be reviewed, and its exit status.
+
+    Each stage is read from the repository holding ``directory``; one that
+    cannot be read is an error on stderr naming ``shown``, and then there is no
+    report (None) and the status is 2. Otherwise the status is 1 when the report
+    shows a change or one side deleted the document, and 0 when it does not.
+    """
     results = {}
     for stage in sorted(stages):
-        label = f"{path}, {stage_name(stage)}"
+        label = f"{shown}, {stage_name(stage)}"
         try:
             results[stage] = extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}"))
         except (OSError, ValueError) as exc:  # DocumentError is a ValueError
             print(f"error: {label}: {exc}", file=sys.stderr)
     if len(results) != len(stages):
-        return 2  # no partial report
-    shown = str(path)
+        return None, 2  # no partial report
     if len(results) == 2:  # modify/delete or add/add
         partial = build_partial(results, marks)
-        write(partial_markdown(partial, shown, operation) if output == "markdown"
-              else partial_text(partial, shown, operation))
-        return 1 if partial.changed else 0
+        return (partial_markdown(partial, shown, operation) if output == "markdown"
+                else partial_text(partial, shown, operation)), 1 if partial.changed else 0
     conflict = build_conflict(results[1], results[2], results[3], marks)
-    write(conflict_markdown(conflict, shown, operation) if output == "markdown"
-          else conflict_text(conflict, shown, operation))
-    return 1 if conflict.changed else 0
+    return (conflict_markdown(conflict, shown, operation) if output == "markdown"
+            else conflict_text(conflict, shown, operation)), 1 if conflict.changed else 0
+
+
+def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
+    """Print a report of every conflicted DOCX within ``root``, read from the index; never write files.
+
+    Each eligible DOCX with unmerged index entries gets the report
+    ``conflict_command`` prints for it, in path order, named by its path in the
+    repository and separated by a blank line. A path whose stages are all
+    symlinks is skipped with a note; one that cannot be reviewed is an error on
+    stderr and the others are still reported. Exit codes: 2 if any document
+    could not be reviewed, or Git or the repository failed, else 1 if any report
+    shows a change or a side deleted a document, else 0.
+    """
+    try:
+        if not root.is_dir():
+            raise ValueError(f"--root is not an existing directory: {root}")
+        links: list[str] = []
+        listing = conflicted(root, links)
+        prefix = os.fsdecode((git_output(root, "rev-parse", "--show-prefix") or b"").rstrip(b"\n"))
+        operation = in_progress(root) if listing else None
+    except ValueError as exc:  # Git missing, not a repository, or a failed listing
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for path in links:
+        skipped(prefix + path)
+    if not listing:
+        write("No conflicted DOCX documents.\n")
+        return 0
+    status = 0
+    first = True
+    for path, stages in listing:
+        name = prefix + path
+        problem = unmerged_problem(name, stages)
+        if problem is not None:
+            print(f"error: {problem}", file=sys.stderr)
+            status = 2
+            continue
+        try:
+            printed, result = conflict_report(root, stages, name, operation, output, marks)
+        except Exception as exc:  # not only DocumentError: one document must never stop the others
+            print(f"error: {name}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+            printed, result = None, 2
+        status = max(status, result)
+        if printed is None:
+            continue
+        write(printed if first else f"\n{printed}")
+        first = False
+    return status
 
 
 def sides_of(directory: Path, revisions: list[str], fork: bool,
@@ -260,6 +327,9 @@ def skipped(name: str) -> None:
     print(f"note: skipped {name}: symlinks are not followed", file=sys.stderr)
 
 
+CONFLICT_HINT = "pilcrow review --conflict --all"
+
+
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
                fork: bool = False, spelling: str | None = None) -> int:
     """Review every eligible DOCX within ``root`` that differs between two sides; never write files.
@@ -269,10 +339,13 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     work tree, where untracked documents that are not ignored count as added.
     Documents print in path order, named by their path in the repository. An
     added or removed document is one line; a document that cannot be read is an
-    error on stderr and the others are still reported. Exit codes: 2 if any
-    revision or document could not be read, else 1 if any document changed, was
-    added or was removed, else 0. ``spelling`` is the Git range the revisions
-    came from, if any, quoted in errors about a side.
+    error on stderr and the others are still reported. Against the work tree, a
+    document with unmerged index entries is one line naming it conflicted, not
+    compared, since the work-tree copy of a binary conflict is only one side.
+    Exit codes: 2 if any revision or document could not be read, else 1 if any
+    document changed, was added, was removed or is conflicted, else 0.
+    ``spelling`` is the Git range the revisions came from, if any, quoted in
+    errors about a side.
     """
     try:
         if not root.is_dir():
@@ -281,6 +354,13 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         head = commits[1] if len(commits) == 2 else None
         links: list[str] = []
         listing = changed(root, commits[0], head, links)
+        if head is None:  # the work tree: a conflicted document is listed as such, never compared
+            linked_conflicts: list[str] = []  # stages all symlinks: no document on any side
+            conflicts = {path for path, _ in conflicted(root, linked_conflicts)}
+            hidden = conflicts.union(linked_conflicts)
+            listing = sorted([(letter, path) for letter, path in listing if path not in hidden]
+                             + [("C", path) for path in conflicts], key=lambda entry: entry[1])
+            links[:] = sorted(set(links).union(linked_conflicts))
         # Paths in the listing are relative to the root; name them by their path in the repository.
         prefix = os.fsdecode((git_output(root, "rev-parse", "--show-prefix") or b"").rstrip(b"\n"))
     except ValueError as exc:  # Git missing, not a repository, a bad revision, or a failed listing
@@ -297,7 +377,11 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         name = prefix + path
         old_label = f"{names[0]}:{name}"
         new_label = name if head is None else f"{names[1]}:{name}"
-        if letter in ("A", "D"):
+        if letter == "C":
+            printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
+                       else f"Conflicted: {name} (review it with {CONFLICT_HINT})\n")
+            status = max(status, 1)
+        elif letter in ("A", "D"):
             kind, label = ("Added", new_label) if letter == "A" else ("Removed", old_label)
             printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
             status = max(status, 1)
@@ -336,12 +420,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return textconv(args.path)
     if args.command == "review":
         if args.conflict:
-            given = [flag for flag, used in (("--rev", args.rev), ("--all", args.all), ("--merge-base", args.merge_base),
-                                             ("--root", args.root is not None)) if used]
+            given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
+                                             ("--root", args.root is not None and not args.all)) if used]
             if given:
                 args.usage_error(f"--conflict reads both sides from the index; drop {', '.join(given)}")
+            if args.all:
+                if args.paths:
+                    args.usage_error("--conflict --all reviews every conflicted DOCX; give no PATH")
+                root = Path.cwd() if args.root is None else args.root
+                return conflict_all(root.resolve(), args.format, args.word_diff)
             if len(args.paths) != 1:
-                args.usage_error(f"--conflict takes one PATH, not {len(args.paths)}")
+                args.usage_error(f"--conflict takes one PATH, or --all, not {len(args.paths)}")
             return conflict_command(args.paths[0], args.format, args.word_diff)
         if len(args.rev) > 2:
             args.usage_error("give --rev at most twice")
