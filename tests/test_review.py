@@ -64,6 +64,7 @@ try:
         rel,
         ruby,
         run,
+        short_hash,
         smartart,
         start,
         symbol,
@@ -118,6 +119,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         rel,
         ruby,
         run,
+        short_hash,
         smartart,
         start,
         symbol,
@@ -645,7 +647,10 @@ class ReviewTests(unittest.TestCase):
             make_docx(path, anchored("Figure:", picture("rId5")), extra={"word/media/image1.png": data},
                       relationships=image_rel("rId5", "media/image1.png"))
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # The picture's line shows its new hash (#132).
+        self.assertEqual(self.section(report, "Prose"), ["--- OLD", "+++ NEW", "@@ -1 +1 @@",
+                                                         f"-Figure:[Image {short_hash('first picture')}]",
+                                                         f"+Figure:[Image {short_hash('second picture')}]"])
         self.assertEqual(self.section(report, "Images"), ["~ image 1 (word/document.xml) replaced"])
 
     def test_an_image_with_embedded_and_linked_copies(self) -> None:
@@ -687,7 +692,9 @@ class ReviewTests(unittest.TestCase):
         self.write_alt(self.old, "A red cat")
         self.write_alt(self.new, "A blue dog")
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # The picture's line shows its alt text (#132).
+        self.assertEqual(self.section(report, "Prose")[-2:], [f"-Figure:[Image {short_hash('picture')}: A red cat]",
+                                                              f"+Figure:[Image {short_hash('picture')}: A blue dog]"])
         self.assertEqual(self.section(report, "Images"),
                          ['~ image 1 (word/document.xml) alt text: "A red cat" → "A blue dog"'])
         self.write_alt(self.new, None)
