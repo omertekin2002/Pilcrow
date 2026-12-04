@@ -626,6 +626,13 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         return result.stdout.decode("utf-8")
 
+    def single(self, *args: str, path: str) -> str:
+        """``--conflict PATH``'s report for ``path``, naming it as ``--all`` does: by its ``/``-separated path.
+
+        The single-path form names the document as given, which is ``docs\\b c.docx`` on Windows.
+        """
+        return self.out(*args, path).replace(str(Path(path)), path)
+
     def companion(self, path: str, text: str) -> None:
         target = self.repo / ".pilcrow" / f"{path}.prose.md"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -662,8 +669,8 @@ class ReviewConflictTests(unittest.TestCase):
         for flags in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
             with self.subTest(flags=flags):
                 printed = self.all_out(*flags)
-                first = self.out(*flags, "a.docx")
-                second = self.out(*flags, "docs/b c.docx")
+                first = self.single(*flags, path="a.docx")
+                second = self.single(*flags, path="docs/b c.docx")
                 # Each report is byte-identical to the single-path form, separated by a blank line.
                 self.assertEqual(printed, f"{first}\n{second}")
                 self.assertEqual(self.pilcrow("review", *flags, "--all", "--conflict", code=1).stdout,
@@ -676,7 +683,7 @@ class ReviewConflictTests(unittest.TestCase):
 
     def test_all_from_a_subdirectory_or_with_root(self) -> None:
         self.merge_several()
-        expected = self.out("docs/b c.docx")
+        expected = self.single(path="docs/b c.docx")
         self.assertTrue(expected.startswith("Conflict: docs/b c.docx (stage 1"), expected)
         before = self.state()
         self.assertEqual(self.all_out(cwd=self.repo / "docs"), expected)
@@ -716,7 +723,7 @@ class ReviewConflictTests(unittest.TestCase):
         self.git("checkout", "-q", "feature")
         self.git("rebase", "-q", "main", code=1)
         printed = self.all_out()
-        self.assertEqual(printed, f"{self.out('a.docx')}\n{self.out('docs/b c.docx')}")
+        self.assertEqual(printed, f"{self.out('a.docx')}\n{self.single(path='docs/b c.docx')}")
         self.assertEqual(printed.count("\nOperation: rebase REBASE_HEAD "), 2)
         self.git("rebase", "--abort")
 
