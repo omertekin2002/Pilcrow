@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 try:
     from .test_cli import (
@@ -63,6 +64,7 @@ try:
         rel,
         ruby,
         run,
+        short_hash,
         smartart,
         start,
         symbol,
@@ -117,6 +119,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         rel,
         ruby,
         run,
+        short_hash,
         smartart,
         start,
         symbol,
@@ -549,6 +552,36 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.section(report, "Hyperlinks"),
                          ['~ link "Visible label": https://example.invalid/first → https://example.invalid/second'])
 
+    def test_hyperlink_field_target_change(self) -> None:
+        # The #120 reproduction: a complex HYPERLINK field and a w:fldSimple one change target.
+        def body(target: str, simple: str) -> str:
+            instr = escape(simple, {'"': "&quot;"})
+            return (f'<w:p>{run("Visit ")}{complex_field(code(target), run("our site"))}{run(".")}</w:p>'
+                    f'<w:p><w:fldSimple w:instr="{instr}">{run("docs")}</w:fldSimple></w:p>')
+
+        make_docx(self.old, body(' HYPERLINK "https://example.invalid/a" ', ' HYPERLINK "https://example.invalid/docs" '))
+        make_docx(self.new, body(' HYPERLINK "https://example.invalid/b" \\l "top" ',
+                                 ' HYPERLINK "https://example.invalid/manual" '))
+        report = self.review()
+        self.assertIn("Prose: no changes", report)
+        self.assertEqual(self.section(report, "Hyperlinks"), [
+            '~ link "our site": https://example.invalid/a → https://example.invalid/b#top',
+            '~ link "docs": https://example.invalid/docs → https://example.invalid/manual',
+        ])
+        self.assertEqual(self.section(report, "Fields"), [
+            "~ field 1 (HYPERLINK) in word/document.xml: instruction changed",
+            "~ field 2 (HYPERLINK) in word/document.xml: instruction changed",
+        ])
+
+    def test_hyperlink_field_label_change(self) -> None:
+        for path, label in ((self.old, "our site"), (self.new, "our new site")):
+            make_docx(path, f'<w:p>{run("Visit ")}{complex_field(code(" HYPERLINK https://example.invalid/a "), run(label))}</w:p>')
+        report = self.review()
+        self.assertIn("\n-Visit our site\n+Visit our new site\n", report)
+        self.assertEqual(self.section(report, "Hyperlinks"),
+                         ['~ link → https://example.invalid/a: label "our site" → "our new site"'])
+        self.assertNotIn("Fields:", report)
+
     def write_forms(self, old: str, new: str) -> None:
         for path, field in ((self.old, old), (self.new, new)):
             make_docx(path, f"<w:p>{run('Sublet: ')}{field}</w:p>")
@@ -614,7 +647,10 @@ class ReviewTests(unittest.TestCase):
             make_docx(path, anchored("Figure:", picture("rId5")), extra={"word/media/image1.png": data},
                       relationships=image_rel("rId5", "media/image1.png"))
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # The picture's line shows its new hash (#132).
+        self.assertEqual(self.section(report, "Prose"), ["--- OLD", "+++ NEW", "@@ -1 +1 @@",
+                                                         f"-Figure:[Image {short_hash('first picture')}]",
+                                                         f"+Figure:[Image {short_hash('second picture')}]"])
         self.assertEqual(self.section(report, "Images"), ["~ image 1 (word/document.xml) replaced"])
 
     def test_an_image_with_embedded_and_linked_copies(self) -> None:
@@ -656,7 +692,9 @@ class ReviewTests(unittest.TestCase):
         self.write_alt(self.old, "A red cat")
         self.write_alt(self.new, "A blue dog")
         report = self.review()
-        self.assertIn("Prose: no changes", report)
+        # The picture's line shows its alt text (#132).
+        self.assertEqual(self.section(report, "Prose")[-2:], [f"-Figure:[Image {short_hash('picture')}: A red cat]",
+                                                              f"+Figure:[Image {short_hash('picture')}: A blue dog]"])
         self.assertEqual(self.section(report, "Images"),
                          ['~ image 1 (word/document.xml) alt text: "A red cat" → "A blue dog"'])
         self.write_alt(self.new, None)
@@ -2007,7 +2045,7 @@ class WordMarksTests(unittest.TestCase):
             with self.subTest(old=old, new=new):
                 self.assert_round_trip(old, new)
         pieces = ["the", "cat", "Größe", "42", "3.5", " ", "  ", "\t", ",", ".", "-", "+", "[", "]", "{", "}",
-                  "“", "é", "_", "x"]
+                  "“", "é", "_", "x", "東京", "日", "です", "カタカナ", "。", "、", "본", "계약은"]
         rng = random.Random(43)
         for _ in range(2000):
             old = "".join(rng.choice(pieces) for _ in range(rng.randrange(12)))
@@ -2019,6 +2057,183 @@ class WordMarksTests(unittest.TestCase):
             if any(mark in line for line in (old, new_line) for mark in ("[-", "-]", "{+", "+}")):
                 continue  # never paired, so never marked
             self.assert_round_trip(old, new_line)
+
+    def test_chinese_and_japanese_marks(self) -> None:
+        """Issue #126: each Han ideograph and kana is its own token, so a one-character edit marks one character."""
+        cases = {
+            ("我们明天去北京开会。", "我们后天去北京开会。"): "我们[-明-]{+后+}天去北京开会。",
+            ("今日は良い天気です。", "今日は悪い天気です。"): "今日は[-良-]{+悪+}い天気です。",
+            ("真ん中の文は短いです。", "真ん中の文は長いです。"): "真ん中の文は[-短-]{+長+}いです。",
+            # Adjacent changed characters are one mark, not alternating single characters.
+            ("我们明天去北京开会。", "我们后日去北京开会。"): "我们[-明天-]{+后日+}去北京开会。",
+            ("カタカナの文", "ひらがなの文"): "[-カタカナ-]{+ひらがな+}の文",
+            ("ﾃｽﾄ結果", "ﾃｷｽﾄ結果"): "ﾃ{+ｷ+}ｽﾄ結果",
+            ("人々が来た", "人々は来た"): "人々[-が-]{+は+}来た",
+            # Latin words and numbers inside CJK text stay whole.
+            ("会議は3月12日にTokyoで", "会議は3月13日にTokyoで"): "会議は3月[-12-]{+13+}日にTokyoで",
+            ("会議はTokyoで", "会議はOsakaで"): "会議は[-Tokyo-]{+Osaka+}で",
+            # Korean puts spaces between words, so its words stay whole.
+            ("본 계약은 2026년 1월 1일에 시작한다.", "본 계약은 2027년 1월 1일에 시작한다."):
+                "본 계약은 [-2026년-]{+2027년+} 1월 1일에 시작한다.",
+        }
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                self.assertEqual(self.assert_round_trip(old, new), expected)
+
+    def test_tokens_without_chinese_or_japanese_are_unchanged(self) -> None:
+        """Text with no Han or kana gives exactly the tokens of the rule before issue #126."""
+        from pilcrow.review import WORD_MARKS, tokens
+        before = re.compile(r"\w+|\s+|[^\w\s]")
+        self.assertEqual(tokens("東京2026年"), ["東", "京", "2026", "年"])
+        self.assertEqual(tokens("𠮷野家・ｶﾀｶﾅ"), ["𠮷", "野", "家", "・", "ｶ", "ﾀ", "ｶ", "ﾅ"])
+        cjk = re.compile("[\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+                         "\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
+        marks = re.compile(f"[{WORD_MARKS}]")
+        alphabet = ("abcXYZ_09éßÄ \t\n.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي हिन्दी ไทย 한국어"
+                    "\u0301\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
+        rng = random.Random(126)
+        for _ in range(3000):
+            # Mostly from the alphabet, sometimes any code point outside the CJK ranges; without
+            # the combining marks and joiners that issue #130 keeps inside their word.
+            chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
+                     for _ in range(rng.randrange(40))]
+            line = "".join(c for c in chars if not cjk.match(c) and not marks.match(c)
+                           and not 0xD800 <= ord(c) <= 0xDFFF)
+            with self.subTest(line=line):
+                self.assertEqual(tokens(line), before.findall(line))
+
+    def test_chinese_and_japanese_lines_without_punctuation_pair(self) -> None:
+        """A short heading or table cell with one changed character pairs, instead of showing whole lines."""
+        from pilcrow.review import pairable, paired
+        self.assertTrue(pairable("第一章 概要", "第二章 概要"))
+        self.assertTrue(pairable("売上高の推移", "売上高の予測"))
+        self.assertTrue(pairable("| 東京 | 本社 |", "| 東京 | 支社 |"))
+        self.assertEqual(paired(["# 売上高の推移"], ["# 売上高の予測"]), ["~ # 売上高の[-推移-]{+予測+}"])
+        self.assertEqual(paired(["| 東京 | 本社 |"], ["| 東京 | 支社 |"]), ["~ | 東京 | [-本-]{+支+}社 |"])
+        # Unrelated lines still do not pair.
+        self.assertFalse(pairable("売上高の推移", "会議の議事録"))
+        self.assertFalse(pairable("본 계약은", "이 문서는"))
+
+    def test_the_cap_counts_chinese_and_japanese_characters(self) -> None:
+        """A Chinese or Japanese line longer than MAX_WORD_TOKENS characters is shown as whole lines, quickly."""
+        from pilcrow.review import MAX_WORD_TOKENS, pairable, paired, word_marks
+        at_cap = "あ" * MAX_WORD_TOKENS
+        self.assertTrue(pairable(at_cap, at_cap[:-1] + "い"))
+        rng = random.Random(1260)
+        kana = [chr(c) for c in range(0x3041, 0x3097)] + [chr(c) for c in range(0x4E00, 0x4E00 + 500)]
+        old = "".join(rng.choice(kana) for _ in range(300))
+        new = old[:150] + "変" + old[151:]
+        start = time.perf_counter()
+        self.assertFalse(pairable(old, new))
+        self.assertIsNone(paired([old], [new]))
+        self.assertLess(time.perf_counter() - start, 1)
+        start = time.perf_counter()
+        marked = self.assert_round_trip(old, new)
+        self.assertLess(time.perf_counter() - start, 1)
+        self.assertEqual(marked.count("[-"), 1)
+        self.assertEqual(word_marks(old, new).count("{+"), 1)
+
+    def test_marks_and_joiners_stay_in_their_word(self) -> None:
+        """Issue #130: vowel signs, diacritics and joiners belong to their word, so an edit marks whole words."""
+        cases = {
+            ("हिन्दी भाषा", "हिंदी भाषा"): "[-हिन्दी-]{+हिंदी+} भाषा",
+            ("मेरी किताब यहाँ है।", "मेरी किताबें यहाँ है।"): "मेरी [-किताब-]{+किताबें+} यहाँ है।",
+            ("কলকাতা শহর", "কোলকাতা শহর"): "[-কলকাতা-]{+কোলকাতা+} শহর",
+            ("كَتَبَ الولد", "كُتِبَ الولد"): "[-كَتَبَ-]{+كُتِبَ+} الولد",
+            ("שָׁלוֹם עולם", "שְׁלוֹם עולם"): "[-שָׁלוֹם-]{+שְׁלוֹם+} עולם",
+            # The zero-width non-joiner inside a Persian word does not split it.
+            ("می\u200cخواهم بروم", "می\u200cخواستم بروم"): "[-می\u200cخواهم-]{+می\u200cخواستم+} بروم",
+            # A decomposed é (e + U+0301) is one word with its accent; it still differs from "e".
+            ("cafe\u0301 noir", "cafe noir"): "[-cafe\u0301-]{+cafe+} noir",
+            # Thai, Lao, Khmer and Myanmar runs are one word up to the next space or punctuation mark.
+            ("ពិភពលោក ល្អ", "ពិភពលោក ល្អណាស់"): "ពិភពលោក [-ល្អ-]{+ល្អណាស់+}",
+            ("ภาษาไทย ดี", "ภาษาลาว ดี"): "[-ภาษาไทย-]{+ภาษาลาว+} ดี",
+            # A kana keeps its combining voiced sound mark, and is still its own token.
+            ("か\u3099き", "か\u309aき"): "[-か\u3099-]{+か\u309a+}き",
+        }
+        from pilcrow.review import WORD_MARKS
+        # A combining mark or joiner right after a bracket, or right before an opening one,
+        # would be a word split at a mark.
+        split = re.compile(rf"(?:\[-|\{{\+|-\]|\+\}})[{WORD_MARKS}]|[{WORD_MARKS}](?:\[-|\{{\+)")
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                marked = self.assert_round_trip(old, new)
+                self.assertEqual(marked, expected)
+                self.assertIsNone(split.search(marked), marked)
+
+    def test_word_tokens_with_marks(self) -> None:
+        from pilcrow.review import tokens
+        self.assertEqual(tokens("हिन्दी भाषा"), ["हिन्दी", " ", "भाषा"])
+        self.assertEqual(tokens("می\u200cخواهم"), ["می\u200cخواهم"])
+        self.assertEqual(tokens("東\U000e0100京か\u3099"), ["東\U000e0100", "京", "か\u3099"])
+        # A mark with no word character before it stays its own token, one per mark.
+        self.assertEqual(tokens("\u0301a"), ["\u0301", "a"])
+        self.assertEqual(tokens("x \u0301\u0302."), ["x", " ", "\u0301", "\u0302", "."])
+        self.assertEqual(tokens("(\u0901)"), ["(", "\u0901", ")"])
+        # A joiner between emoji is not inside a word.
+        self.assertEqual(tokens("👩\u200d💻 ok\u200d"), ["👩", "\u200d", "💻", " ", "ok\u200d"])
+        # A word is one token for the cap, however many marks it has.
+        self.assertEqual(len(tokens("किताबें")), 1)
+
+    def test_round_trip_with_marks(self) -> None:
+        """word_marks round-trips text mixing marks, joiners, CJK, Latin, digits, spaces and punctuation."""
+        pieces = ["\u0301", "\u0308", "\u093f", "\u094d", "\u0902", "\u064e", "\u05b8", "\u17d2", "\u0e34",
+                  "\u3099", "\u20dd", "\ufe0f", "\U000e0100", "\u200c", "\u200d",
+                  "a", "e", "cat", "क", "त", "ब", "हिन्दी", "ك", "ש", "ល", "ไทย", "東", "か", "42", "_",
+                  " ", "  ", "\t", ",", ".", "।", "-", "+", "[", "{", "(", "👩"]
+        rng = random.Random(130)
+        for _ in range(3000):
+            old = "".join(rng.choice(pieces) for _ in range(rng.randrange(14)))
+            new = list(old)
+            for _ in range(rng.randrange(4)):
+                at = rng.randrange(len(new) + 1)
+                new[at:at + rng.randrange(3)] = rng.choice(pieces)
+            new_line = "".join(new)
+            if any(mark in line for line in (old, new_line) for mark in ("[-", "-]", "{+", "+}")):
+                continue  # never paired, so never marked
+            with self.subTest(old=old, new=new_line):
+                self.assert_round_trip(old, new_line)
+
+    def test_tokens_without_marks_are_unchanged(self) -> None:
+        """Text without a combining mark or joiner gives exactly the tokens of the rule before issue #130."""
+        from pilcrow.review import CJK, WORD_MARKS, tokens
+        before = re.compile(rf"[{CJK}]|[^\W{CJK}]+|\s+|[^\w\s]")
+        marks = re.compile(f"[{WORD_MARKS}]")
+        alphabet = ("abcXYZ_09éßÄ \t.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي ไทย 한국어"
+                    "東京日本語です。カタカナｶﾀｶﾅ々〆〇𠮷\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
+        rng = random.Random(1300)
+        for _ in range(3000):
+            chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
+                     for _ in range(rng.randrange(40))]
+            line = "".join(c for c in chars if not marks.match(c) and not 0xD800 <= ord(c) <= 0xDFFF)
+            with self.subTest(line=line):
+                self.assertEqual(tokens(line), before.findall(line))
+
+    def test_mark_table_matches_this_python(self) -> None:
+        """The fixed mark table has every combining mark this Python knows, and nothing else it has assigned.
+
+        On Python 3.10 (Unicode 13) this checks every Unicode 13 mark; on a Python newer than the
+        table's Unicode version, new marks are reported by a skip that asks to regenerate the table.
+        """
+        import unicodedata
+
+        from pilcrow.marks import COMBINING_MARKS, UNICODE_VERSION
+        table = re.compile(f"[{COMBINING_MARKS}]")
+        missing, wrong = [], []
+        for code in range(sys.maxunicode + 1):
+            char = chr(code)
+            category = unicodedata.category(char)
+            if category in ("Mn", "Mc", "Me"):
+                if not table.match(char):
+                    missing.append(f"U+{code:04X}")
+            elif table.match(char) and category != "Cn":
+                wrong.append(f"U+{code:04X} {category}")
+        self.assertEqual(wrong, [])
+        here, fixed = (tuple(map(int, v.split("."))) for v in (unicodedata.unidata_version, UNICODE_VERSION))
+        if missing and here > fixed:
+            self.skipTest(f"Unicode {unicodedata.unidata_version} adds {len(missing)} combining marks; "
+                          "regenerate src/pilcrow/marks.py with scripts/make_mark_table.py")
+        self.assertEqual(missing, [])
 
     def test_pairing_rules(self) -> None:
         from pilcrow.review import (

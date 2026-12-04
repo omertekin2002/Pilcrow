@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .extract import Extraction
+from .marks import COMBINING_MARKS
 from .prose import PARAGRAPH_NUMBER
 
 MAX_DIFF_LINES = 2000
@@ -60,11 +61,29 @@ def where(part: str | None) -> str:
 # A replaced line pair is marked word by word only when its word tokens are at least this similar.
 MIN_WORD_SIMILARITY = 0.5
 # Lines with more word tokens than this are never paired: the whole lines are shown instead.
+# Each Chinese or Japanese character counts as one token (see CJK).
 MAX_WORD_TOKENS = 200
 # Lines that already contain one of these could not be read back unambiguously, so are never marked.
 MARKS = ("[-", "-]", "{+", "+}")
-# Runs of word characters, runs of whitespace, and single other characters: joined, they are the line.
-TOKEN = re.compile(r"\w+|\s+|[^\w\s]")
+# Chinese and Japanese put no spaces between words, so each Han ideograph and kana is its own
+# token: CJK Unified Ideographs Extension A, the iteration and closing marks 々 〆 and the
+# ideographic zero 〇, Hiragana, Katakana, Katakana Phonetic Extensions, CJK Unified Ideographs,
+# CJK Compatibility Ideographs, halfwidth katakana, and Extension B onward with its supplements.
+# Hangul is not here: Korean puts spaces between words, so its words stay whole.
+CJK = (
+    "\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+    "\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
+)
+# Characters that belong to the word before them but are not word characters to Python's \w:
+# combining marks (vowel signs, viramas, diacritics, Arabic and Hebrew points, variation
+# selectors) and the zero-width non-joiner and joiner, so हिंदी, كُتِبَ, می‌خواهم and a decomposed
+# café are each one word. A fixed table, not unicodedata, so every Python gives the same tokens.
+WORD_MARKS = COMBINING_MARKS + "\u200c\u200d"
+# Single Chinese and Japanese characters, runs of other word characters, each with the marks
+# after it, runs of whitespace, and single other characters (a mark with no word character
+# before it among them): joined, they are the line. Text without a CJK character, combining
+# mark or joiner gives the same tokens as r"\w+|\s+|[^\w\s]".
+TOKEN = re.compile(rf"[{CJK}][{WORD_MARKS}]*|[^\W{CJK}](?:[^\W{CJK}]|[{WORD_MARKS}])*|\s+|[^\w\s]")
 
 
 def tokens(line: str) -> list[str]:

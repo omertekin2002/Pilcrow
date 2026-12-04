@@ -5,13 +5,15 @@ This is a prose view, not a Word renderer. All omissions are reported in metadat
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import posixpath
 import re
+import struct
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeAlias
@@ -144,6 +146,9 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
                      **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
+# HYPERLINK field switches that take an argument: \l anchor, \o tooltip, \t target frame, and
+# the general \* format switch (with \@ and \# for completeness).
+HYPERLINK_ARGUMENT_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*", "\\@", "\\#"})
 # A legacy checkbox form field's state in prose: the glyphs Word's content-control checkboxes use.
 CHECKED, UNCHECKED = "\u2612", "\u2610"
 # The merge prefixes a flat table row puts before a merged cell's text (see row_line).
@@ -162,6 +167,13 @@ HASH_CHUNK_BYTES = 1 * MIB
 # output: it inflates a whole BZIP2, LZMA or Zstandard chunk at once, so a small
 # compressed part could expand to gigabytes in memory before any limit applies.
 BOUNDED_COMPRESSION = frozenset({ZIP_STORED, ZIP_DEFLATED})
+# Inputs that are not ZIP packages, named in read errors instead of advising to finish saving.
+OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # an OLE compound file: legacy Office, or encrypted OOXML
+LFS_POINTER = b"version https://git-lfs.github.com/spec/"
+# Sectors read to list an OLE compound file's directory (directory, FAT and DIFAT sectors
+# together): at most 256 KiB, however large or hostile the file.
+MAX_OLE_SECTORS = 64
+OLE_END = 0xFFFFFFFA  # sector numbers from here up mark the end of a chain or a free sector
 # Relationship Id -> (type suffix, target, is external).
 Relationships: TypeAlias = dict[str | None, tuple[str, str, bool]]
 
@@ -175,6 +187,8 @@ COMMENT_MARKERS = frozenset({w("commentRangeStart"), w("commentRangeEnd"), w("co
 # joins the paragraph to the next one, an inserted mark starts a new paragraph.
 DELETED_MARKS = frozenset({w("del"), w("moveFrom")})
 INSERTED_MARKS = frozenset({w("ins"), w("moveTo")})
+# Drop cap frames (w:framePr/@w:dropCap) Word draws as the first letter of the next paragraph.
+DROP_CAPS = frozenset({"drop", "margin"})
 # Block-level markers with no text, which a paragraph joins over to the next paragraph.
 JOIN_TRANSPARENT = COMMENT_MARKERS | frozenset(map(w, (
     "bookmarkStart bookmarkEnd permStart permEnd proofErr "
@@ -237,7 +251,8 @@ SYMBOL_FONT: dict[int, str] = {
     0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
 }
 SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
-# An equation's text is held between these marks inside a paragraph until its sentences are split.
+# An equation's text, or a picture line, is held between these marks inside a paragraph until its
+# sentences are split, so neither is ever broken across lines.
 # XML 1.0 text cannot contain either character, so document text never holds them.
 MATH_START, MATH_END = "\x01", "\x02"
 MATH_SPAN = re.compile("\x01([^\x02]*)\x02")
@@ -284,6 +299,39 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
     return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
+def field_argument(word: str) -> str:
+    """A field instruction word as an argument: a quoted one without its quotes, with \\" and
+    \\\\ unescaped; an unquoted one as written."""
+    quoted = re.fullmatch(r'"((?:[^"\\]|\\.)*)"?', word)
+    return word if quoted is None else re.sub(r'\\(["\\])', r"\1", quoted[1])
+
+
+def hyperlink_target(instruction: str) -> str | None:
+    """A HYPERLINK field's destination, recorded like a w:hyperlink's, else None for other fields.
+
+    The first argument that is not a switch is the URL or path; a \\l "anchor" switch adds
+    "#anchor". Other switches (\\o tooltip and \\t frame, with their arguments; \\m, \\n, \\h) and
+    format switches (\\*) are ignored. With neither a URL nor an anchor the target is "".
+    """
+    words = FIELD_WORD.findall(instruction)
+    if not words or words[0].upper() != "HYPERLINK":
+        return None
+    url = anchor = None
+    index = 1
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word.startswith("\\"):
+            switch = word.casefold()
+            if switch in HYPERLINK_ARGUMENT_SWITCHES and index < len(words) and not words[index].startswith("\\"):
+                if switch == "\\l" and anchor is None:
+                    anchor = field_argument(words[index])
+                index += 1
+        elif url is None:
+            url = field_argument(word)
+    return (url or "") + (f"#{anchor}" if anchor else "")
+
+
 def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
     """The content of a w:ruby's base text (w:rubyBase) and of its phonetic guide (w:rt)."""
     return ([child for part in node.findall("w:rubyBase", NS) for child in part],
@@ -297,14 +345,15 @@ def with_guide(base: str, guide: str) -> str:
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text."""
+    """``text`` without the marks around equation text and picture lines."""
     return text.replace(MATH_START, "").replace(MATH_END, "")
 
 
 def math_sentences(text: str) -> list[str]:
-    """Sentence lines of ``text`` that never split inside an equation's [Math: …] text.
+    """Sentence lines of ``text`` that never split inside an equation's [Math: …] text or a
+    picture's [Image …] line.
 
-    Each marked equation is swapped for a short token while sentences are split, then put
+    Each marked equation or picture is swapped for a short token while sentences are split, then put
     back without its marks, so splitting stays linear in the paragraph's length.
     """
     held: list[str] = []
@@ -605,9 +654,19 @@ def mark_revisions(paragraph: Element) -> list[Element]:
     return [] if marks is None else [mark for mark in marks if mark.tag in DELETED_MARKS | INSERTED_MARKS]
 
 
+def drop_cap(paragraph: Element) -> bool:
+    """Whether a paragraph is a drop cap: Word moves a paragraph's dropped first letter (or
+    word) into a frame paragraph of its own (w:pPr/w:framePr with w:dropCap ``drop`` or
+    ``margin``), which still reads as the start of the next paragraph. ``none`` and a frame
+    without w:dropCap are ordinary paragraphs."""
+    frame = paragraph.find("w:pPr/w:framePr", NS)
+    return frame is not None and attr(frame, "dropCap") in DROP_CAPS
+
+
 def joined_paragraph(children: list[Element], index: int) -> int | None:
     """Where Word's accepted view joins ``children[index]``: the index of the next paragraph in
-    the same container when this one is a paragraph whose mark is a tracked deletion, else None.
+    the same container when this one is a paragraph whose mark is a tracked deletion, or a drop
+    cap (see drop_cap), else None.
 
     Only markers without text (comment ranges, bookmarks, proofing marks) may sit between
     them; a section break (w:pPr/w:sectPr) or anything else (a table, a content control, a
@@ -616,7 +675,8 @@ def joined_paragraph(children: list[Element], index: int) -> int | None:
     """
     if (children[index].tag != w("p")
             or children[index].find("w:pPr/w:sectPr", NS) is not None
-            or not any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index]))):
+            or not (drop_cap(children[index])
+                    or any(mark.tag in DELETED_MARKS for mark in mark_revisions(children[index])))):
         return None
     for following in range(index + 1, len(children)):
         tag = children[following].tag
@@ -694,6 +754,42 @@ def alt_text(node: Element, inherited: AltText) -> AltText:
     return inherited
 
 
+def picture_drawing(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing whose every graphic holds only pictures (pic:pic)."""
+    if node.tag != w("drawing"):
+        return False
+    frames = list(node.iter(GRAPHIC_DATA))
+    return bool(frames) and all(len(frame) and all(item.tag == PICTURE for item in frame) for frame in frames)
+
+
+def branch_drawings(branch: Element) -> list[Element] | None:
+    """The drawings of an mc:AlternateContent copy holding only w:drawing elements (directly or in
+    w:r runs with no other content than w:rPr), else None."""
+    drawings: list[Element] = []
+    for child in branch:
+        if child.tag == w("drawing"):
+            drawings.append(child)
+        elif child.tag == w("r"):
+            items = [item for item in child if item.tag != w("rPr")]
+            if not items or any(item.tag != w("drawing") for item in items):
+                return None
+            drawings.extend(items)
+        else:
+            return None
+    return drawings or None
+
+
+def picture_line(entry: dict[str, Any]) -> str:
+    """A picture's prose: ``[Image <hash>: <label>]`` from its recorded image entry, where the hash
+    is the first 8 hex digits of its media part's SHA-256, or ``linked`` for an external picture
+    and ``missing`` for one whose relationship or media part is missing; the label is its alt
+    text, else its alt title, with ``\\`` and ``]`` escaped, and left out when it has neither."""
+    sha = entry.get("sha256")
+    kind = sha[:8] if sha else "linked" if "target" in entry else "missing"
+    label = (entry.get("alt") or entry.get("alt_title") or "").replace("\\", "\\\\").replace("]", "\\]")
+    return f"[Image {kind}: {label}]" if label else f"[Image {kind}]"
+
+
 @dataclass
 class OpenField:
     """A complex field read up to its end: its instruction so far, the form state of a legacy
@@ -709,6 +805,8 @@ class OpenField:
     # Locked against updates (w:fldLock on its begin), so a SEQ, STYLEREF, LISTNUM or
     # AUTONUM field keeps its saved result.
     locked: bool = False
+    # Where its result starts in the story text, once its separate is read.
+    result: int | None = None
 
 
 class DocumentError(ValueError):
@@ -966,8 +1064,10 @@ class Reader:
         return (node.tag.rsplit("}", 1)[-1] in UNRENDERED_SHAPE_PARTS
                 or any(self.unrendered_shape_parts(child, rendered) for child in node))
 
-    def image_refs(self, node: Element, alt: AltText = ("", "")) -> Iterator[tuple[list[str | None], AltText]]:
-        """Relationship IDs and alt text of each image in ``node``, in document order.
+    def image_refs(self, node: Element, alt: AltText = ("", ""),
+                   picture: Element | None = None) -> Iterator[tuple[list[str | None], AltText, Element | None]]:
+        """Relationship IDs and alt text of each image in ``node``, in document order, with the
+        pic:pic holding it (None for a VML image).
 
         Text box content is skipped (it is read when the box renders), and only one
         copy of an mc:AlternateContent is read: the text box branch, else the first
@@ -978,15 +1078,17 @@ class Reader:
         if node.tag == f"{{{MC}}}AlternateContent":
             branch = self.image_branch(node)
             if branch is not None:
-                yield from self.image_refs(branch, alt)
+                yield from self.image_refs(branch, alt, picture)
             return
         alt = alt_text(node, alt)
+        if node.tag == PICTURE:
+            picture = node
         if node.tag in {BLIP, SVG_BLIP}:
-            yield [node.get(f"{{{R}}}embed"), node.get(f"{{{R}}}link")], alt
+            yield [node.get(f"{{{R}}}embed"), node.get(f"{{{R}}}link")], alt, picture
         elif node.tag == IMAGEDATA:
-            yield [node.get(f"{{{R}}}id") or node.get(O_RELID)], alt
+            yield [node.get(f"{{{R}}}id") or node.get(O_RELID)], alt, picture
         for child in node:
-            yield from self.image_refs(child, alt)
+            yield from self.image_refs(child, alt, picture)
 
     def image_branch(self, alternate: Element) -> Element | None:
         """The one copy of an mc:AlternateContent whose images are recorded."""
@@ -995,12 +1097,20 @@ class Reader:
             branch = next((c for c in alternate if c.tag == f"{{{MC}}}Choice"), alternate.find(f"{{{MC}}}Fallback"))
         return branch
 
-    def record_images(self, node: Element) -> None:
-        """Record each image in ``node`` by content hash (internal) or target (external), and its alt text."""
-        if self.unselected:
-            return
-        for ids, (description, title) in self.image_refs(node):
+    def record_images(self, node: Element) -> list[tuple[Element | None, dict[str, Any]]]:
+        """Record each image in ``node`` by content hash (internal) or target (external), and its
+        alt text; return each entry with the pic:pic holding it, for its picture line.
+
+        In an unselected mc:AlternateContent copy, whose prose is still read, only the images of
+        a picture drawing are read, for its picture lines, and they are neither recorded nor noted.
+        """
+        recording = not self.unselected
+        if not recording and self.picture_drawings(node) is None:
+            return []
+        found: list[tuple[Element | None, dict[str, Any]]] = []
+        for ids, (description, title), picture in self.image_refs(node):
             entry: dict[str, Any] = {"part": self.part}
+            missing = False
             for rid in filter(None, ids):
                 rel = self.rels.get(rid)
                 if rel is not None and rel[2]:
@@ -1010,18 +1120,52 @@ class Reader:
                         self.media[rel[1]] = self.hash_part(rel[1])
                     entry["sha256"], entry["bytes"] = self.media[rel[1]]
                 else:
-                    self.warn(MISSING_IMAGE_NOTE)
+                    missing = True
                     entry.setdefault("sha256", None)
             if len(entry) == 1:  # no relationship ID at all
-                self.warn(MISSING_IMAGE_NOTE)
+                missing = True
                 entry["sha256"] = None
             # Only when present, so documents without alt text keep their companions.
             if description:
                 entry["alt"] = description
             if title:
                 entry["alt_title"] = title
-            self.images.append(entry)
-            self.warn(IMAGE_NOTE)
+            found.append((picture, entry))
+            if recording:
+                if missing:
+                    self.warn(MISSING_IMAGE_NOTE)
+                self.images.append(entry)
+                self.warn(IMAGE_NOTE)
+        return found
+
+    def picture_drawings(self, node: Element) -> list[Element] | None:
+        """The drawings of a w:drawing that holds only pictures, or of an mc:AlternateContent whose
+        chosen copy holds only such drawings (directly or in picture-only runs); None for anything else."""
+        if node.tag == w("drawing"):
+            drawings: list[Element] | None = [node]
+        else:
+            copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
+            drawings = None if copy is None else branch_drawings(copy)
+        return drawings if drawings and all(picture_drawing(drawing) for drawing in drawings) else None
+
+    def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
+        """The picture lines of a w:drawing that holds only pictures, or of an mc:AlternateContent
+        whose chosen copy holds only such drawings, joined by a space in document order; None for
+        anything else, which keeps its placeholder. ``images`` is what record_images returned for it.
+
+        A picture is shown by its first image, the a:blip, not the SVG copy Word stores beside it.
+        """
+        drawings = self.picture_drawings(node)
+        if drawings is None:
+            return None
+        first: dict[Element, dict[str, Any]] = {}
+        for picture, entry in images:
+            if picture is not None:
+                first.setdefault(picture, entry)
+        pictures = [picture for drawing in drawings for picture in drawing.iter(PICTURE)]
+        if any(picture not in first for picture in pictures):
+            return None  # a picture without an image reference: not one this can show
+        return " ".join(picture_line(first[picture]) for picture in pictures)
 
     def object_nodes(self, node: Element) -> Iterator[Element]:
         """Outermost equations, w:sym, charts, diagrams, OLE objects, alt chunks and VML WordArt in ``node``, in document order.
@@ -1464,7 +1608,7 @@ class Reader:
             if rid and not rel:
                 self.warn("Some hyperlink relationships are missing; destinations may be incomplete.")
             visible = "".join(self.inline(child) for child in node)
-            self.links.append({"text": normalize(plain(visible)), "target": target, "part": self.part})
+            self.record_link(target, visible)
             return visible
         if tag == w("fldChar"):
             kind = attr(node, "fldCharType")
@@ -1478,6 +1622,7 @@ class Reader:
             elif kind == "separate" and self.field_stack:
                 field = self.field_stack[-1]
                 field.code = False
+                field.result = len(self.story)
                 if (token := volatile_token("".join(field.instruction), field.locked)) is not None:
                     # The token stands for the result, which is hidden up to the field's end.
                     state = self.volatile(token)
@@ -1493,19 +1638,25 @@ class Reader:
                 self.record_field(node.text or "")
             return ""
         if tag == w("fldSimple"):
-            self.record_field(attr(node, "instr"))
+            instruction = attr(node, "instr")
+            self.record_field(instruction)
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
-            token = volatile_token(attr(node, "instr"), on_off(attr(node, "fldLock")))
+            token = volatile_token(instruction, on_off(attr(node, "fldLock")))
             if self.in_field_code() or token is not None:
                 shown = "" if token is None or self.in_field_code() else self.volatile(token)
                 volatile = int(token is not None)
                 self.hidden_simple += 1
                 self.volatile_simple += volatile
                 try:
-                    return shown + "".join(self.inline(child) for child in node)
+                    value = shown + "".join(self.inline(child) for child in node)
                 finally:
                     self.hidden_simple -= 1
                     self.volatile_simple -= volatile
+            else:
+                value = "".join(self.inline(child) for child in node)
+            if (link_target := hyperlink_target(instruction)) is not None:
+                self.record_link(link_target, value)
+            return value
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
         if tag in EQUATIONS:
@@ -1513,8 +1664,7 @@ class Reader:
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
             text = self.equation_text(node)
             return self.emit(MATH_START + text + MATH_END, text)
-        if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"}:
-            self.record_images(node)
+        images = self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} else []
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
         if tag == w("sym") and (char := symbol_text(node)) is not None:
@@ -1535,6 +1685,9 @@ class Reader:
         elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and anchoring
               and (rendered := self.anchor_objects(node)) and not self.unrendered_shape_parts(node, rendered)):
             return ""
+        if local in {"drawing", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
+            # Marked, like an equation, so sentence splitting never breaks a picture line.
+            return self.emit(MATH_START + pictures + MATH_END, pictures)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
@@ -1616,7 +1769,15 @@ class Reader:
 
     def close_field(self) -> None:
         field = self.field_stack.pop()
-        self.record_field("".join(field.instruction), field.form)
+        instruction = "".join(field.instruction)
+        self.record_field(instruction, field.form)
+        if (target := hyperlink_target(instruction)) is not None:
+            # The result as prose shows it: the story text since its separate; nothing when hidden.
+            shown = "" if field.result is None or field.hidden else "".join(self.story[field.result:])
+            self.record_link(target, shown)
+
+    def record_link(self, target: str, shown: str) -> None:
+        self.links.append({"text": normalize(plain(shown)), "target": target, "part": self.part})
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
@@ -1692,7 +1853,7 @@ class Reader:
         """One paragraph as Word's accepted view shows it.
 
         ``nodes`` is a w:p, or a chain of them whose marks but the last's are tracked
-        deletions (see joined_paragraph), with any markers between them. A chain reads as
+        deletions or drop caps (see joined_paragraph), with any markers between them. A chain reads as
         one paragraph: its text joined with nothing in between, as Word joins it, then the
         blocks each paragraph anchors, in order. The last paragraph keeps its mark, so its
         properties decide the heading or list rendering.
@@ -1858,7 +2019,7 @@ class Reader:
         index = 0
         while index < len(children):
             first, child = index, children[index]
-            # A paragraph whose mark is a tracked deletion runs on into the next one.
+            # A paragraph whose mark is a tracked deletion, or a drop cap, runs on into the next one.
             while (joined := joined_paragraph(children, index)) is not None:
                 index = joined
             index += 1
@@ -1897,7 +2058,7 @@ class Reader:
                 value = "\n\n".join(v for v in values if v)
             elif child.tag in {w("altChunk"), w("drawing"), w("pict"), w("object")}:
                 text, boxes = self.anchor(child)
-                value = "\n\n".join(part for part in (text, *boxes) if part)
+                value = "\n\n".join(part for part in (plain(text), *boxes) if part)
             else:
                 if child.tag in {w("ins"), w("moveTo")}:
                     self.review.append({"kind": child.tag.rsplit("}", 1)[-1], "author": attr(child, "author"),
@@ -2043,9 +2204,15 @@ class Reader:
                 for child in branch:
                     visit(child, math)
                 return
-            if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None \
-                    and len(copy) and all(self.recognised_drawing(child) for child in copy):
-                return  # the copy whose images and objects are recorded holds only recognised graphics
+            if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None:
+                if len(copy) and all(self.recognised_drawing(child) for child in copy):
+                    return  # the copy whose images and objects are recorded holds only recognised graphics
+                if (drawings := branch_drawings(copy)) is not None and all(picture_drawing(drawing) for drawing in drawings):
+                    for child in copy:
+                        if child.tag == w("r"):
+                            for prop in child.findall("w:rPr", NS):
+                                visit(prop, math)
+                    return  # a picture-only copy (including picture-only runs) shows its pictures in prose
             if self.recognised_drawing(node):
                 return  # inline() notes the picture, chart or diagram; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
@@ -2339,8 +2506,159 @@ class Reader:
         return Extraction(text.rstrip() + "\n", metadata)
 
 
+def ole_names(read: Callable[[int, int], bytes], size: int, names: set[str]) -> None:
+    """Add the stream names directly under an OLE compound file's root storage to ``names``.
+
+    ``read(offset, length)`` reads from the file, which is ``size`` bytes long. Reads at most
+    MAX_OLE_SECTORS sectors; raises ValueError (or struct.error) at the first
+    malformed or truncated structure or when the budget runs out, keeping the names
+    found so far, so a hostile file only stops the listing early.
+    """
+    header = read(0, 512)
+    if len(header) < 512:
+        raise ValueError("truncated header")
+    (major,) = struct.unpack_from("<H", header, 0x1A)
+    (shift,) = struct.unpack_from("<H", header, 0x1E)
+    if (major, shift) not in ((3, 9), (4, 12)):
+        raise ValueError("unknown sector size")
+    sector: int = 1 << int(shift)
+    per_sector = sector // 4
+    per_directory = sector // 128
+    (first_directory,) = struct.unpack_from("<I", header, 0x30)
+    (next_difat,) = struct.unpack_from("<I", header, 0x44)
+    difat = list(struct.unpack_from("<109I", header, 0x4C))  # where the FAT sectors are
+    fat: dict[int, bytes] = {}
+    budget = MAX_OLE_SECTORS
+
+    def load(number: int) -> bytes:
+        nonlocal budget
+        offset = (number + 1) * sector  # the header takes the first sector's place
+        if number >= OLE_END or budget == 0 or offset + sector > size:
+            raise ValueError("sector out of range")
+        budget -= 1
+        data = read(offset, sector)
+        if len(data) != sector:
+            raise ValueError("truncated sector")
+        return data
+
+    def following(number: int) -> int:
+        nonlocal next_difat
+        index, slot = divmod(number, per_sector)
+        while index >= len(difat):
+            entries = struct.unpack(f"<{per_sector}I", load(next_difat))
+            difat.extend(entries[:-1])
+            next_difat = entries[-1]
+        if index not in fat:
+            fat[index] = load(difat[index])
+        return int(struct.unpack_from("<I", fat[index], slot * 4)[0])
+
+    directory: list[bytes] = []
+    seen_sectors: set[int] = set()
+    next_directory: int | None = first_directory
+    last_sector = first_directory
+
+    def entry(number: int) -> bytes:
+        nonlocal next_directory, last_sector
+        sector_index, slot = divmod(number, per_directory)
+        if sector_index >= MAX_OLE_SECTORS:
+            raise ValueError("directory entry out of range")
+        while len(directory) <= sector_index:
+            current = following(last_sector) if next_directory is None else next_directory
+            next_directory = None
+            if current >= OLE_END or current in seen_sectors:
+                raise ValueError("directory chain ended")
+            seen_sectors.add(current)
+            directory.append(load(current))
+            last_sector = current
+        start = slot * 128
+        return directory[sector_index][start:start + 128]
+
+    root = entry(0)
+    if root[66] != 5:  # entry 0 is the root storage; its child is the root of its direct-children tree
+        raise ValueError("missing root storage")
+    (child,) = struct.unpack_from("<I", root, 76)
+    seen: set[int] = {0}
+    stack = [child] if child < OLE_END else []
+    while stack:
+        current = stack.pop()
+        if current >= OLE_END or current in seen:
+            continue
+        seen.add(current)
+        raw = entry(current)
+        length, kind = struct.unpack_from("<HB", raw, 64)
+        if kind not in (1, 2):  # storage or stream
+            continue
+        left, right = struct.unpack_from("<II", raw, 68)
+        if left < OLE_END:
+            stack.append(left)
+        if right < OLE_END:
+            stack.append(right)
+        if kind == 2 and 2 <= length <= 64 and length % 2 == 0:
+            names.add(raw[:length - 2].decode("utf-16-le", "replace"))
+
+
+def not_a_package(stream: BinaryIO, committed: bool) -> tuple[str | None, bytes]:
+    """Why ``stream`` is plainly not a DOCX package (or None if it may be one), and its first bytes.
+
+    ``committed`` says it is a Git blob rather than a file, which changes the advice
+    for a Git LFS pointer. Reads a bounded amount and leaves the stream at its start.
+    """
+    size = stream.seek(0, io.SEEK_END)
+    stream.seek(0)
+    start = stream.read(len(LFS_POINTER))
+    try:
+        if size == 0:
+            return "the file is empty; if it is still being saved, finish saving and retry", start
+        if start.startswith(LFS_POINTER):
+            if committed:
+                return ("it is a Git LFS pointer, not the document; Pilcrow reads committed documents without Git LFS, "
+                        "so documents stored in Git LFS can't be reviewed from history"), start
+            return 'it is a Git LFS pointer, not the document; run "git lfs pull" and retry', start
+        if not start.startswith(OLE_SIGNATURE):
+            return None, start
+        names: set[str] = set()
+
+        def read(offset: int, length: int) -> bytes:
+            stream.seek(offset)
+            return stream.read(length)
+
+        # A truncated or malformed directory stops the listing: name what was found, else the file in general.
+        with contextlib.suppress(ValueError, struct.error):
+            ole_names(read, size, names)
+        if "EncryptedPackage" in names:
+            return ("it is a password-protected (encrypted) Office file; Pilcrow can't read encrypted documents. "
+                    "Save a copy without a password and export that"), start
+        if "WordDocument" in names:
+            return ("it is a legacy Word 97-2003 .doc file with a .docx name; save it in Word Document (.docx) "
+                    "format"), start
+        return "it is an OLE compound file (such as a legacy Office file), not a DOCX package", start
+    finally:
+        stream.seek(0)
+
+
+def open_package(file: Path | BinaryIO) -> ZipFile:
+    """Open a DOCX package, naming what the input is instead when it is plainly not one.
+
+    A file is read as it is in the work tree; anything else is a committed Git blob.
+    """
+    if isinstance(file, Path):
+        with file.open("rb") as stream:
+            problem, start = not_a_package(stream, committed=False)
+    else:
+        problem, start = not_a_package(file, committed=True)
+    if problem is not None:
+        raise DocumentError(f"cannot read DOCX: {problem}")
+    try:
+        return ZipFile(file)
+    except BadZipFile as exc:
+        if start.startswith(b"PK"):  # a ZIP still being written, or damaged: say what zipfile found
+            raise
+        raise DocumentError("cannot read DOCX: not a ZIP-based DOCX package; finish saving, check permissions, "
+                            "and retry") from exc
+
+
 def read_package(file: Path | BinaryIO) -> Extraction:
-    with ZipFile(file) as package:
+    with open_package(file) as package:
         infos = package.infolist()
         if len(infos) > MAX_ENTRIES:
             raise DocumentError(f"package has {len(infos)} entries; the safety limit is {MAX_ENTRIES}")

@@ -323,6 +323,11 @@ def image_entry(data: str, part: str = "word/document.xml") -> dict[str, Any]:
     return {"part": part, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
+def short_hash(data: str) -> str:
+    """The hash a picture's prose line shows for media holding ``data``: ``[Image <hash>]`` (#132)."""
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:8]
+
+
 def form_field(command: str, data: str, display: str = "", *, name: str | None = "Field1", rsid: str = "") -> str:
     """A legacy form field as Word writes it: ``data`` is the type-specific part of its w:ffData.
 
@@ -1854,7 +1859,8 @@ class CLITests(unittest.TestCase):
         make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4", display="")}</w:p>')
         result = self.cli("review", old, new, code=1)
         self.assertIn("-Continued on next page", result.stdout)
-        self.assertNotIn("13", result.stdout)
+        # Skip the Review header line, whose temporary directory name can contain "13".
+        self.assertNotIn("13", result.stdout.split("\n", 1)[1])
 
     def test_changing_a_nested_field_code_is_stale_through_fields(self) -> None:
         source = self.root / "essay.docx"
@@ -2018,7 +2024,7 @@ class CLITests(unittest.TestCase):
         prose, meta = self.exported()
         return prose.decode("utf-8"), json.loads(meta), result.stderr
 
-    def test_image_swaps_are_stale_in_metadata_only_and_renames_are_not(self) -> None:
+    def test_image_swaps_change_their_picture_line_and_renames_do_not(self) -> None:
         body = paragraph("Caption above.") + anchored("Figure:", picture("rId5"))
 
         def write(name: str, data: str, rid: str = "rId5") -> None:
@@ -2029,7 +2035,7 @@ class CLITests(unittest.TestCase):
         self.cli("export", "essay.docx")
         before = self.exported()
         meta = json.loads(before[1])
-        self.assertEqual(before[0], b"Caption above.\n\nFigure:[Unsupported drawing]\n")
+        self.assertEqual(before[0].decode("utf-8"), f"Caption above.\n\nFigure:[Image {short_hash('first picture bytes')}]\n")
         self.assertEqual(meta["images"], [image_entry("first picture bytes")])
         self.assertIn(IMAGE_NOTE, meta["warnings"])
         self.assertFalse([wn for wn in meta["warnings"] if "Unrendered package part" in wn], meta["warnings"])
@@ -2038,7 +2044,8 @@ class CLITests(unittest.TestCase):
         self.cli("check", "essay.docx", code=1)
         self.cli("export", "essay.docx")
         after = self.exported()
-        self.assertEqual(after[0], before[0], "image swaps must not alter the prose")
+        # An image swap changes only its picture line's hash (#132).
+        self.assertEqual(after[0].decode("utf-8"), f"Caption above.\n\nFigure:[Image {short_hash('second picture bytes')}]\n")
         changed = json.loads(after[1])
         self.assertEqual(changed["images"], [image_entry("second picture bytes")])
         self.assertEqual({k: v for k, v in changed.items() if k != "images"},
@@ -2073,9 +2080,9 @@ class CLITests(unittest.TestCase):
             image_entry(media["choice"]), image_entry(media["note"], "word/footnotes.xml"),
             image_entry(media["logo"], "header"),
         ])
-        self.assertIn("[Text box]\n\nBoxed caption.\n\n[Unsupported drawing]\n\n[/Text box]", prose)
+        self.assertIn(f"[Text box]\n\nBoxed caption.\n\n[Image {short_hash(media['boxed'])}]\n\n[/Text box]", prose)
         self.assertIn("Legacy:[Unsupported pict]", prose)
-        self.assertIn("Wrapped:[Unsupported AlternateContent]", prose)
+        self.assertIn(f"Wrapped:[Image {short_hash(media['choice'])}]", prose)
         # Only the unread Fallback copy is still an unrendered part.
         unrendered = [wn for wn in meta["warnings"] if "Unrendered package part" in wn]
         self.assertEqual(unrendered, ["Unrendered package part: word/media/fallback.png; changes to its content are not compared."])
@@ -2094,7 +2101,8 @@ class CLITests(unittest.TestCase):
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
         # Prose still reads both copies, as before; only the mc:Choice image is recorded.
-        self.assertEqual(prose, b"Before.\n\nChoice:[Unsupported drawing]\n\nFallback:[Unsupported pict]\n")
+        self.assertEqual(prose.decode("utf-8"),
+                         f"Before.\n\nChoice:[Image {short_hash('choice bytes')}]\n\nFallback:[Unsupported pict]\n")
         self.assertEqual(json.loads(meta)["images"], [image_entry("choice bytes")])
         write("changed fallback bytes")
         self.cli("check", "essay.docx")
@@ -2112,7 +2120,7 @@ class CLITests(unittest.TestCase):
         ])
         self.assertIn(MISSING_IMAGE_NOTE, meta["warnings"])
         self.assertIn(MISSING_IMAGE_NOTE, stderr)
-        self.assertEqual(prose.count("[Unsupported drawing]"), 3)
+        self.assertEqual(prose, "Linked:[Image linked]\n\nNo relationship:[Image missing]\n\nNo part:[Image missing]\n")
         self.cli("check", "essay.docx")
 
     def test_corrupt_compressed_media_is_a_document_error(self) -> None:
@@ -2164,7 +2172,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(data["images"], [{**image_entry("picture bytes"), "alt": "A red cat"}])
         self.assertIn(IMAGE_ALT_NOTE, data["warnings"])
         self.assertNotIn(IMAGE_NOTE, data["warnings"])
-        self.assertEqual(prose, b"Figure:[Unsupported drawing]\n", "alt text is not rendered in prose")
+        self.assertEqual(prose.decode("utf-8"), f"Figure:[Image {short_hash('picture bytes')}: A red cat]\n")
         self.write_described(figure("A red cat"), "old.docx")
         for descr, line in (
             ("A blue dog", '~ image 1 (word/document.xml) alt text: "A red cat" → "A blue dog"'),
@@ -2176,12 +2184,12 @@ class CLITests(unittest.TestCase):
                 self.cli("check", "essay.docx", code=1)
                 report = self.review_report("old.docx", "essay.docx")
                 self.assertIn(f"Images:\n{line}\n", report)
-                self.assertIn("Prose: no changes", report)
+                self.assertIn(f"-Figure:[Image {short_hash('picture bytes')}: A red cat]\n", report)
         # Adding alt text to an image that had none is a change too.
         self.write_described(figure(None))
         self.cli("export", "essay.docx")
         after = self.exported()
-        self.assertEqual(after[0], prose)
+        self.assertEqual(after[0].decode("utf-8"), f"Figure:[Image {short_hash('picture bytes')}]\n")
         self.assertEqual(json.loads(after[1])["images"], [image_entry("picture bytes")])
         self.assertIn(IMAGE_NOTE, json.loads(after[1])["warnings"])
         self.write_described(figure(None), "old.docx")
@@ -2244,12 +2252,14 @@ class CLITests(unittest.TestCase):
                   relationships="".join(image_rel(f"rId{i}", f"media/image{i}.png") for i in (5, 6, 7)))
         self.cli("export", "essay.docx")
         prose, meta = self.exported()
+        # Re-pinned when pictures got prose lines (#132): the two DrawingML pictures moved, from
+        # [Unsupported drawing] to [Image <hash>], and their placeholder warning left the metadata.
         self.assertEqual(hashlib.sha256(prose).hexdigest(),
-                         "37997d7537bbac3bd80770076952b402b2538528a7fd7efef5d99ea6f9ff8959", prose)
+                         "34b9049304f6ee8ecf4b73233377c2b6c5f7ee8d615a76f82c9e5fd1c67dd609", prose)
         # Re-pinned when recognised drawings stopped warning about their wrapper markup (#77):
         # only the generic drawing, inline, graphic and picture warnings left the metadata.
         self.assertEqual(hashlib.sha256(meta).hexdigest(),
-                         "ee21cdec9947fbdfc967e3aaab2841ee715d878de82c5342e84efa2905bc684e", meta)
+                         "d4309e5bd7c83285a041a20eafc299963ce021fbe5226b9ef0f209709be2ffdb", meta)
         self.assertNotIn("objects", json.loads(meta))
 
     def test_wordart_text_edits_make_check_stale_and_review_names_them(self) -> None:
@@ -3266,15 +3276,18 @@ class EquationTextTests(unittest.TestCase):
             # replaced the two sym warnings; nothing else moved.
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
-            ".prose.md": "4f666f0fc764a954e3536f8ac370892cd2d47b62938cbb49dc8a14db7b43dd0b",
-            ".meta.json": "4cbbbf208d6f5ebb40c8bf0ec24b4b41ca32da2d92de5c4b4f85fe4ac6b182f8",
+            # Re-pinned when pictures got prose lines (#132): only the figure's line moved, and
+            # its placeholder warning left the metadata.
+            ".prose.md": "c1ee888fc144e8ac21aba837d28abf3155a6678239b383fbf117aed793e84599",
+            ".meta.json": "7d86b6b2744264288892c31bb60ebd24c3aadd957b748b2d2f193e922ef97c1f",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
-            ".prose.md": "e95a902b11973a0f85d78a717bdbffd723c45a6564c14548ec3c108e64892e21",
-            ".meta.json": "4ad4108eec45d275b44adfd9b210041ba693b569195af34dbc6bf7a1bdfb15ca",
+            # Re-pinned when pictures got prose lines (#132), as above.
+            ".prose.md": "4209dba25e3d0fd7569be917fb3adf48ecf7256c7fa639a37edbdb6073cc62cc",
+            ".meta.json": "a3599dbe38c4967eccdcfeec50b1f2ef45824be4844732a79e09a0a80a31b655",
         })
 
 
@@ -3747,8 +3760,10 @@ class DiagramTextTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             # Metadata re-pinned when charts got a canonical hash and recognised drawings stopped
-            # warning about their wrapper markup (#77); the prose did not move.
-            ".prose.md": "c8140aed0d7bee651fabc1c6db5c6eb41251637293e7c53ea5b78126886e4c55",
+            # warning about their wrapper markup (#77); the prose did not move. Prose re-pinned when
+            # pictures got prose lines (#132): only the figure's line moved; the grouped picture
+            # keeps its placeholder, so the metadata did not move.
+            ".prose.md": "7e61c881f83587d7641c7bcd35d3932e412fe69d6436b23aa2af0dd089741dbc",
             ".meta.json": "6d3bf1992632c68f4da73fbb946dee6e112f53503cf71b68d51e324bd7e8a30f",
         })
 
@@ -4119,7 +4134,7 @@ class RecognisedConstructTests(unittest.TestCase):
             "picture": (PIC, f'<pic:pic xmlns:pic="{PIC}"><pic:nvPicPr><pic:cNvPr id="0" name="cat.png"/><pic:cNvPicPr/>'
                              '</pic:nvPicPr><pic:blipFill><a:blip r:embed="img"/><a:stretch><a:fillRect/></a:stretch>'
                              '</pic:blipFill><pic:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>',
-                        [IMAGE_NOTE, UNSUPPORTED_DRAWING]),
+                        [IMAGE_NOTE]),
             "chart": (C, f'<c:chart xmlns:c="{C}" r:id="chart"/>', [CHART_NOTE]),
             "unlabelled chart": (C, f'<c:chart xmlns:c="{C}" r:id="bare"/>', [UNSUPPORTED_DRAWING]),
             "diagram": (DGM, f'<dgm:relIds xmlns:dgm="{DGM}" r:dm="dgmData" r:lo="lo" r:qs="qs" r:cs="cs"/>', [DIAGRAM_NOTE]),
@@ -4135,6 +4150,8 @@ class RecognisedConstructTests(unittest.TestCase):
                     self.assertEqual(generic_warnings(meta), [])
                     for note in notes:
                         self.assertIn(note, meta["warnings"])
+                    if name == "picture":  # shown as a picture line (#132)
+                        self.assertNotIn(UNSUPPORTED_DRAWING, meta["warnings"])
                     self.assertEqual(len(meta["images"]) + len(meta.get("objects", [])), 1)
 
     def test_a_compatibility_copy_holding_only_a_recognised_drawing_does_not_warn(self) -> None:
@@ -5170,10 +5187,163 @@ class VolatileFieldTests(unittest.TestCase):
                 + "</w:ins>" + deleted(" old", "Ben") + "</w:p>")
         make_docx(self.path, body, extra={"word/comments.xml": comments_part({"1": "Check."})},
                   relationships=COMMENTS_REL)
+        # The .meta.json pin moved once in #120, which records the HYPERLINK field in hyperlinks
+        # metadata; without that entry the metadata is still byte-identical to the earlier pin.
         self.assertEqual(extract_outputs(self.path), {
             ".prose.md": "54a90da6834f165dab50cd3e24738ec564878dd9a411347f453f2f047ebfb109",
-            ".meta.json": "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2",
+            ".meta.json": "b149da361f0dc083d50e88d52747d4fbce7a9dcca6d13f251fec8520ff3235b3",
         })
+        from pilcrow.extract import extract
+
+        metadata = extract(self.path).metadata
+        self.assertEqual(metadata["hyperlinks"], [{"text": "site", "target": "https://example.invalid",
+                                                   "part": "word/document.xml"}])
+        before = json.dumps({**metadata, "hyperlinks": []}, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        self.assertEqual(hashlib.sha256(before.encode("utf-8")).hexdigest(),
+                         "099f0677bb1155968eaf091e640d1a80e572ac8a3624d72063fe5f0ec5f844b2")
+
+
+class HyperlinkFieldTests(unittest.TestCase):
+    """HYPERLINK fields are recorded in hyperlinks metadata like a w:hyperlink (#120): their
+    result as prose shows it and their destination from the instruction."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-hyperlink-fields-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, *, extra: dict[str, str] | None = None, relationships: str = "") -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, extra=extra, relationships=relationships)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    @staticmethod
+    def link(text: str, target: str, part: str = "word/document.xml") -> dict[str, str]:
+        return {"text": text, "target": target, "part": part}
+
+    @staticmethod
+    def simple(instruction: str, result: str) -> str:
+        instr = escape(instruction, {'"': "&quot;"})
+        return f'<w:fldSimple w:instr="{instr}">{run(result)}</w:fldSimple>'
+
+    def test_targets_from_instructions(self) -> None:
+        from pilcrow.extract import hyperlink_target
+
+        cases = {
+            ' HYPERLINK "https://example.invalid/a" ': "https://example.invalid/a",
+            " HYPERLINK https://example.invalid/a ": "https://example.invalid/a",
+            ' HYPERLINK "C:\\\\Docs\\\\a \\"draft\\".docx" ': 'C:\\Docs\\a "draft".docx',
+            ' HYPERLINK \\l "_Toc1" ': "#_Toc1",
+            ' HYPERLINK "https://example.invalid/b" \\l "top" ': "https://example.invalid/b#top",
+            ' HYPERLINK "https://example.invalid/b" \\L "top" ': "https://example.invalid/b#top",
+            ' HYPERLINK \\l "top" "https://example.invalid/b" ': "https://example.invalid/b#top",
+            ' HYPERLINK "https://example.invalid/c" \\o "A tip" \\t "_blank" ': "https://example.invalid/c",
+            ' HYPERLINK \\o "tip" \\m \\n \\h "https://example.invalid/d" \\* MERGEFORMAT ': "https://example.invalid/d",
+            " HYPERLINK ": "",
+            " HYPERLINK \\o \"tip\" ": "",
+            ' hyperlink "https://example.invalid/e" ': "https://example.invalid/e",
+            ' HyperLink "https://example.invalid/f" \\l "x" ': "https://example.invalid/f#x",
+            ' HYPERLINK "https://example.invalid/g" "second" ': "https://example.invalid/g",
+            ' HYPERLINK "https://example.invalid/unterminated': "https://example.invalid/unterminated",
+        }
+        for instruction, target in cases.items():
+            with self.subTest(instruction=instruction):
+                self.assertEqual(hyperlink_target(instruction), target)
+        for other in (" REF _Ref1 \\h ", " HYPERLINKS x ", ' INCLUDETEXT "a.docx" ', ""):
+            with self.subTest(instruction=other):
+                self.assertIsNone(hyperlink_target(other))
+
+    def test_complex_and_simple_fields_are_links(self) -> None:
+        field = complex_field(code(' HYPERLINK "https://example.invalid/a" '), run("our site"))
+        simple = self.simple(' hyperlink "https://example.invalid/docs" \\o "Docs" ', "the docs")
+        body = f'<w:p>{run("Visit ")}{field}{run(" or ")}{simple}</w:p>'
+        prose, meta = self.extract(body)
+        self.assertEqual(prose, "Visit our site or the docs\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("our site", "https://example.invalid/a"),
+                                              self.link("the docs", "https://example.invalid/docs")])
+        # Field metadata is what it was before #120.
+        self.assertEqual(meta["fields"], [field_entry('HYPERLINK "https://example.invalid/a"'),
+                                          field_entry('hyperlink "https://example.invalid/docs" \\o "Docs"')])
+
+    def test_an_instruction_split_across_runs(self) -> None:
+        parts = code(" HYPER") + code('LINK "https://exa') + code('mple.invalid/a" \\') + code('l "to') + code('p" ')
+        result = run("our ") + "<w:r><w:br/></w:r>" + run("  site")
+        _, meta = self.extract(f"<w:p>{complex_field(parts, result)}</w:p>")
+        self.assertEqual(meta["hyperlinks"], [self.link("our site", "https://example.invalid/a#top")])
+
+    def test_a_field_without_a_result_or_arguments(self) -> None:
+        no_result = field_char("begin") + code(" HYPERLINK https://example.invalid/a ") + field_char("end")
+        _, meta = self.extract(f'<w:p>{no_result}{complex_field(code(" HYPERLINK "), run("nowhere"))}</w:p>')
+        self.assertEqual(meta["hyperlinks"], [self.link("", "https://example.invalid/a"), self.link("nowhere", "")])
+
+    def test_a_link_nested_in_another_fields_code_is_recorded_without_text(self) -> None:
+        nested = complex_field(code(" HYPERLINK https://example.invalid/hidden "), run("hidden"))
+        simple = self.simple(" HYPERLINK https://example.invalid/also ", "also hidden")
+        outer = complex_field(code(" IF 1 = 1 ") + nested + simple + code(' "" '), run("shown"))
+        prose, meta = self.extract(f"<w:p>{outer}</w:p>")
+        self.assertEqual(prose, "shown\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("", "https://example.invalid/hidden"),
+                                              self.link("", "https://example.invalid/also")])
+
+    def test_a_link_in_another_fields_result_shows_its_text(self) -> None:
+        # A TOC entry as Word writes it: a HYPERLINK to the heading, holding a PAGEREF.
+        entry = complex_field(code(' HYPERLINK \\l "_Toc1" '),
+                              run("Introduction ") + complex_field(code(" PAGEREF _Toc1 \\h "), run("3")))
+        toc = complex_field(code(' TOC \\o "1-3" \\h '), entry)
+        prose, meta = self.extract(f"<w:p>{toc}</w:p>")
+        self.assertEqual(prose, "Introduction [PAGEREF]\n")
+        self.assertEqual(meta["hyperlinks"], [self.link("Introduction [PAGEREF]", "#_Toc1")])
+
+    def test_links_follow_document_order_where_each_ends(self) -> None:
+        field = complex_field(code(" HYPERLINK https://example.invalid/field "), run("field"))
+        body = (f'<w:p><w:hyperlink w:anchor="first">{run("first")}</w:hyperlink>{field}'
+                f'<w:hyperlink w:anchor="outer">{run("outer ")}{self.simple(" HYPERLINK https://example.invalid/inner ", "inner")}'
+                f'</w:hyperlink></w:p><w:p>{run("Spans ")}{field_char("begin")}{code(" HYPERLINK #across ")}'
+                f'{field_char("separate")}{run("two")}</w:p><w:p><w:hyperlink w:anchor="middle">{run("middle")}</w:hyperlink>'
+                f'{run(" paragraphs")}{field_char("end")}</w:p>')
+        _, meta = self.extract(body)
+        self.assertEqual(meta["hyperlinks"], [
+            self.link("first", "#first"), self.link("field", "https://example.invalid/field"),
+            self.link("inner", "https://example.invalid/inner"), self.link("outer inner", "#outer"),
+            self.link("middle", "#middle"), self.link("two middle paragraphs", "#across"),
+        ])
+
+    def test_links_in_other_stories_record_the_part_a_hyperlink_does(self) -> None:
+        def links(name: str) -> str:
+            field = complex_field(code(f" HYPERLINK \\l {name} "), run(name + " field"))
+            return f'<w:p><w:hyperlink w:anchor="{name}">{run(name)}</w:hyperlink>{field}</w:p>'
+
+        extra = {
+            "word/header1.xml": f'<w:hdr xmlns:w="{W}">{links("header")}</w:hdr>',
+            "word/footnotes.xml": f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{links("note")}</w:footnote></w:footnotes>',
+        }
+        relationships = (f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>'
+                         f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>')
+        body = (anchored("Boxed:", modern_text_box(links("box")))
+                + '<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        _, meta = self.extract(body, extra=extra, relationships=relationships)
+        by_name: dict[str, list[dict[str, str]]] = {}
+        for entry in meta["hyperlinks"]:
+            by_name.setdefault(entry["target"], []).append(entry)
+        self.assertEqual(sorted(by_name), ["#box", "#header", "#note"])
+        for name, entries in by_name.items():
+            with self.subTest(story=name):
+                hyperlink, field = entries
+                self.assertEqual(hyperlink["text"], name[1:])
+                self.assertEqual(field, {**hyperlink, "text": name[1:] + " field"})
+        self.assertEqual(by_name["#note"][0]["part"], "word/footnotes.xml")
+        self.assertEqual(by_name["#header"][0]["part"], "header")
+
+    def test_a_field_link_and_a_hyperlink_with_the_same_label_and_target_read_the_same(self) -> None:
+        field = complex_field(code(' HYPERLINK "https://example.invalid/a" '), run("site"))
+        _, as_field = self.extract(f"<w:p>{field}</w:p>")
+        _, as_hyperlink = self.extract(
+            f'<w:p><w:hyperlink r:id="link">{run("site")}</w:hyperlink></w:p>',
+            relationships=rel("link", "hyperlink", "https://example.invalid/a", external=True))
+        self.assertEqual(as_field["hyperlinks"], as_hyperlink["hyperlinks"])
 
 
 class SeqFieldTests(unittest.TestCase):

@@ -1,4 +1,8 @@
-"""Deliberately small English-oriented sentence segmentation, not an NLP model."""
+"""Deliberately small sentence segmentation, not an NLP model.
+
+English-oriented, plus Chinese and Japanese terminators, `…`, French guillemets, and the
+full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text.
+"""
 
 import re
 
@@ -15,11 +19,31 @@ NUMBER_ABBREVIATIONS = frozenset(
 # from a LISTNUM or AUTONUM field, shown in place of its digits, so "Ch. [SEQ]", "Ch. [STYLEREF]"
 # and "Art. [LISTNUM]" stay one sentence like "Ch. 3".
 NUMBER_TOKENS = ("[SEQ]", "[STYLEREF]", "[LISTNUM]", "[AUTONUM]", "[AUTONUMLGL]", "[AUTONUMOUT]")
-# Split only after terminal punctuation followed by whitespace. Keep closing quotes
-# and reference brackets with the sentence. Decimal points have no following space.
-BOUNDARY = re.compile(r'''[.!?]+[”’"')\]]*\s+''')
-# One character of the token a full stop ends; a boundary ends in whitespace, so a
-# token never reaches back past the previous boundary.
+# A French closing guillemet: one not attached to the word after it, so a German-style
+# opening "»Komm" is left alone. It closes the sentence before it even after a space.
+CLOSING_GUILLEMET = r"[»›](?!\w)"
+# Terminators that end a sentence only where whitespace follows, like ".": the danda "।" and
+# double danda "॥" of Devanagari, Bengali and other Indic scripts, the Arabic question mark "؟",
+# the Urdu full stop "۔", the Armenian full stop "։", the Ethiopic full stop "።" and question
+# mark "፧", the Myanmar section mark "။" and the Khmer khan "។". The Greek question mark (";"
+# after NFC) and the Tibetan shad, which also separates phrases, are left out.
+LATIN_STOPS = ".!?…\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
+# A full-width terminator; a full-width full stop between digits is a decimal point ("３．５").
+FULL_WIDTH_STOP = r"(?:[。！？]|(?!(?<=\d)．\d)．)"
+ANY_STOP = rf"(?:[{LATIN_STOPS}。！？]|(?!(?<=\d)．\d)．)"
+FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
+# Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
+# reference brackets and closing guillemets with the sentence. Decimal points have no following space.
+# Chinese and Japanese terminators need no whitespace after them; when closers follow, the
+# sentence ends after the closers, and only where whitespace follows them. A run that mixes
+# the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
+# starts only at the first terminator of a run, so a long run is scanned once, not once per character.
+BOUNDARY = re.compile(
+    rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf"|(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]*{FULL_WIDTH_STOP}{ANY_STOP}*"
+    rf"(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP})\s*)")
+# One character of the token a full stop ends; a boundary ends in whitespace or a
+# full-width terminator or closer, so a token never reaches back past the previous boundary.
 TOKEN_CHAR = re.compile(r"[\w.]")
 INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
 # A paragraph number typed at the start of a line, with the whitespace after its full stop:
@@ -50,6 +74,24 @@ def abbreviation_candidate(line: str, stop: int) -> str:
     return line[first:stop]
 
 
+def latin_continues(line: str, stop: int, end: int) -> bool:
+    """Whether the sentence goes on past a run of ``LATIN_STOPS`` at ``stop``, whose boundary ends at ``end``.
+
+    A Latin boundary ends in whitespace, so ``end`` is the next word's first character.
+    """
+    following = line[end:end + 1]
+    # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
+    if following.islower():
+        return True
+    token = abbreviation_candidate(line, stop)
+    if not token:
+        return False
+    lower = token.lower()
+    return bool(lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
+                or (lower in NUMBER_ABBREVIATIONS
+                    and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
+
+
 def sentences(text: str) -> list[str]:
     """Keep explicit Word line breaks; normalize other whitespace after joining runs."""
     result = []
@@ -63,18 +105,9 @@ def sentences(text: str) -> list[str]:
             # "12. The Customer shall pay." keeps its typed number on the line with its text.
             if label and end == label.end():
                 continue
-            # A boundary ends in whitespace, so ``end`` is the next word's first character.
-            following = line[end:end + 1]
-            # A sentence rarely starts lowercase: "Ph.D. in", "Acme Inc. was", "Max. load".
-            if following.islower():
+            # Chinese and Japanese terminators never end an abbreviation, so they always split.
+            if match["latin"] and latin_continues(line, match.start(), end):
                 continue
-            token = abbreviation_candidate(line, match.start())
-            if token:
-                lower = token.lower()
-                if (lower in ABBREVIATIONS or INITIALISM.fullmatch(token)
-                        or (lower in NUMBER_ABBREVIATIONS
-                            and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end)))):
-                    continue
             result.append(line[start: end].strip())
             start = end
         if line[start:]:

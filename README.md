@@ -84,7 +84,8 @@ no documents proves nothing. Commit the DOCX and its two companions under
 
 **3. Review the next edit.** Save your edit in Word, export again, and read the
 `.prose.md` diff in GitHub Desktop's **Changes** view or with Git (`--word-diff`
-marks the changed words in each line):
+marks the changed words in each line; Git treats a run of Chinese or Japanese
+text as one word, so use `--word-diff-regex=.` to mark it character by character):
 
 ```sh
 pilcrow export "report.docx" --root .
@@ -209,7 +210,9 @@ save timestamps, and other ignored Word metadata. It does not use a DOCX-byte ha
 
 Errors identify the file; remaining selected documents are processed after a
 per-document error. Retry after Word has finished saving if a file is temporarily
-unreadable or changes during extraction. A fresh result means **no supported
+unreadable or changes during extraction. Documents stored in Git LFS must be
+pulled (`git lfs pull`) before `export` or `check`, and `review --rev` cannot read
+them, because it reads committed blobs without Git LFS. A fresh result means **no supported
 prose/review changes detected**, never that the complete document is identical.
 Warnings appear on stderr and in metadata even for fresh results. Known coverage
 limitations do not themselves cause a nonzero exit.
@@ -409,7 +412,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, images and their alt text, WordArt text, dropdown
+comments, list formats, VML images, WordArt text, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -548,10 +551,18 @@ A replaced sentence that pairs up with its new version is printed once, after
  Payment is due on receipt.
 ```
 
+A word is a run of letters, digits and `_`; each other character, such as
+punctuation, is its own word. Chinese and Japanese put no spaces between words,
+so each Han character, hiragana and katakana is its own word, and a
+one-character edit marks one character: `~ 真ん中の文は[-短-]{+長+}いです。`.
+Latin words and numbers inside such text stay whole, and Korean words, which are
+separated by spaces, stay whole too.
+
 Sentences pair one-to-one, in order, only inside one block of replaced lines
 with as many new lines as old ones, and only when, for every pair, at least half
 of the two sentences' words and punctuation match. Otherwise, and whenever a
-sentence has more than 200 words or already contains `[-`, `-]`, `{+` or `+}`,
+sentence has more than 200 words (for Chinese and Japanese, about 200
+characters) or already contains `[-`, `-]`, `{+` or `+}`,
 the whole old and new lines are shown as `-` and `+`, exactly as without the
 flag. With the flag, lines that start with a typed paragraph number (`12.`,
 `2.3.`, `IV.`) are lined up as if their numbers matched, so inserting a clause
@@ -636,6 +647,8 @@ Word does not show are not compared. Tracked
 insertions/move destinations are included and deletions/move sources omitted.
 A tracked paragraph join (a deleted paragraph mark) reads as one paragraph, as Word
 shows it once accepted, with the last paragraph's heading or list rendering.
+A drop cap (Word's frame holding a paragraph's dropped first letter or word) reads
+as part of its paragraph, so `O` + `nce upon a time` reads `Once upon a time`.
 List bullet/number formats are recorded in metadata, so changing them makes
 companions stale. In prose a numbered list item reads `1. ` and any other list item
 `- `, so a numbered list next to a bulleted one reads as two lists and a bullet ↔
@@ -647,14 +660,19 @@ the guide in parentheses, `漢字(かんじ)`, so editing only the guide makes
 companions stale; its alignment and size are not compared.
 Complex tracked structure/layout is limited and reported. Text box text is shown
 between `[Text box]` and `[/Text box]` markers after its anchoring paragraph; the
-box's position, wrapping, and shape formatting are not compared. Images and
-embedded objects are not rendered; images are recorded in
-metadata by content hash, so swapping, adding, removing, or reordering one makes
-companions stale (size, position, and cropping are not compared). An image's alt
-text (its description, and its title when it has one) is recorded with it, so
-editing, adding, or removing alt text makes companions stale too; screen readers
-read it, but it is not shown in the prose. Legacy VML WordArt is not rendered
-either; its text is recorded in metadata, so editing it makes companions stale.
+box's position, wrapping, and shape formatting are not compared. A picture
+shows in prose where it sits as `[Image 3fa2c1d0: Sales by region.]`: the first 8
+hex digits of its media part's SHA-256, then its alt text (its description, else
+its title), or just `[Image 3fa2c1d0]` without alt text; a linked picture reads
+`[Image linked: …]` and one whose media part is missing `[Image missing: …]`. So
+swapping a picture or editing its alt text changes one prose line, and `review
+--word-diff` marks just the hash or the changed words. Pixels, size, position, and
+cropping are not compared, and pictures in VML (`[Unsupported pict]`), groups,
+canvases, and shapes keep their placeholder. Every image is also recorded in
+metadata by content hash, with its alt text, so swapping, adding, removing, or
+reordering one, or editing its alt text, makes companions stale. Embedded objects
+are not rendered. Legacy VML WordArt is not rendered either; its text is recorded
+in metadata, so editing it makes companions stale.
 Equations are shown in prose as linear text, for example `[Math: E=mc^2]` or
 `[Math: ∑_(i=1)^n x_i]` (the notation is in
 [Equations as linear text](docs/limitations.md#equations-as-linear-text)), so an edit
@@ -914,6 +932,13 @@ change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
 commit the refreshed companions. Documents without tracked paragraph-mark changes
 are unaffected.
 
+Upgrading from a version that showed a drop cap as a paragraph of its own:
+documents with a drop cap (`w:dropCap` of `drop` or `margin`) report stale
+companions once, because their prose now joins the dropped letter or word to the
+rest of its paragraph (`Once upon a time`, not `O` and `nce upon a time`), in
+comment anchors too. Run `pilcrow export` and commit the refreshed companions.
+Documents without a drop cap are unaffected.
+
 Upgrading from a version that showed the saved results of page-number, date,
 time and document-statistics fields: documents containing one (`PAGE`,
 `NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …) report stale companions
@@ -960,6 +985,41 @@ each item of a numbered list level with `1.` (continuation lines indented under
 its text). Run `pilcrow export` and commit the refreshed companions. Metadata is
 unchanged, and documents with only bulleted lists, or without lists, are
 unaffected.
+
+Upgrading from a version that recorded `HYPERLINK` fields only as field
+fingerprints: documents with a `HYPERLINK` field (Insert ▸ Field, pasted links,
+mail-merge templates, converted documents, and the entries of a table of contents
+with links) report stale companions once, because their metadata now lists each
+one under `hyperlinks` with its label and destination, as for other links, so
+`pilcrow review` shows where a changed field link now points. Run
+`pilcrow export` and commit the refreshed companions. Prose and field metadata
+are unchanged, and documents without `HYPERLINK` fields are unaffected.
+
+Upgrading from a version that kept Chinese and Japanese paragraphs on one line:
+documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale companions
+once, because Chinese and Japanese sentences, sentences ending in `…`, and French
+quotations ending in `»` now get their own lines (see
+[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
+Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
+and other documents are unaffected.
+
+Upgrading from a version that kept Hindi, Bengali, Arabic, Urdu, Armenian,
+Amharic, Burmese and Khmer paragraphs on one line: documents containing `।`, `॥`,
+`؟`, `۔`, `։`, `።`, `፧`, `။`, or `។` report stale companions once, because a
+sentence ending in one of these terminators before whitespace now gets its own
+line, so a one-word edit shows one changed sentence (see
+[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
+Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
+and other documents are unaffected.
+
+Upgrading from a version that showed every picture as `[Unsupported drawing]`:
+documents containing a DrawingML picture report stale companions once, because
+their prose now shows each picture as `[Image <hash>: <alt text>]` and the
+`Unsupported drawing` warning is gone for drawings that hold only pictures. Run
+`pilcrow export` and commit the refreshed companions. Image metadata is
+unchanged, and documents without pictures, or with only VML pictures, grouped
+pictures, or pictures in a canvas, are unaffected.
+
 Run the generated-fixture suite:
 
 ```sh
