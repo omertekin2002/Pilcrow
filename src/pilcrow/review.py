@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import itertools
 import json
 import re
 import unicodedata
@@ -514,10 +515,16 @@ def span(start: int, stop: int) -> str:
     return f"{start if length == 0 else start + 1},{length}"
 
 
-def unified_diff(old: list[str], new: list[str]) -> list[str]:
-    """``difflib.unified_diff(old, new, "OLD", "NEW", n=3, lineterm="")``, aligned by ``ProseLines``."""
+def alignment(old: list[str], new: list[str], marks: bool = False) -> ProseLines:
+    """The prose diff's alignment of two runs of lines: ``NumberedLines`` with ``marks``, else ``ProseLines``."""
+    return NumberedLines(old, new) if marks else ProseLines(old, new)
+
+
+def unified_diff(old: list[str], new: list[str], matcher: ProseLines | None = None) -> list[str]:
+    """``difflib.unified_diff(old, new, "OLD", "NEW", n=3, lineterm="")``, aligned by ``ProseLines``
+    (or by ``matcher``, an alignment of the same lines)."""
     lines: list[str] = []
-    for group in ProseLines(old, new).get_grouped_opcodes(3):
+    for group in (matcher or ProseLines(old, new)).get_grouped_opcodes(3):
         if not lines:
             lines = ["--- OLD", "+++ NEW"]
         first, last = group[0], group[-1]
@@ -531,13 +538,14 @@ def unified_diff(old: list[str], new: list[str]) -> list[str]:
     return lines
 
 
-def word_diff(old: list[str], new: list[str]) -> list[str]:
+def word_diff(old: list[str], new: list[str], matcher: ProseLines | None = None) -> list[str]:
     """The unified diff of ``unified_diff``, with each pairable replaced block as marked lines.
 
-    Lines are aligned by ``NumberedLines``, so a renumbered clause is one marked line.
+    Lines are aligned by ``NumberedLines`` (or by ``matcher``, an alignment of the same lines),
+    so a renumbered clause is one marked line.
     """
     lines = ["--- OLD", "+++ NEW"]
-    for group in NumberedLines(old, new).get_grouped_opcodes(3):
+    for group in (matcher or NumberedLines(old, new)).get_grouped_opcodes(3):
         first, last = group[0], group[-1]
         lines.append(f"@@ -{span(first[1], last[2])} +{span(first[3], last[4])} @@")
         for tag, i1, i2, j1, j2 in group:
@@ -553,17 +561,18 @@ def word_diff(old: list[str], new: list[str]) -> list[str]:
     return lines
 
 
-def prose_diff(old: str, new: str, marks: bool = False) -> list[str]:
+def prose_diff(old: str, new: str, marks: bool = False, matcher: ProseLines | None = None) -> list[str]:
     """The unified prose diff, cut at MAX_DIFF_LINES with a note; empty when the prose is unchanged.
 
     With ``marks``, replaced lines that pair up are shown once, with word marks (see ``paired``).
+    ``matcher``, if given, is ``alignment(old.splitlines(), new.splitlines(), marks)``, already made.
     """
     if old == new:
         return []
     if marks:
-        diff = word_diff(old.splitlines(), new.splitlines())
+        diff = word_diff(old.splitlines(), new.splitlines(), matcher)
     else:
-        diff = unified_diff(old.splitlines(), new.splitlines())
+        diff = unified_diff(old.splitlines(), new.splitlines(), matcher)
     lines = diff[:MAX_DIFF_LINES]
     if len(diff) > MAX_DIFF_LINES:
         lines.append(f"… {len(diff) - MAX_DIFF_LINES} more diff lines omitted")
@@ -575,17 +584,17 @@ def may_hide(prose: str) -> bool:
     return INVISIBLE_CHAR.search(prose) is not None or not unicodedata.is_normalized("NFC", prose)
 
 
-def invisible_lines(old: str, new: str, marks: bool = False) -> list[str]:
+def invisible_lines(old: str, new: str, marks: bool = False, matcher: ProseLines | None = None) -> list[str]:
     """One "~ line N: …" per changed prose line that differs from its old line only invisibly.
 
     Lines pair as in ``prose_diff``: by position inside a replaced block with as many new
-    lines as old ones, on the alignment ``marks`` selects. N is the new line's number. Cut
-    at MAX_DIFF_LINES with a note.
+    lines as old ones, on the alignment ``marks`` selects (``matcher``, if already made).
+    N is the new line's number. Cut at MAX_DIFF_LINES with a note.
     """
     if old == new or not (may_hide(old) or may_hide(new)):
         return []
     a, b = old.splitlines(), new.splitlines()
-    matcher = NumberedLines(a, b) if marks else ProseLines(a, b)
+    matcher = matcher or alignment(a, b, marks)
     lines = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag != "replace" or i2 - i1 != j2 - j1:
@@ -598,6 +607,120 @@ def invisible_lines(old: str, new: str, marks: bool = False) -> list[str]:
     if len(lines) > MAX_DIFF_LINES:
         shown.append(f"… {len(lines) - MAX_DIFF_LINES} more invisible changes omitted")
     return shown
+
+
+# Moved prose
+
+# A line that only opens or closes a block (a table, row, cell, text box, note, chart, diagram,
+# header or footer), a bare field, or the placeholder of an empty block: it says nothing about
+# which text moved, so it is never an anchor.
+STRUCTURAL_LINE = re.compile(r"\[/?[A-Za-z][A-Za-z -]*\]|\[Cell [^\]]*\]|\(empty\)")
+MOVED = "Moved prose"
+
+
+def moves(a: Sequence[str], b: Sequence[str], opcodes: Iterable[Opcode]) -> list[tuple[int, int, int, int]]:
+    """The old lines i1:i2 and new lines j1:j2 of each block of prose the alignment shows as
+    removed in one place and added in another, in old order.
+
+    An anchor is a removed line equal to an added line of another changed block, non-blank,
+    not a STRUCTURAL_LINE, and occurring exactly once in ``a`` and once in ``b``. Anchors that
+    follow each other on both sides, with only removed (or added) lines between them, form a
+    block; a block counts only with at least 2 anchors that make up at least half of its
+    non-blank lines on each side. Anything less is left as removed and added lines.
+
+    A counted block then takes in the removed and added lines just before and after it, a pair
+    at a time, while each pair is equal or pairs up as one edited line (see ``pairable``), so a
+    renamed heading or an edited last sentence belongs to the block it moved with. Blank and
+    STRUCTURAL_LINE pairs are taken only on the way to such a line.
+    """
+    removed: dict[int, int] = {}  # old line -> its opcode
+    added: dict[int, int] = {}  # new line -> its opcode
+    for n, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag != "equal":
+            removed.update(dict.fromkeys(range(i1, i2), n))
+            added.update(dict.fromkeys(range(j1, j2), n))
+    count_a, count_b = Counter(a), Counter(b)
+    position_b = {b[j]: j for j in added
+                  if count_b[b[j]] == 1 and count_a[b[j]] == 1 and b[j].strip() and not STRUCTURAL_LINE.fullmatch(b[j])}
+    anchors = [(i, position_b[a[i]]) for i in removed
+               if a[i] in position_b and removed[i] != added[position_b[a[i]]]]
+    anchors.sort()
+    rank = {j: r for r, j in enumerate(sorted(j for _, j in anchors))}
+    blocks: list[list[tuple[int, int]]] = []
+    for i, j in anchors:
+        if blocks:
+            pi, pj = blocks[-1][-1]
+            if (rank[j] == rank[pj] + 1 and all(k in removed for k in range(pi + 1, i))
+                    and all(k in added for k in range(pj + 1, j))):
+                blocks[-1].append((i, j))
+                continue
+        blocks.append([(i, j)])
+    spans = []
+    for block in blocks:
+        (i1, j1), (i2, j2) = block[0], block[-1]
+        old_lines, new_lines = a[i1:i2 + 1], b[j1:j2 + 1]
+        if len(block) >= 2 and all(2 * len(block) >= sum(1 for line in lines if line.strip())
+                                   for lines in (old_lines, new_lines)):
+            spans.append([i1, i2 + 1, j1, j2 + 1])
+    taken_a = {i for i1, i2, _, _ in spans for i in range(i1, i2)}
+    taken_b = {j for _, _, j1, j2 in spans for j in range(j1, j2)}
+
+    def joins(i: int, j: int) -> bool:
+        """Whether old line i and new line j, both changed and in no block, can join one."""
+        return (i in removed and j in added and i not in taken_a and j not in taken_b
+                and (a[i] == b[j] or pairable(a[i], b[j])))
+
+    for span in spans:
+        for step in (-1, 1):
+            i, j = (span[0] - 1, span[2] - 1) if step < 0 else (span[1], span[3])
+            reach = 0
+            for k in itertools.count():
+                if not joins(i + step * k, j + step * k):
+                    break
+                if any(line.strip() and not STRUCTURAL_LINE.fullmatch(line) for line in (a[i + step * k], b[j + step * k])):
+                    reach = k + 1
+            taken_a.update(i + step * k for k in range(reach))
+            taken_b.update(j + step * k for k in range(reach))
+            if step < 0:
+                span[0], span[2] = span[0] - reach, span[2] - reach
+            else:
+                span[1], span[3] = span[1] + reach, span[3] + reach
+    return [(i1, i2, j1, j2) for i1, i2, j1, j2 in spans]
+
+
+def moved_lines(a: list[str], b: list[str], matcher: ProseLines, marks: bool = False) -> tuple[list[str], int]:
+    """The "Moved prose" lines of an alignment of ``a`` and ``b``, and the number of moved blocks.
+
+    One "~ old lines … → new lines …" line per block of ``moves``, followed, when the block
+    changed on the way, by its removed and added lines indented two spaces; with ``marks``,
+    replaced lines that pair up are one marked line, as in the prose diff. Line numbers count
+    from 1, as the diff's do. Cut at MAX_DIFF_LINES with a note.
+    """
+    found = moves(a, b, matcher.get_opcodes())
+    lines: list[str] = []
+    for i1, i2, j1, j2 in found:
+        where_ = f"~ old lines {i1 + 1}–{i2} → new lines {j1 + 1}–{j2}"
+        olds, news = a[i1:i2], b[j1:j2]
+        if olds == news:
+            lines.append(f"{where_}, unchanged: {short(olds[0])} … {short(olds[-1])}")
+            continue
+        changes: list[str] = []
+        count = 0
+        for tag, o1, o2, n1, n2 in alignment(olds, news, marks).get_opcodes():
+            if tag == "equal":
+                continue
+            count += max(o2 - o1, n2 - n1)
+            shown = max(0, MAX_DIFF_LINES - len(lines) - len(changes) - 1)
+            marked = paired(olds[o1:o2], news[n1:n2], shown) if marks and tag == "replace" else None
+            if marked is not None:
+                changes += [f"  {line}" for line in marked]
+                continue
+            changes += ["  -" + (f" {line}" if line else "") for line in olds[o1:o2]]
+            changes += ["  +" + (f" {line}" if line else "") for line in news[n1:n2]]
+        lines += [f"{where_}, {count} line{'' if count == 1 else 's'} changed:", *changes]
+    if len(lines) > MAX_DIFF_LINES:
+        lines = [*lines[:MAX_DIFF_LINES], f"… {len(lines) - MAX_DIFF_LINES} more moved prose lines omitted"]
+    return lines, len(found)
 
 
 def aligned(old: Sequence[Entry], new: Sequence[Entry],
@@ -1064,12 +1187,20 @@ def change_run(old: Entry, new: Entry, _: int, __: int) -> str | None:
 
 @dataclass
 class Section:
-    """One report section after the prose diff (invisible changes or metadata): a title and its
-    lines, each a self-contained statement."""
+    """One report section after the prose diff (moved prose, invisible changes or metadata): a title
+    and its lines, each a self-contained statement, or in a ``nested`` section a statement and the
+    indented lines under it."""
 
     title: str
     lines: list[str]
     inline: bool = False  # a single summary line, printed as "Title: line" in text
+    nested: bool = False  # a line indented two spaces belongs to the line above it (moved prose)
+    count: int | None = None  # how many things the section lists, when not one per line
+
+    @property
+    def size(self) -> int:
+        """How many things the section lists: ``count``, or one per line."""
+        return len(self.lines) if self.count is None else self.count
 
 
 @dataclass
@@ -1105,8 +1236,13 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
     # block-level equation moved across a chart: never report "no changes" then.
     objects_moved = (a.get("objects", []) != b.get("objects", [])
                      and all(objects_of(a, kind) == objects_of(b, kind) for kind in (True, False)))
-    invisible = invisible_lines(old.prose, new.prose, marks)
+    old_lines, new_lines = old.prose.splitlines(), new.prose.splitlines()
+    # One alignment for the diff and the sections that cite its line numbers.
+    matcher = alignment(old_lines, new_lines, marks) if old.prose != new.prose else None
+    moved, blocks = moved_lines(old_lines, new_lines, matcher, marks) if matcher is not None else ([], 0)
+    invisible = invisible_lines(old.prose, new.prose, marks, matcher)
     found = [
+        Section(MOVED, moved, nested=True, count=blocks) if moved else None,
         Section("Invisible changes", invisible) if invisible else None,
         notice("Comments", comments_section(old_comments, new_comments), old_comments != new_comments),
         notice("Tracked changes", entries_section(old_tracked, new_tracked, describe_tracked),
@@ -1140,7 +1276,7 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
     sections += [Section("Metadata", [f"{key} changed"], inline=True)
                  for key in sorted((a.keys() | b.keys()) - known) if a.get(key) != b.get(key)]
     changed = bool(sections) or old.prose != new.prose
-    return Report(prose_diff(old.prose, new.prose, marks), sections,
+    return Report(prose_diff(old.prose, new.prose, marks, matcher), sections,
                   sorted(set(old_warnings) | set(new_warnings)), changed)
 
 
@@ -1211,6 +1347,26 @@ def bullet(line: str) -> str:
     return f"- {escape(line)}"
 
 
+def bullets(section: Section) -> str:
+    """A section's lines as a list; in a nested section, the indented lines under a line are a
+    fenced diff inside its list item, fenced so that document text cannot close it."""
+    if not section.nested:
+        return "\n".join(map(bullet, section.lines))
+    items: list[tuple[str, list[str]]] = []
+    for line in section.lines:
+        if line.startswith("  ") and items:
+            items[-1][1].append(line[2:])
+        else:
+            items.append((line, []))
+    result = []
+    for line, under in items:
+        result.append(bullet(line))
+        if under:
+            fence = "`" * max(3, longest_backticks("\n".join(under)) + 1)
+            result += [f"  {row}" for row in (f"{fence}diff", *under, fence)]
+    return "\n".join(result)
+
+
 def markdown(report: Report, old: str, new: str, title: str | None = None) -> str:
     """The whole report, header included, as CommonMark that renders document text literally.
 
@@ -1224,7 +1380,7 @@ def markdown(report: Report, old: str, new: str, title: str | None = None) -> st
     else:
         blocks.append("Prose: no changes")
     for section in report.sections:
-        blocks += [f"### {escape(section.title)}", "\n".join(map(bullet, section.lines))]
+        blocks += [f"### {escape(section.title)}", bullets(section)]
     if report.changed:
         if report.warnings:
             blocks += [f"### {escape(COVERAGE)}", "\n".join(f"- {escape(w)}" for w in report.warnings)]
@@ -1326,10 +1482,11 @@ class Conflict:
 def build_conflict(base: Extraction, ours: Extraction, theirs: Extraction, marks: bool = False) -> Conflict:
     """Compare both sides of a conflict with their base; render with ``conflict_text`` or ``conflict_markdown``."""
     mine, other = build(base, ours, marks), build(base, theirs, marks)
-    # Invisible changes are prose, already covered by the overlap; the rest are metadata sections.
+    # Invisible changes and moved prose are prose, already covered by the overlap; the rest are
+    # metadata sections.
     theirs_titles = {s.title for s in other.sections}
     titles = list(dict.fromkeys(s.title for s in mine.sections
-                                if s.title in theirs_titles and s.title != "Invisible changes"))
+                                if s.title in theirs_titles and s.title not in ("Invisible changes", MOVED)))
     return Conflict(overlaps(base.prose, ours.prose, theirs.prose), titles, mine, other)
 
 

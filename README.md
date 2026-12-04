@@ -300,7 +300,8 @@ inputs first shipped in v0.1.8.
   the path, its status (changed, no supported changes, added, removed, or could
   not be read; why a document could not be read goes only to a warning
   annotation) and the report sections that differ, each with its count of
-  described lines, such as `` `report.docx` — changed: Prose changed, Comments (2) ``.
+  described lines (of moved blocks for Moved prose), such as
+  `` `report.docx` — changed: Prose changed, Comments (2) ``.
 - `full` publishes each changed document's complete
   [`pilcrow review --format markdown`](#review-a-change-in-words) report, comparing
   the document at the merge base of `base` and `HEAD` with `HEAD`. **The report
@@ -582,6 +583,32 @@ exactly; dropping the removed words and the braces gives the new one. Without
 companion, `textconv` output, or Action job summary. The Action has its own
 opt-in input for the same marks in its `full` job summary: see
 [`word-diff`](#review-report-in-the-job-summary-optional).
+
+Moving a section or paragraph shows in the prose diff as a run of `-` lines in
+one place and the same lines as `+` in another. When that is unambiguous, the
+report adds a **Moved prose** section right after the prose diff, one line per
+moved block, with its line numbers on both sides as the diff counts them. A
+block that changed on the way lists only its changed lines, indented under it,
+so an edit inside a moved section is not lost among the moved lines (with
+`--word-diff`, a reworded line that pairs up is one marked `~` line):
+
+```text
+Moved prose:
+~ old lines 11–19 → new lines 21–29, unchanged: "# Methods" … "Methods paragraph 1 ends."
+~ old lines 40–47 → new lines 8–15, 1 line changed:
+  - It says thing number 4 at some length.
+  + It says point number 4 at some length.
+```
+
+A block is reported only when it is anchored by at least two non-blank lines that
+occur exactly once in each version, and those lines make up at least half of the
+block on each side. Changed lines right before or after it that pair up with
+each other as one edited line, such as a renamed heading, belong to the block. A single moved line, boilerplate that also occurs elsewhere,
+and a block mostly rewritten on the way stay plain removed and added lines. The
+prose diff itself, exit codes and companions are the same with or without the
+section. In Markdown it is a `### Moved prose` list, each changed block's lines
+in a fenced `diff` block under its item, and the Action's `outline` summary
+counts the blocks, as `Moved prose (N)`, without their text.
 
 Some edits change no visible character: a zero-width space or soft hyphen pasted
 into a word, a byte order mark at the start of a paragraph, or `é` stored as `e`

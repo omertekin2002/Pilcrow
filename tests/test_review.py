@@ -71,6 +71,7 @@ try:
         vml_wordart,
         volatile_docx,
     )
+    from .test_cli import W as W_NS
     from .test_textconv import tree
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
     from test_cli import (  # type: ignore[no-redef]
@@ -126,6 +127,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         vml_wordart,
         volatile_docx,
     )
+    from test_cli import W as W_NS  # type: ignore[no-redef]
     from test_textconv import tree  # type: ignore[no-redef]
 
 CAVEAT = "No supported prose or review changes detected (not a complete document comparison)."
@@ -167,11 +169,38 @@ def assert_same_report(test: unittest.TestCase, text: str, markdown: str) -> Non
             lines = [inline]
         test.assertEqual(md.pop(0), f"### {title}")
         bullets = md.pop(0).split("\n")
+        if title == "Moved prose":
+            # A moved block's changed lines, indented under it in text, are a fenced diff in its list item.
+            lines, bullets = nested(test, lines, bullets)
         test.assertEqual(len(bullets), len(lines), block)
         for line, item in zip(lines, bullets, strict=True):
             prefix = f"- `{line[0]}` " if line[:2] in MARKERS else "- "
             test.assertTrue(item.startswith(prefix), item)
     test.assertEqual(md, [])
+
+
+def nested(test: unittest.TestCase, lines: list[str], bullets: list[str]) -> tuple[list[str], list[str]]:
+    """Check that each text line's indented lines are the fenced diff under its Markdown list item,
+    and return the lines and list items without them."""
+    def grouped(rows: list[str]) -> list[tuple[str, list[str]]]:
+        groups: list[tuple[str, list[str]]] = []
+        for row in rows:
+            if row.startswith("  "):
+                groups[-1][1].append(row)
+            else:
+                groups.append((row, []))
+        return groups
+    text_items, md_items = grouped(lines), grouped(bullets)
+    test.assertEqual(len(text_items), len(md_items))
+    for (_, under), (_, fenced) in zip(text_items, md_items, strict=True):
+        if not under:
+            test.assertEqual(fenced, [])
+            continue
+        fence = fenced[-1].strip()
+        test.assertEqual(set(fence), {"`"})
+        test.assertGreater(len(fence), max([2, *(len(run) for row in under for run in re.findall("`+", row))]))
+        test.assertEqual(fenced, [f"  {fence}diff", *under, f"  {fence}"])
+    return [line for line, _ in text_items], [item for item, _ in md_items]
 
 
 class ReviewTests(unittest.TestCase):
@@ -1583,6 +1612,94 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("+The dog sat.", output)
         self.assertFalse((repo / ".pilcrow").exists())
 
+    # Moved prose (issue #145)
+
+    def sections_docx(self, path: Path, order: tuple[str, ...], edited: str | None = None) -> None:
+        """A heading and two three-sentence paragraphs per section title; ``edited`` changes one word
+        of the Methods section's second sentence ("thing" → "point")."""
+        numbers = {"Introduction": 0, "Methods": 4, "Results": 6, "Discussion": 8}
+        body = ""
+        for title in order:
+            body += paragraph(title, '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>')
+            for k in range(2):
+                said = f"It says thing number {numbers[title] + k} at some length."
+                if title == "Methods" and k == 0 and edited:
+                    said = said.replace("thing", edited)
+                body += paragraph(f"{title} paragraph {k} begins. {said} {title} paragraph {k} ends.")
+        styles = (f'<w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="Heading1">'
+                  '<w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>')
+        make_docx(path, body, extra={"word/styles.xml": styles},
+                  relationships=f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>')
+
+    def test_swapped_sections_are_listed_as_moved_and_the_diff_is_unchanged(self) -> None:
+        from pilcrow.extract import extract
+        from pilcrow.review import prose_diff
+        self.sections_docx(self.old, ("Introduction", "Methods", "Results", "Discussion"))
+        self.sections_docx(self.new, ("Introduction", "Results", "Methods", "Discussion"))
+        report = self.review(code=1)
+        self.assertEqual(self.section(report, "Moved prose"),
+                         ['~ old lines 11–19 → new lines 21–29, unchanged: "# Methods" … "Methods paragraph 1 ends."'])
+        # The prose diff above it is the diff alone would print, and the section sits right after it.
+        old, new = extract(self.old).prose, extract(self.new).prose
+        blocks = report.split("\n\n")
+        self.assertEqual(blocks[1], "\n".join(["Prose:", *prose_diff(old, new)]))
+        self.assertTrue(blocks[2].startswith("Moved prose:\n"), report)
+        self.assertEqual(sum(line.startswith("-") for line in prose_diff(old, new)[2:]), 10)
+        marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+        self.assertEqual(marked.split("\n\n")[1], "\n".join(["Prose:", *prose_diff(old, new, marks=True)]))
+        self.assertEqual(self.section(marked, "Moved prose"), self.section(report, "Moved prose"))
+
+    def test_an_edit_inside_a_moved_section_is_shown(self) -> None:
+        self.sections_docx(self.old, ("Introduction", "Methods", "Results", "Discussion"))
+        self.sections_docx(self.new, ("Introduction", "Results", "Methods", "Discussion"), edited="point")
+        reports = self.invisible_reports()  # text and Markdown, with and without --word-diff
+        where = "~ old lines 11–19 → new lines 21–29, 1 line changed:"
+        self.assertEqual(self.section(reports["text", False], "Moved prose"),
+                         [where, "  - It says thing number 4 at some length.",
+                          "  + It says point number 4 at some length."])
+        self.assertEqual(self.section(reports["text", True], "Moved prose"),
+                         [where, "  ~ It says [-thing-]{+point+} number 4 at some length."])
+        self.assertIn("\n\n### Moved prose\n\n- `~` old lines 11–19 → new lines 21–29, 1 line changed\\:\n"
+                      "  ```diff\n  - It says thing number 4 at some length.\n"
+                      "  + It says point number 4 at some length.\n  ```\n\n### Coverage", reports["markdown", False])
+        self.assertIn("  ```diff\n  ~ It says [-thing-]{+point+} number 4 at some length.\n  ```\n\n",
+                      reports["markdown", True])
+
+    def test_a_moved_paragraph_and_a_sentence_it_gained(self) -> None:
+        moved = "The moved paragraph opens here. It closes here."
+        rest = [f"Paragraph {k} stays put. It has a second sentence {k}." for k in range(3)]
+        make_docx(self.old, "".join(map(paragraph, [moved, *rest])))
+        make_docx(self.new, "".join(map(paragraph, [*rest, moved])))
+        self.assertEqual(self.section(self.review(), "Moved prose"),
+                         ['~ old lines 1–2 → new lines 10–11, unchanged: "The moved paragraph opens here." … '
+                          '"It closes here."'])
+        make_docx(self.new, "".join(map(paragraph, [*rest, moved.replace(" It", " It gained this. It")])))
+        self.assertEqual(self.section(self.review(), "Moved prose"),
+                         ["~ old lines 1–2 → new lines 10–12, 1 line changed:", "  + It gained this."])
+
+    def test_no_moved_prose_without_an_unambiguous_move(self) -> None:
+        rest = [f"Paragraph {k} stays put. It has a second sentence {k}." for k in range(3)]
+        cases = {
+            # One line is never enough to call a move.
+            "one line": (["A single sentence moves.", *rest], [*rest, "A single sentence moves."]),
+            # Boilerplate that occurs elsewhere could be either copy.
+            "repeated text": (["Signed by both. Dated today.", *rest, "Signed by both. Dated today."],
+                              [*rest, "Signed by both. Dated today.", "Signed by both. Dated today."]),
+            # A paragraph that was mostly rewritten on the way is not the same paragraph.
+            "mostly rewritten": (["Kept first. Old two. Old three. Old four. Kept last.", *rest],
+                                 [*rest, "Kept first. New two. New three. New four. Kept last."]),
+            # Edits that move nothing.
+            "no move": ([*rest, "The end."], [rest[0], rest[2], "The end. Really."]),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                make_docx(self.old, "".join(map(paragraph, old)))
+                make_docx(self.new, "".join(map(paragraph, new)))
+                for marks in ([], ["--word-diff"]):
+                    report = self.pilcrow("review", *marks, "old.docx", "new.docx", code=1).stdout.decode("utf-8")
+                    self.assertNotIn("Moved prose", report)
+                self.assertNotIn("Moved prose", self.review())
+
 
 class RevisionReviewTests(unittest.TestCase):
     """`pilcrow review --rev`: the old side, or both, read from Git with read-only plumbing."""
@@ -2795,3 +2912,128 @@ class ProseAlignmentTests(unittest.TestCase):
                 self.assertEqual(sum(size for _, _, size in blocks), longest[0][0])
                 if edits:
                     self.assertIsNone(shortest_edit(old, new, edits - 1))
+
+
+class MovedProseTests(unittest.TestCase):
+    """Issue #145: blocks of prose the diff shows as removed in one place and added in another."""
+
+    REST = [f"Line {k} stays where it is." for k in range(10)]
+
+    @staticmethod
+    def moved(old: list[str], new: list[str], marks: bool = False) -> tuple[list[str], int]:
+        from pilcrow.review import alignment, moved_lines
+        return moved_lines(old, new, alignment(old, new, marks), marks)
+
+    def test_a_block_needs_two_unique_anchors_making_up_half_of_it(self) -> None:
+        block = ["First kept line.", "Old second line.", "Old third line.", "Last kept line."]
+        edited = ["First kept line.", "New second line.", "New third line.", "Last kept line."]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *edited]), (
+            ["~ old lines 1–4 → new lines 11–14, 2 lines changed:", "  - Old second line.", "  - Old third line.",
+             "  + New second line.", "  + New third line."], 1))
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *edited], marks=True), (
+            ["~ old lines 1–4 → new lines 11–14, 2 lines changed:", "  ~ [-Old-]{+New+} second line.",
+             "  ~ [-Old-]{+New+} third line."], 1))
+        # Blank lines do not count, so a paragraph break in the block changes nothing.
+        spaced = [block[0], "", *block[1:]]
+        self.assertEqual(self.moved([*spaced, *self.REST], [*self.REST, *spaced])[0],
+                         ['~ old lines 1–5 → new lines 11–15, unchanged: "First kept line." … "Last kept line."'])
+        # Fewer anchors than half of the block's non-blank lines on one side: not reported.
+        longer = [*edited[:3], "New fourth line.", edited[3]]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *longer]), ([], 0))
+        self.assertEqual(self.moved([*longer, *self.REST], [*self.REST, *block]), ([], 0))
+
+    def test_single_lines_repeated_text_and_block_markers_are_not_moves(self) -> None:
+        self.assertEqual(self.moved(["Moved alone.", *self.REST], [*self.REST, "Moved alone."]), ([], 0))
+        # Lines that occur elsewhere on either side could be another copy.
+        twice = ["Signed.", "Dated."]
+        self.assertEqual(self.moved([*twice, *self.REST, *twice], [*self.REST, *twice, *twice]), ([], 0))
+        self.assertEqual(self.moved([*twice, *self.REST], [*self.REST, *twice, "Signed."]), ([], 0))
+        # A block marker or empty placeholder is not text: one line of text between them is a one-line move.
+        for opening, closing in (("[Text box]", "[/Text box]"), ("[Table]", "[/Table]"),
+                                 ("[Cell span=2]", "(empty)"), ("[Footnote]", "[/Footnote]")):
+            with self.subTest(opening):
+                boxed = [opening, "", "Only line of the box.", "", closing]
+                self.assertEqual(self.moved([*boxed, *self.REST], [*self.REST, *boxed]), ([], 0))
+        boxed = ["[Text box]", "", "First line.", "Second line.", "", "[/Text box]"]
+        self.assertEqual(self.moved([*boxed, *self.REST], [*self.REST, *boxed])[0],
+                         ['~ old lines 3–4 → new lines 13–14, unchanged: "First line." … "Second line."'])
+
+    def test_an_edited_first_or_last_line_belongs_to_the_block(self) -> None:
+        block = ["# Methods", "", "Methods one.", "Methods two.", "Methods three."]
+        renamed = ["# Method", *block[1:]]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *renamed]), (
+            ["~ old lines 1–5 → new lines 11–15, 1 line changed:", "  - # Methods", "  + # Method"], 1))
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *renamed], marks=True)[0],
+                         ["~ old lines 1–5 → new lines 11–15, 1 line changed:", "  ~ # [-Methods-]{+Method+}"])
+        ending = [*block[:4], "Methods three, edited."]
+        self.assertEqual(self.moved([*block, *self.REST], [*self.REST, *ending])[0], [
+            "~ old lines 1–5 → new lines 11–15, 1 line changed:", "  - Methods three.", "  + Methods three, edited."])
+        # Unrelated changed lines next to the block, or a blank pair alone, stay outside it.
+        old = ["Removed for good.", "", *block[2:], "", "Gone too.", *self.REST]
+        new = [*self.REST, "Something else entirely here.", "", *block[2:], "", "Brand new words."]
+        self.assertEqual(self.moved(old, new)[0],
+                         ['~ old lines 3–5 → new lines 13–15, unchanged: "Methods one." … "Methods three."'])
+
+    def test_the_cap_cuts_inside_a_changed_block(self) -> None:
+        from unittest.mock import patch
+
+        from pilcrow import review
+        block = ["Kept first.", *(f"Changed line {k} old." for k in range(2)), "Kept last."]
+        edited = ["Kept first.", *(f"Changed line {k} new." for k in range(2)), "Kept last."]
+        for marks in (False, True):
+            with self.subTest(marks=marks), patch.object(review, "MAX_DIFF_LINES", 2):
+                lines, count = self.moved([*block, *self.REST], [*self.REST, *edited], marks)
+                self.assertEqual(count, 1)
+                self.assertEqual(lines[0], "~ old lines 1–4 → new lines 11–14, 2 lines changed:")
+                self.assertEqual(lines[1], "  ~ Changed line 0 [-old-]{+new+}." if marks else "  - Changed line 0 old.")
+                self.assertEqual(lines[2:], [f"… {1 if marks else 3} more moved prose lines omitted"])
+
+    def test_several_blocks_are_listed_in_old_order(self) -> None:
+        a, b = ["A one.", "A two."], ["B one.", "B two."]
+        old = [*a, *self.REST[:5], *b, *self.REST[5:]]
+        new = [*self.REST[:2], *b, *self.REST[2:8], *a, *self.REST[8:]]
+        self.assertEqual(self.moved(old, new), ([
+            '~ old lines 1–2 → new lines 11–12, unchanged: "A one." … "A two."',
+            '~ old lines 8–9 → new lines 3–4, unchanged: "B one." … "B two."'], 2))
+
+    def test_the_section_is_cut_at_the_cap(self) -> None:
+        from unittest.mock import patch
+
+        from pilcrow import review
+        blocks = [[f"Block {k} first.", f"Block {k} second."] for k in range(4)]
+        # Each block sits before a line that stays, so none of them joins the next.
+        old = [*(line for k, block in enumerate(blocks) for line in (*block, self.REST[k])), *self.REST[4:]]
+        new = [*self.REST, *(line for block in blocks for line in block)]
+        lines, count = self.moved(old, new)
+        self.assertEqual(count, 4)
+        self.assertEqual(len(lines), 4)
+        with patch.object(review, "MAX_DIFF_LINES", 3):
+            lines, count = self.moved(old, new)
+        self.assertEqual(count, 4)
+        self.assertEqual(lines[3:], ["… 1 more moved prose lines omitted"])
+        self.assertEqual(len(lines), 4)
+
+    def test_markdown_escapes_the_block_and_fences_its_changes(self) -> None:
+        from pilcrow.review import MOVED, Report, Section, markdown, text
+        old = ["# *Bold* <b>start</b>.", "Use ``` here.", "End of [it](x)."]
+        new = ["# *Bold* <b>start</b>.", "Use ``` there.", "End of [it](x)."]
+        lines, count = self.moved([*old, *self.REST], [*self.REST, *new])
+        report = Report(["--- OLD", "+++ NEW"], [Section(MOVED, lines, nested=True, count=count)], [], True)
+        self.assertIn("\n\nMoved prose:\n~ old lines 1–3 → new lines 11–13, 1 line changed:\n"
+                      "  - Use ``` here.\n  + Use ``` there.\n\n", text(report))
+        self.assertIn("\n\n### Moved prose\n\n- `~` old lines 1–3 → new lines 11–13, 1 line changed\\:\n"
+                      "  ````diff\n  - Use ``` here.\n  + Use ``` there.\n  ````\n\n", markdown(report, "a", "b"))
+        lines, count = self.moved([*new, *self.REST], [*self.REST, *new])
+        report = Report(["--- OLD", "+++ NEW"], [Section(MOVED, lines, nested=True, count=count)], [], True)
+        self.assertIn('\n\n- `~` old lines 1–3 → new lines 11–13, unchanged\\: "\\# \\*Bold\\* &lt;b&gt;start&lt;/b&gt;." … '
+                      '"End of \\[it\\](x)."\n\n', markdown(report, "a", "b"))
+
+    def test_a_reversed_long_document_is_fast(self) -> None:
+        from pilcrow.review import alignment, moved_lines
+        pages = [[f"Page {p} line {k} says something." for k in range(10)] + [""] for p in range(2000)]
+        old = [line for page in pages for line in page]
+        new = [line for page in reversed(pages) for line in page]
+        started = time.perf_counter()
+        lines, count = moved_lines(old, new, alignment(old, new), False)
+        self.assertLess(time.perf_counter() - started, 10)
+        self.assertEqual(count, 1999)  # every page but the one the alignment keeps in place

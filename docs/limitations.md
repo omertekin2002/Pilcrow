@@ -289,6 +289,25 @@ comparing the work tree's copy, which holds only one side.
   Thai, Lao, Khmer, Myanmar and other scripts without spaces keep each run up to the
   next space or punctuation mark as one word: there are no syllable or dictionary
   word boundaries for them.
+- `pilcrow review` reports a block of prose as moved, under **Moved prose**, only
+  when the move is unambiguous: at least two non-blank lines of the block occur
+  exactly once in each version and are shown as removed in one place and added in
+  another, and those lines make up at least half of the block's non-blank lines on
+  each side. Lines that only open or close a table, row, cell, text box, note,
+  chart, diagram, header or footer, and `(empty)` placeholders, never count. A
+  single moved line, a moved block whose lines also occur elsewhere (repeated
+  boilerplate), and a block mostly rewritten on the way are still shown only as
+  removed and added lines. A block runs from its first to its last such line,
+  plus any removed and added lines right before or after it that pair up one to
+  one as edits of the same line (a renamed heading, an edited last sentence);
+  a sentence only added or only removed just before or after a moved paragraph
+  is a separate `+` or `-` line in the diff, not part of the block.
+  Moves of review metadata (comments, links, tracked changes) are still listed as
+  removed and added, and `review --conflict`'s **Both sides changed** list does
+  not mention moves. Line numbers follow the prose diff's alignment, which with
+  `--word-diff` lines up renumbered paragraphs, so the same move can be reported
+  with and without the flag at slightly different lines, or only with one of them.
+  The moved lines still appear in the diff above as `-` and `+`.
 - Prose keeps invisible characters and the document's own Unicode normalization,
   so a line can change without any visible difference. Since v0.1.14,
   `pilcrow review` lists each such line under **Invisible changes**, by its new
