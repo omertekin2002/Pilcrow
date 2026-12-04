@@ -164,6 +164,18 @@ in word/document.xml: "Yes" → "No"`, and a changed list of dropdown entries as
 removed and added, with its state.
 Long texts are shortened to 80 characters for display.
 
+`pilcrow review --conflict PATH` reads the three index stages of one conflicted
+document and prints two ordinary reports, base → ours and base → theirs, plus
+the prose lines both reports changed. Overlap is found by aligning the base's
+prose with each side's, as the prose diff does, so it is only as precise as that
+alignment: a line moved on one side shows as removed and added, and an insertion
+next to the other side's change counts as an overlap. Metadata overlap is named
+by section only (`Comments`, `Images`), not by entry. "No prose line was changed
+on both sides" says nothing about formatting, layout, or whether the two sides'
+changes make sense together; Pilcrow never merges or resolves the document.
+Add/add and modify/delete conflicts (a stage missing), conflicted `.pilcrow/`
+companions, and `--conflict --all` are not supported yet.
+
 ## Normalization and sentence lines
 
 - UTF-8, LF endings, terminal newline. Unicode, punctuation, numbers, and negations

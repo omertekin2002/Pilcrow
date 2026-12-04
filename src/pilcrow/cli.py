@@ -14,19 +14,33 @@ from .files import (
     blob_location,
     changed,
     companions,
+    conflict_stages,
     git_output,
+    in_progress,
     merge_base,
     no_symlinks,
     orphaned,
     read_blob,
+    read_object,
     resolve,
     revision_blob,
     select,
     setup,
     split_range,
+    stage_name,
+    unmerged_problem,
     write_if_changed,
 )
-from .review import FORMATS, build, code, markdown, text
+from .review import (
+    FORMATS,
+    build,
+    build_conflict,
+    code,
+    conflict_markdown,
+    conflict_text,
+    markdown,
+    text,
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -49,12 +63,15 @@ def parser() -> argparse.ArgumentParser:
         usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--root ROOT] "
-              "--rev REV [--rev REV] --all",
+              "--rev REV [--rev REV] --all\n"
+              "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH",
         description="Compare OLD with NEW; or PATH at REV with the PATH in the work tree; "
                     "or PATH at the first REV with PATH at the second, without reading the work tree. "
                     "One --rev may instead be a Git range, as in git diff: A..B compares A with B, and "
                     "A...B compares the merge base of A and B with B; an empty side means HEAD. "
-                    "With --all, review every DOCX within --root that differs between the two sides.")
+                    "With --all, review every DOCX within --root that differs between the two sides. "
+                    "With --conflict, review a DOCX that Git left conflicted: what each side changed from the "
+                    "base, and which prose lines both sides changed, read from the index.")
     command.add_argument("paths", type=Path, nargs="*", metavar="PATH",
                          help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes), "
                               "or with --rev one DOCX path relative to the current directory")
@@ -70,6 +87,10 @@ def parser() -> argparse.ArgumentParser:
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
     command.add_argument("--root", type=Path, default=None,
                          help="with --all: the scope to review (default: current directory)")
+    command.add_argument("--conflict", action="store_true",
+                         help="review PATH, a DOCX a merge, rebase or cherry-pick left conflicted: read the base "
+                              "(stage 1), ours (stage 2) and theirs (stage 3) from the index, list the prose lines "
+                              "both sides changed, and print a report for each side (read-only)")
     command.add_argument("--format", choices=FORMATS, default="text",
                          help="text (the default) or markdown, for pasting into a pull request, issue or chat")
     command.add_argument("--word-diff", action="store_true",
@@ -148,6 +169,42 @@ def review_command(paths: list[Path], revisions: list[str], output: str = "text"
     old, new = sides[0][0], sides[1][0]
     write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
     return 1 if report.changed else 0
+
+
+def conflict_command(path: Path, output: str = "text", marks: bool = False) -> int:
+    """Print a three-way report of one conflicted DOCX, read from the index; never write files.
+
+    Stages 1 (base), 2 (ours) and 3 (theirs) are read with read-only Git plumbing,
+    so the work-tree copy, which may be missing or hold conflict junk, is not
+    read. Exit codes as for ``review``: 2 when the path is not unmerged, a stage
+    is missing (add/add, modify/delete) or not a file, a stage cannot be read,
+    or the path is not in a repository; 1 when either side reports a change; 0
+    otherwise.
+    """
+    try:
+        directory, stages = conflict_stages(path)
+        problem = unmerged_problem(path, stages)
+        if problem is not None:
+            raise ValueError(problem)
+        operation = in_progress(directory)
+    except ValueError as exc:  # Git missing, not a repository, or not a supported conflict
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    results = []
+    for stage in sorted(stages):
+        label = f"{path}, {stage_name(stage)}"
+        try:
+            results.append(extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}")))
+        except (OSError, ValueError) as exc:  # DocumentError is a ValueError
+            print(f"error: {label}: {exc}", file=sys.stderr)
+    if len(results) != 3:
+        return 2  # no partial report
+    base, ours, theirs = results
+    conflict = build_conflict(base, ours, theirs, marks)
+    shown = str(path)
+    write(conflict_markdown(conflict, shown, operation) if output == "markdown"
+          else conflict_text(conflict, shown, operation))
+    return 1 if conflict.changed else 0
 
 
 def sides_of(directory: Path, revisions: list[str], fork: bool,
@@ -267,6 +324,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "textconv":
         return textconv(args.path)
     if args.command == "review":
+        if args.conflict:
+            given = [flag for flag, used in (("--rev", args.rev), ("--all", args.all), ("--merge-base", args.merge_base),
+                                             ("--root", args.root is not None)) if used]
+            if given:
+                args.usage_error(f"--conflict reads both sides from the index; drop {', '.join(given)}")
+            if len(args.paths) != 1:
+                args.usage_error(f"--conflict takes one PATH, not {len(args.paths)}")
+            return conflict_command(args.paths[0], args.format, args.word_diff)
         if len(args.rev) > 2:
             args.usage_error("give --rev at most twice")
         revisions, fork, spelling = args.rev, args.merge_base, None

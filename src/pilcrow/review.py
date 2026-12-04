@@ -1211,9 +1211,12 @@ def bullet(line: str) -> str:
     return f"- {escape(line)}"
 
 
-def markdown(report: Report, old: str, new: str) -> str:
-    """The whole report, header included, as CommonMark that renders document text literally."""
-    blocks = [f"## Review: {code(old)} → {code(new)}"]
+def markdown(report: Report, old: str, new: str, title: str | None = None) -> str:
+    """The whole report, header included, as CommonMark that renders document text literally.
+
+    ``title``, if given, is the heading's Markdown in place of "Review: `OLD` → `NEW`".
+    """
+    blocks = [f"## {title}" if title is not None else f"## Review: {code(old)} → {code(new)}"]
     if report.diff:
         # A fence longer than any backtick run inside cannot be closed by document text.
         fence = "`" * max(3, longest_backticks("\n".join(report.diff)) + 1)
@@ -1228,4 +1231,149 @@ def markdown(report: Report, old: str, new: str) -> str:
         blocks.append(escape(CLOSING))
     else:
         blocks.append(escape(CAVEAT))
+    return "\n\n".join(blocks) + "\n"
+
+
+# Conflicts (review --conflict)
+
+NO_OVERLAP = "No prose line was changed on both sides."
+BOTH_METADATA = "Review metadata changed on both sides"
+OURS, THEIRS = "Ours (base → stage 2)", "Theirs (base → stage 3)"
+# How each operation fills the stages, after the operation's name.
+OPERATIONS = {
+    "merge": "ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged",
+    "rebase": "ours (stage 2) is the branch being rebased onto, theirs (stage 3) is the commit being replayed",
+    "cherry-pick": "base (stage 1) is the picked commit's parent, ours (stage 2) is HEAD, "
+                   "theirs (stage 3) is the picked commit",
+    "revert": "base (stage 1) is the reverted commit, ours (stage 2) is HEAD, theirs (stage 3) is its parent",
+}
+HEADS = {"merge": "MERGE_HEAD", "rebase": "REBASE_HEAD", "cherry-pick": "CHERRY_PICK_HEAD", "revert": "REVERT_HEAD"}
+
+Hunk = tuple[int, int, int, int]  # base lines i1:i2 became side lines j1:j2
+
+
+def hunks(base: list[str], side: list[str]) -> list[Hunk]:
+    """The changed blocks of ``side`` against ``base``, aligned as the prose diff aligns them."""
+    return [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in ProseLines(base, side).get_opcodes() if tag != "equal"]
+
+
+def touches(lo: int, hi: int, hunk: Hunk) -> bool:
+    """Whether base lines lo:hi and the hunk's base lines share a line, or an insertion falls at or
+    next to the other's lines (an insertion at the same base position counts)."""
+    i1, i2 = hunk[:2]
+    if lo == hi:
+        return i1 <= lo <= i2
+    if i1 == i2:
+        return lo <= i1 <= hi
+    return lo < i2 and i1 < hi
+
+
+def side_range(lo: int, hi: int, changes: list[Hunk]) -> tuple[int, int]:
+    """The side's lines that base lines lo:hi became, given the side's hunks within them, in order."""
+    first, last = changes[0], changes[-1]
+    return first[2] - (first[0] - lo), last[3] + (hi - last[1])
+
+
+def overlaps(base: str, ours: str, theirs: str) -> list[str]:
+    """One block of lines per base range that both base → ours and base → theirs changed, cut at
+    MAX_DIFF_LINES with a note; empty when no prose line was changed on both sides.
+
+    Each block names the base lines, then shows the base, ours and theirs lines. Changes of the two
+    sides that share a base line, or an insertion at or next to the other's change, are one block.
+    """
+    b, o, t = base.splitlines(), ours.splitlines(), theirs.splitlines()
+    tagged = sorted([(h, 0) for h in hunks(b, o)] + [(h, 1) for h in hunks(b, t)], key=lambda x: (x[0][0], x[0][1], x[1]))
+    # Sorted by base position, so each hunk either touches the last cluster or starts a new one.
+    clusters: list[tuple[int, int, list[list[Hunk]]]] = []
+    for hunk, side in tagged:
+        if not clusters or not touches(clusters[-1][0], clusters[-1][1], hunk):
+            clusters.append((hunk[0], hunk[1], [[], []]))
+        lo, hi, members = clusters[-1]
+        members[side].append(hunk)
+        clusters[-1] = (lo, max(hi, hunk[1]), members)
+    lines: list[str] = []
+    for lo, hi, (mine, other) in clusters:
+        if not (mine and other):
+            continue
+        sides = [o[slice(*side_range(lo, hi, mine))], t[slice(*side_range(lo, hi, other))]]
+        if lo == hi:
+            where_ = f"before base line {lo + 1}" if lo < len(b) else "at the end of the base"
+        else:
+            where_ = f"base line {lo + 1}" if hi - lo == 1 else f"base lines {lo + 1}–{hi}"
+        same = " (the same change on both sides)" if sides[0] == sides[1] else ""
+        lines.append(f"~ {where_}{same}:")
+        for label, shown in (("base", b[lo:hi]), ("ours", sides[0]), ("theirs", sides[1])):
+            lines += [f"  {label}:" + (f" {line}" if line else "") for line in shown] or [f"  {label}: (no lines)"]
+    if len(lines) > MAX_DIFF_LINES:
+        return [*lines[:MAX_DIFF_LINES], f"… {len(lines) - MAX_DIFF_LINES} more lines omitted"]
+    return lines
+
+
+@dataclass
+class Conflict:
+    """A three-way review of one conflicted document, independent of how it is printed."""
+
+    overlaps: list[str]  # the "Both sides changed" lines; empty when no prose line was changed on both sides
+    metadata: list[str]  # titles of the review metadata sections both sides changed
+    ours: Report  # base → stage 2
+    theirs: Report  # base → stage 3
+
+    @property
+    def changed(self) -> bool:
+        return self.ours.changed or self.theirs.changed
+
+
+def build_conflict(base: Extraction, ours: Extraction, theirs: Extraction, marks: bool = False) -> Conflict:
+    """Compare both sides of a conflict with their base; render with ``conflict_text`` or ``conflict_markdown``."""
+    mine, other = build(base, ours, marks), build(base, theirs, marks)
+    # Invisible changes are prose, already covered by the overlap; the rest are metadata sections.
+    theirs_titles = {s.title for s in other.sections}
+    titles = list(dict.fromkeys(s.title for s in mine.sections
+                                if s.title in theirs_titles and s.title != "Invisible changes"))
+    return Conflict(overlaps(base.prose, ours.prose, theirs.prose), titles, mine, other)
+
+
+STAGE_NAMES = "stage 1: base, stage 2: ours, stage 3: theirs"
+
+
+def operation_line(operation: tuple[str, str | None] | None) -> str | None:
+    """The operation in progress, the commit it is applying, and what each stage holds; None without one."""
+    if operation is None:
+        return None
+    kind, head = operation
+    at = f" {HEADS[kind]} {head}" if head else ""
+    return f"Operation: {kind}{at}; {OPERATIONS[kind]}"
+
+
+def both_sides(conflict: Conflict) -> list[str]:
+    """The summary lines after the overlap list: the metadata line, if any, then the closing caveat."""
+    lines = [] if conflict.overlaps else [NO_OVERLAP]
+    if conflict.metadata:
+        lines.append(f"{BOTH_METADATA}: {', '.join(conflict.metadata)}")
+    return [*lines, CLOSING]
+
+
+def conflict_text(conflict: Conflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
+    """The whole plain-text report: header, the changes on both sides, then each side's review."""
+    doing = operation_line(operation)
+    blocks = [[f"Conflict: {path} ({STAGE_NAMES})", *([doing] if doing else [])]]
+    if conflict.overlaps:
+        blocks.append(["Both sides changed:", *conflict.overlaps])
+    blocks.append(both_sides(conflict))
+    text_blocks = ["\n".join(block) for block in blocks]
+    text_blocks += [f"{OURS}: {path}\n\n{text(conflict.ours)}".rstrip("\n"),
+                    f"{THEIRS}: {path}\n\n{text(conflict.theirs)}".rstrip("\n")]
+    return "\n\n".join(text_blocks) + "\n"
+
+
+def conflict_markdown(conflict: Conflict, path: str, operation: tuple[str, str | None] | None = None) -> str:
+    """The whole report as CommonMark that renders document text literally."""
+    doing = operation_line(operation)
+    blocks = [f"## Conflict: {code(path)}", escape(f"Stages: {STAGE_NAMES}"), *([escape(doing)] if doing else [])]
+    if conflict.overlaps:
+        fence = "`" * max(3, longest_backticks("\n".join(conflict.overlaps)) + 1)
+        blocks += ["### Both sides changed", "\n".join([f"{fence}text", *conflict.overlaps, fence])]
+    blocks += [escape(line) for line in both_sides(conflict)]
+    blocks += [markdown(conflict.ours, "", "", f"{escape(OURS)}: {code(path)}").rstrip("\n"),
+               markdown(conflict.theirs, "", "", f"{escape(THEIRS)}: {code(path)}").rstrip("\n")]
     return "\n\n".join(blocks) + "\n"

@@ -130,7 +130,14 @@ def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str 
     blob = git_output(directory, "rev-parse", "--verify", "--quiet", f"{tree.decode('ascii').strip()}:./{name}")
     if blob is None:
         raise ValueError(f"no such file at {shown}")
-    oid = blob.decode("ascii").strip()
+    return read_object(directory, blob.decode("ascii").strip(), limit, shown)
+
+
+def read_object(directory: Path, oid: str, limit: int, shown: str) -> bytes:
+    """Read the blob ``oid`` from the repository holding ``directory``, checking its size against ``limit`` first.
+
+    Read-only plumbing only. Errors name where the blob came from as ``shown``.
+    """
     kind = (git_output(directory, "cat-file", "-t", oid) or b"").strip()
     if kind != b"blob":
         raise ValueError(f"not a file at {shown}")
@@ -141,6 +148,81 @@ def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str 
     if len(content) != size:
         raise ValueError(f"Git returned {len(content)} bytes for a {size}-byte file")
     return content
+
+
+# The index stages of an unmerged path, and what each holds.
+STAGES = {1: "base", 2: "ours", 3: "theirs"}
+REGULAR = ("100644", "100755")  # Git's modes for a regular file
+MODES = {"120000": "a symlink", "160000": "a submodule"}
+
+
+def stage_name(stage: int) -> str:
+    return f"stage {stage} ({STAGES.get(stage, 'unknown')})"
+
+
+def conflict_stages(path: Path) -> tuple[Path, dict[int, tuple[str, str]]]:
+    """The directory Git runs in for ``path``, and its unmerged index entries: stage -> (mode, object ID).
+
+    One read-only index query: ``--no-optional-locks`` so the index is never
+    refreshed or rewritten, and literal pathspecs so brackets or ``*`` in a name
+    match only that name. The work tree is not read, so the path may be missing
+    or hold conflict junk. An empty result means the path is not unmerged.
+    Raises ValueError outside a repository or if Git is missing.
+    """
+    directory, name = blob_location(path)
+    listing = git_output(directory, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--unmerged", "-z",
+                         "--", name)
+    stages: dict[int, tuple[str, str]] = {}
+    # Each record is "MODE OBJECT STAGE\tPATH", the path relative to the directory Git ran in.
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record or os.fsdecode(listed) != name:
+            continue
+        mode, oid, stage = info.decode("ascii").split(" ")
+        stages[int(stage)] = (mode, oid)
+    return directory, stages
+
+
+def unmerged_problem(path: Path, stages: dict[int, tuple[str, str]]) -> str | None:
+    """Why ``stages`` cannot be reviewed as a three-way conflict of one document, or None if they can."""
+    if not stages:
+        return f"{path}: not a conflicted path; the index has no unmerged entries for it"
+    present = sorted(stages)
+    absent = [n for n in STAGES if n not in stages]
+    if absent:
+        held = " and ".join(stage_name(n) for n in present)
+        lacking = " or ".join(stage_name(n) for n in absent)
+        return (f"{path}: the index holds only {held}, no {lacking}; "
+                "add/add and modify/delete conflicts are not supported yet")
+    for stage, (mode, _) in sorted(stages.items()):
+        if mode not in REGULAR:
+            return f"{path}: {stage_name(stage)} is {MODES.get(mode, f'mode {mode}')}, not a file"
+    return None
+
+
+def in_progress(directory: Path) -> tuple[str, str | None] | None:
+    """The operation that left the repository holding ``directory`` with conflicts, and the short ID of the
+    commit it is applying, or None when no rebase, cherry-pick, revert or merge is in progress.
+
+    Read-only: it only resolves Git's state files and pseudo-refs.
+    """
+    def state(name: str) -> Path:
+        found = os.fsdecode((git_output(directory, "rev-parse", "--git-path", name) or b"").strip())
+        return directory / found  # an absolute path stays absolute
+
+    def short(ref: str) -> str | None:
+        found = git_output(directory, "rev-parse", "--verify", "--quiet", "--short", ref)
+        return found.decode("ascii").strip() if found else None
+
+    # rebase-apply is also git am's directory; "applying" marks am.
+    apply = state("rebase-apply")
+    if state("rebase-merge").is_dir() or (apply.is_dir() and not (apply / "applying").exists()):
+        return "rebase", short("REBASE_HEAD")
+    for kind, ref in (("cherry-pick", "CHERRY_PICK_HEAD"), ("revert", "REVERT_HEAD"), ("merge", "MERGE_HEAD")):
+        found = short(ref)
+        if found is not None:
+            return kind, found
+    return None
 
 
 def resolve(root: Path, revision: str) -> str | None:
