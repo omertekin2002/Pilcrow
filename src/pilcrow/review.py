@@ -11,6 +11,7 @@ import bisect
 import difflib
 import json
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -56,6 +57,77 @@ def where(part: str | None) -> str:
     return "" if part in (None, BODY) else f" in {part}"
 
 
+# Invisible characters
+
+# Format characters that show nothing in the text, so a line that gained or lost one looks
+# unchanged: their names as the review words them. A fixed table, not a unicodedata category
+# lookup, so every Python gives the same result. The zero-width non-joiner (U+200C) and joiner
+# (U+200D) are deliberately absent: they change how Persian, Indic and emoji text renders, so
+# adding or removing one is an ordinary change.
+INVISIBLE = {
+    "\u00ad": "soft hyphen",
+    "\u061c": "Arabic letter mark",
+    "\u200b": "zero-width space",
+    "\u200e": "left-to-right mark",
+    "\u200f": "right-to-left mark",
+    "\u202a": "left-to-right embedding",
+    "\u202b": "right-to-left embedding",
+    "\u202c": "pop directional formatting",
+    "\u202d": "left-to-right override",
+    "\u202e": "right-to-left override",
+    "\u2060": "word joiner",
+    "\u2066": "left-to-right isolate",
+    "\u2067": "right-to-left isolate",
+    "\u2068": "first strong isolate",
+    "\u2069": "pop directional isolate",
+    "\ufeff": "byte order mark",
+}
+INVISIBLE_CHAR = re.compile("[" + "".join(INVISIBLE) + "]")
+# Runs of invisible characters between (and around) the other characters of a line.
+VISIBLE_CHAR = re.compile("[^" + "".join(INVISIBLE) + "]")
+WITHOUT_INVISIBLE = str.maketrans("", "", "".join(INVISIBLE))
+NORMALIZATION = "Unicode normalization changed (the text is the same once composed)"
+
+
+def code_point(char: str) -> str:
+    return f"U+{ord(char):04X}"
+
+
+def visible(text: str) -> str:
+    """``text`` with each invisible character written as ⟨U+XXXX⟩."""
+    return INVISIBLE_CHAR.sub(lambda m: f"⟨{code_point(m[0])}⟩", text)
+
+
+def invisible_change(old: str, new: str) -> str | None:
+    """What changed between two different lines that read the same, or None for any other pair.
+
+    The lines read the same when they are equal once both are NFC-normalised and their
+    invisible characters (INVISIBLE) are removed. The result names each invisible character
+    added and removed, and says when the normalization changed.
+    """
+    a, b = unicodedata.normalize("NFC", old), unicodedata.normalize("NFC", new)
+    if old == new or a.translate(WITHOUT_INVISIBLE) != b.translate(WITHOUT_INVISIBLE):
+        return None
+    # The other characters are equal, so compare the invisible runs between them one by one.
+    added: Counter[str] = Counter()
+    removed: Counter[str] = Counter()
+    for run_a, run_b in zip(VISIBLE_CHAR.split(a), VISIBLE_CHAR.split(b), strict=True):
+        if run_a == run_b:
+            continue
+        count_a, count_b = Counter(run_a), Counter(run_b)
+        if count_a == count_b:  # the same characters in another order: all removed, all added
+            removed += count_a
+            added += count_b
+        else:
+            removed += count_a - count_b
+            added += count_b - count_a
+    parts = [f"{INVISIBLE[c]} ({code_point(c)}) added" for c in INVISIBLE if added[c]]
+    parts += [f"{INVISIBLE[c]} ({code_point(c)}) removed" for c in INVISIBLE if removed[c]]
+    if old.translate(WITHOUT_INVISIBLE) != new.translate(WITHOUT_INVISIBLE):
+        parts.append(NORMALIZATION)
+    return ", ".join(parts) or None
+
+
 # Word marks (--word-diff)
 
 # A replaced line pair is marked word by word only when its word tokens are at least this similar.
@@ -98,8 +170,12 @@ def word_marks(old: str, new: str) -> str:
     """``old`` turned into ``new``, with removed tokens as [-…-] and added tokens as {+…+}.
 
     Changes separated only by unchanged whitespace merge into one mark, so a changed
-    phrase reads as one edit. Dropping every {+…+} and the brackets of every [-…-]
-    gives back ``old``; dropping every [-…-] and the braces of every {+…+} gives ``new``.
+    phrase reads as one edit. Inside a mark, each invisible character (see INVISIBLE)
+    is written as ⟨U+XXXX⟩, so ``{+cof⟨U+200B⟩fee+}`` shows the zero-width space it adds;
+    text outside the marks is left as it is. Dropping every {+…+} and the brackets of
+    every [-…-] gives back ``old``, and dropping every [-…-] and the braces of every
+    {+…+} gives ``new``, once each ⟨U+XXXX⟩ inside a mark is read as its character.
+    Document text that itself holds ``⟨U+XXXX⟩`` inside a mark reads the same.
     """
     a, b = tokens(old), tokens(new)
     # Whitespace never starts a match (it would make long lines slow to align), but
@@ -135,7 +211,7 @@ def word_marks(old: str, new: str) -> str:
         if not changed:
             result.append(removed)
             continue
-        result.append((f"[-{removed}-]" if removed else "") + (f"{{+{added}+}}" if added else ""))
+        result.append((f"[-{visible(removed)}-]" if removed else "") + (f"{{+{visible(added)}+}}" if added else ""))
     return "".join(result)
 
 
@@ -492,6 +568,36 @@ def prose_diff(old: str, new: str, marks: bool = False) -> list[str]:
     if len(diff) > MAX_DIFF_LINES:
         lines.append(f"… {len(diff) - MAX_DIFF_LINES} more diff lines omitted")
     return lines
+
+
+def may_hide(prose: str) -> bool:
+    """True when ``prose`` holds an invisible character or is not NFC-normalised."""
+    return INVISIBLE_CHAR.search(prose) is not None or not unicodedata.is_normalized("NFC", prose)
+
+
+def invisible_lines(old: str, new: str, marks: bool = False) -> list[str]:
+    """One "~ line N: …" per changed prose line that differs from its old line only invisibly.
+
+    Lines pair as in ``prose_diff``: by position inside a replaced block with as many new
+    lines as old ones, on the alignment ``marks`` selects. N is the new line's number. Cut
+    at MAX_DIFF_LINES with a note.
+    """
+    if old == new or not (may_hide(old) or may_hide(new)):
+        return []
+    a, b = old.splitlines(), new.splitlines()
+    matcher = NumberedLines(a, b) if marks else ProseLines(a, b)
+    lines = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "replace" or i2 - i1 != j2 - j1:
+            continue
+        for offset in range(i2 - i1):
+            change = invisible_change(a[i1 + offset], b[j1 + offset])
+            if change is not None:
+                lines.append(f"~ line {j1 + offset + 1}: {change}")
+    shown = lines[:MAX_DIFF_LINES]
+    if len(lines) > MAX_DIFF_LINES:
+        shown.append(f"… {len(lines) - MAX_DIFF_LINES} more invisible changes omitted")
+    return shown
 
 
 def aligned(old: Sequence[Entry], new: Sequence[Entry],
@@ -958,7 +1064,8 @@ def change_run(old: Entry, new: Entry, _: int, __: int) -> str | None:
 
 @dataclass
 class Section:
-    """One metadata section: a title and its lines, each a self-contained statement."""
+    """One report section after the prose diff (invisible changes or metadata): a title and its
+    lines, each a self-contained statement."""
 
     title: str
     lines: list[str]
@@ -998,7 +1105,9 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
     # block-level equation moved across a chart: never report "no changes" then.
     objects_moved = (a.get("objects", []) != b.get("objects", [])
                      and all(objects_of(a, kind) == objects_of(b, kind) for kind in (True, False)))
+    invisible = invisible_lines(old.prose, new.prose, marks)
     found = [
+        Section("Invisible changes", invisible) if invisible else None,
         notice("Comments", comments_section(old_comments, new_comments), old_comments != new_comments),
         notice("Tracked changes", entries_section(old_tracked, new_tracked, describe_tracked),
                old_tracked != new_tracked),

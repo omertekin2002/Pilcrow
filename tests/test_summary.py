@@ -598,6 +598,20 @@ class SummaryTests(unittest.TestCase):
         with patch.object(summary, "BUDGET", budget):
             self.assertEqual(self.summarize(base, "full")[0].count("## Review: "), 1)
 
+    def test_an_invisible_change_is_explained_in_full_and_counted_in_outline(self) -> None:
+        """Issue #137: the summary uses the same report, so a zero-width space edit is named."""
+        make_docx(self.repo / "a.docx", paragraph("The café opened in 2020. It serves coffee."))
+        base = self.commit("first")
+        make_docx(self.repo / "a.docx", paragraph("The café opened in 2020. It serves cof\u200bfee."))
+        self.commit("second")
+        section = "### Invisible changes\n\n- `~` line 2\\: zero-width space (U+200B) added\n\n"
+        full, _ = self.summarize(base, "full")
+        self.assertIn("\n-It serves coffee.\n+It serves cof\u200bfee.\n```\n\n" + section, full)
+        marked, _ = self.summarize(base, "full", word_diff=True)
+        self.assertIn("\n~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.\n```\n\n" + section, marked)
+        outline, _ = self.summarize(base, "outline")
+        self.assertIn("- `a.docx` — changed: Prose changed, Invisible changes (1)\n", outline)
+
     def test_paths_are_code_spans(self) -> None:
         make_docx(self.repo / "a`b _c_.docx", paragraph("One."))
         base = self.commit("first")

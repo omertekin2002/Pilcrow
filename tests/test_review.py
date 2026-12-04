@@ -1420,6 +1420,108 @@ class ReviewTests(unittest.TestCase):
         for words in (b"[--word-diff] OLD NEW", b"[--word-diff] --rev REV", b"[-...-]", b"{+...+}", b"whole"):
             self.assertIn(words, help_text)
 
+    # Invisible changes (issue #137)
+
+    def invisible_reports(self) -> dict[tuple[str, bool], str]:
+        """The text and Markdown reports of old.docx -> new.docx, with and without --word-diff."""
+        reports = {}
+        for form in ("text", "markdown"):
+            for marks in (False, True):
+                result = self.pilcrow("review", "--format", form, *(["--word-diff"] if marks else []),
+                                      "old.docx", "new.docx", code=1)
+                self.assertEqual(result.stderr, b"")
+                reports[form, marks] = result.stdout.decode("utf-8")
+        for marks in (False, True):
+            assert_same_report(self, reports["text", marks], reports["markdown", marks])
+        return reports
+
+    def test_invisible_only_changes_are_explained(self) -> None:
+        old = "The café opened in 2020. It serves coffee."
+        first, second = " The café opened in 2020.", " It serves coffee."
+        tail = ("Coverage warnings (either side):\n"
+                "  Formatting and page layout are not compared; unchanged prose is not an identical document.\n\n"
+                "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).\n")
+        md_tail = ("### Coverage warnings (either side)\n\n"
+                   "- Formatting and page layout are not compared; unchanged prose is not an identical document.\n\n"
+                   "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).\n")
+        # new paragraph, plain diff lines, --word-diff lines, the Invisible changes entry and its Markdown bullet.
+        cases = {
+            "NFC to NFD": (old.replace("é", "e\u0301"),
+                           ["-The café opened in 2020.", "+The cafe\u0301 opened in 2020.", second],
+                           ["~ The [-café-]{+cafe\u0301+} opened in 2020.", second],
+                           "~ line 1: Unicode normalization changed (the text is the same once composed)",
+                           "- `~` line 1\\: Unicode normalization changed (the text is the same once composed)"),
+            "zero-width space": (old.replace("coffee", "cof\u200bfee"),
+                                 [first, "-It serves coffee.", "+It serves cof\u200bfee."],
+                                 [first, "~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}."],
+                                 "~ line 2: zero-width space (U+200B) added",
+                                 "- `~` line 2\\: zero-width space (U+200B) added"),
+            "soft hyphen": (old.replace("coffee", "cof\u00adfee"),
+                            [first, "-It serves coffee.", "+It serves cof\u00adfee."],
+                            [first, "~ It serves [-coffee-]{+cof⟨U+00AD⟩fee+}."],
+                            "~ line 2: soft hyphen (U+00AD) added",
+                            "- `~` line 2\\: soft hyphen (U+00AD) added"),
+            "byte order mark": ("\ufeff" + old,
+                                ["-The café opened in 2020.", "+\ufeffThe café opened in 2020.", second],
+                                ["~ {+⟨U+FEFF⟩+}The café opened in 2020.", second],
+                                "~ line 1: byte order mark (U+FEFF) added",
+                                "- `~` line 1\\: byte order mark (U+FEFF) added"),
+        }
+        make_docx(self.old, paragraph(old))
+        for name, (new, plain, marked, entry, bullet) in cases.items():
+            with self.subTest(name):
+                make_docx(self.new, paragraph(new))
+                reports = self.invisible_reports()
+                for marks, diff in ((False, plain), (True, marked)):
+                    head = "--- OLD\n+++ NEW\n@@ -1,2 +1,2 @@\n" + "\n".join(diff)
+                    self.assertEqual(reports["text", marks], (
+                        f"Review: old.docx → new.docx\n\nProse:\n{head}\n\nInvisible changes:\n{entry}\n\n" + tail))
+                    self.assertEqual(reports["markdown", marks], (
+                        f"## Review: `old.docx` → `new.docx`\n\n### Prose\n\n```diff\n{head}\n```\n\n"
+                        f"### Invisible changes\n\n{bullet}\n\n" + md_tail))
+                # Removing the character again is worded as removed.
+                make_docx(self.new, paragraph(old))
+                make_docx(self.old, paragraph(new))
+                self.assertIn("\n\nInvisible changes:\n" + entry.replace(" added", " removed") + "\n\n",
+                              self.invisible_reports()["text", False])
+                make_docx(self.old, paragraph(old))
+
+    def test_joiners_and_visible_edits_are_ordinary_changes(self) -> None:
+        cases = {
+            # Persian: the zero-width non-joiner changes how the word renders.
+            "ZWNJ": ("من می\u200cخواهم بروم.", "من میخواهم بروم.",
+                     "~ من [-می\u200cخواهم-]{+میخواهم+} بروم."),
+            # An emoji ZWJ sequence: one glyph becomes two.
+            "ZWJ": ("Team 👩\u200d💻 here.", "Team 👩💻 here.", "~ Team 👩[-\u200d-]💻 here."),
+            # An invisible change and a visible word edit on one line.
+            "visible edit": ("It serves coffee.", "It serves cof\u200bfee daily.",
+                             "~ It serves [-coffee-]{+cof⟨U+200B⟩fee daily+}."),
+        }
+        for name, (old, new, marked) in cases.items():
+            with self.subTest(name):
+                make_docx(self.old, paragraph(old))
+                make_docx(self.new, paragraph(new))
+                reports = self.invisible_reports()
+                for report in reports.values():
+                    self.assertNotIn("Invisible changes", report)
+                self.assertEqual(self.section(reports["text", False], "Prose"),
+                                 ["--- OLD", "+++ NEW", "@@ -1 +1 @@", f"-{old}", f"+{new}"])
+                self.assertEqual(self.section(reports["text", True], "Prose"),
+                                 ["--- OLD", "+++ NEW", "@@ -1 +1 @@", marked])
+
+    def test_several_invisible_changes_are_listed_in_document_order(self) -> None:
+        old = ["Alpha one.", "Kept.", "Bravo two.", "Charlie three."]
+        new = ["Alpha one.", "Kept.", "Bravo\u200b two\u00ad.", "Charlie th\u200bree."]
+        make_docx(self.old, "".join(paragraph(line) for line in old))
+        make_docx(self.new, paragraph("Added first.") + "".join(paragraph(line) for line in new))
+        reports = self.invisible_reports()
+        # Paragraphs are separated by blank lines, so the new prose has them on lines 7 and 9.
+        # Several kinds on one line join into one entry, in table (code point) order.
+        expected = ["~ line 7: soft hyphen (U+00AD) added, zero-width space (U+200B) added",
+                    "~ line 9: zero-width space (U+200B) added"]
+        for marks in (False, True):
+            self.assertEqual(self.section(reports["text", marks], "Invisible changes"), expected)
+
     # Inputs, errors and side effects
 
     def test_missing_or_malformed_input_exits_2_with_no_report(self) -> None:
@@ -1994,10 +2096,15 @@ class MarkdownEscapingTests(unittest.TestCase):
 
 
 def unmark(line: str, side: str) -> str:
-    """The old (``side`` "old") or new line a marked line was made from."""
+    """The old (``side`` "old") or new line a marked line was made from.
+
+    Inside a mark, each ⟨U+XXXX⟩ is read as its character (see ``word_marks``).
+    """
+    def inside(match: re.Match[str]) -> str:
+        return re.sub(r"⟨U\+([0-9A-F]{4,6})⟩", lambda m: chr(int(m[1], 16)), match[1])
     if side == "old":
-        return re.sub(r"\[-(.*?)-\]", r"\1", re.sub(r"\{\+.*?\+\}", "", line, flags=re.S), flags=re.S)
-    return re.sub(r"\{\+(.*?)\+\}", r"\1", re.sub(r"\[-.*?-\]", "", line, flags=re.S), flags=re.S)
+        return re.sub(r"\[-(.*?)-\]", inside, re.sub(r"\{\+.*?\+\}", "", line, flags=re.S), flags=re.S)
+    return re.sub(r"\{\+(.*?)\+\}", inside, re.sub(r"\[-.*?-\]", "", line, flags=re.S), flags=re.S)
 
 
 class WordMarksTests(unittest.TestCase):
@@ -2370,6 +2477,146 @@ class WordMarksTests(unittest.TestCase):
         self.assertEqual(number_key("| [span=2] 1. Scope. |"), "| [span=2] \0Scope. |")
         self.assertEqual(number_key("| \\[span=2] 1. Scope. |"), "| \\[span=2] 1. Scope. |")
         self.assertNotEqual(number_key("| [span=2] 1. Scope. |"), number_key("| 1. Scope. |"))
+
+
+class InvisibleChangeTests(unittest.TestCase):
+    """Issue #137: changed prose lines that differ only by invisible characters or normalization."""
+
+    def test_the_table_is_fixed_and_leaves_out_the_joiners(self) -> None:
+        from pilcrow.review import INVISIBLE
+        self.assertEqual(sorted(INVISIBLE), [
+            "\u00ad", "\u061c", "\u200b", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+            "\u2060", "\u2066", "\u2067", "\u2068", "\u2069", "\ufeff"])
+        self.assertNotIn("\u200c", INVISIBLE)
+        self.assertNotIn("\u200d", INVISIBLE)
+        self.assertEqual(INVISIBLE["\u200b"], "zero-width space")
+        self.assertEqual(INVISIBLE["\ufeff"], "byte order mark")
+        self.assertEqual(INVISIBLE["\u00ad"], "soft hyphen")
+
+    def test_invisible_change_wording(self) -> None:
+        from pilcrow.review import invisible_change
+        nfc = "The café opened."
+        nfd = nfc.replace("é", "e\u0301")
+        cases = {
+            ("coffee", "cof\u200bfee"): "zero-width space (U+200B) added",
+            ("cof\u200bfee", "coffee"): "zero-width space (U+200B) removed",
+            ("cof\u200bfee", "cof\u00adfee"): "soft hyphen (U+00AD) added, zero-width space (U+200B) removed",
+            ("cof\u00adfee", "cof\u200bfee"): "zero-width space (U+200B) added, soft hyphen (U+00AD) removed",
+            # A zero-width space that moved is removed in one place and added in another.
+            ("cof\u200bfee", "coff\u200bee"): "zero-width space (U+200B) added, zero-width space (U+200B) removed",
+            ("a\u200e\u200fb", "a\u200f\u200eb"): ("left-to-right mark (U+200E) added, right-to-left mark (U+200F) added, "
+                                                  "left-to-right mark (U+200E) removed, right-to-left mark (U+200F) removed"),
+            ("a\u200b\u200bb", "a\u200bb"): "zero-width space (U+200B) removed",
+            # Added kinds first, then removed ones, each in table (code point) order.
+            ("abc", "\u202eabc\u202c"): ("pop directional formatting (U+202C) added, "
+                                         "right-to-left override (U+202E) added"),
+            ("x", "\u2066x\u2069\u2060\u061c"): ("Arabic letter mark (U+061C) added, word joiner (U+2060) added, "
+                                                 "left-to-right isolate (U+2066) added, pop directional isolate (U+2069) added"),
+            (nfc, nfd): "Unicode normalization changed (the text is the same once composed)",
+            (nfd, nfc): "Unicode normalization changed (the text is the same once composed)",
+            (nfc, "\ufeff" + nfd): ("byte order mark (U+FEFF) added, "
+                                    "Unicode normalization changed (the text is the same once composed)"),
+            # Hangul syllables and their conjoining jamo.
+            ("한국", "\u1112\u1161\u11ab\u1100\u116e\u11a8"): "Unicode normalization changed (the text is the same once composed)",
+        }
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                self.assertEqual(invisible_change(old, new), expected)
+        for old, new in [
+            ("same", "same"),
+            ("coffee", "toffee"),
+            ("coffee", "cof\u200bfee."),
+            # Joiners are never invisible changes.
+            ("می\u200cخواهم", "میخواهم"), ("👩\u200d💻", "👩💻"), ("a\u200cb", "a\u200db"),
+            # Lookalikes are visible changes for this purpose.
+            ("non-breaking", "non\u2011breaking"), ("a", "\u0430"), ("A", "\uff21"),
+            # NFC comes first: a zero-width space between a letter and its accent keeps them apart.
+            ("é", "e\u200b\u0301"),
+            # Only NFC: compatibility forms (NFKC) are visible changes.
+            ("fi", "\ufb01"), ("2", "\u00b2"),
+        ]:
+            with self.subTest(old=old, new=new):
+                self.assertIsNone(invisible_change(old, new))
+
+    def test_visible_marks_only_inside_word_marks(self) -> None:
+        from pilcrow.review import paired, visible, word_marks
+        self.assertEqual(visible("a\u200bb\ufeff\u200c\u200d"), "a⟨U+200B⟩b⟨U+FEFF⟩\u200c\u200d")
+        self.assertEqual(word_marks("It serves coffee.", "It serves cof\u200bfee."),
+                         "It serves [-coffee-]{+cof⟨U+200B⟩fee+}.")
+        self.assertEqual(word_marks("\u200bOld one.", "\u200bNew one."), "\u200b[-Old-]{+New+} one.")
+        self.assertEqual(word_marks("x\u202e y", "x y"), "x[-⟨U+202E⟩-] y")
+        self.assertEqual(paired(["\ufeffThe café."], ["The café."]), ["~ [-⟨U+FEFF⟩-]The café."])
+
+    def test_round_trip_with_invisible_characters(self) -> None:
+        """word_marks still round-trips, once each ⟨U+XXXX⟩ inside a mark is read as its character."""
+        from pilcrow.review import INVISIBLE, word_marks
+        pieces = [*INVISIBLE, "\u200c", "\u200d", "\u0301", "e", "é", "cat", "東", "42", " ", ".", "-", "+", "(", "👩"]
+        rng = random.Random(137)
+        for _ in range(3000):
+            old = "".join(rng.choice(pieces) for _ in range(rng.randrange(14)))
+            new = list(old)
+            for _ in range(rng.randrange(4)):
+                at = rng.randrange(len(new) + 1)
+                new[at:at + rng.randrange(3)] = rng.choice(pieces)
+            new_line = "".join(new)
+            with self.subTest(old=old, new=new_line):
+                marked = word_marks(old, new_line)
+                self.assertEqual(unmark(marked, "old"), old, marked)
+                self.assertEqual(unmark(marked, "new"), new_line, marked)
+                self.assertFalse(set(re.sub(r"\[-.*?-\]|\{\+.*?\+\}", "", marked, flags=re.S)) - set(old + new_line))
+
+    def test_reports_without_invisible_differences_are_unchanged(self) -> None:
+        """With no table character and no normalization-only pair, marks and the section are as before #137."""
+        import unicodedata
+        from unittest import mock
+
+        from pilcrow import review
+        pieces = ["the", "cat", "Größe", "é", "e", "\u0301", "\u0308", "\u200c", "\u200d", "\u2011", "\u0430",
+                  "東京", "본", "می", "हिन्दी", "42", " ", "  ", ",", ".", "-", "+", "[", "{", "👩", "|"]
+        rng = random.Random(1370)
+        checked = 0
+        for _ in range(1500):
+            old = ["".join(rng.choice(pieces) for _ in range(rng.randrange(8))) for _ in range(rng.randrange(1, 6))]
+            new = list(old)
+            for _ in range(rng.randrange(1, 4)):
+                at = rng.randrange(len(new) + 1)
+                new[at:at + rng.randrange(2)] = ["".join(rng.choice(pieces) for _ in range(rng.randrange(8)))]
+            if any(x != y and unicodedata.normalize("NFC", x) == unicodedata.normalize("NFC", y)
+                   for x in old for y in new):
+                continue
+            checked += 1
+            a, b = "\n".join(old), "\n".join(new)
+            with self.subTest(old=old, new=new):
+                for marks in (False, True):
+                    self.assertEqual(review.invisible_lines(a, b, marks), [])
+                    diff = review.prose_diff(a, b, marks)
+                    with mock.patch.object(review, "visible", lambda text: text):
+                        self.assertEqual(review.prose_diff(a, b, marks), diff)
+        self.assertGreater(checked, 1000)
+
+    def test_the_section_is_capped(self) -> None:
+        from unittest import mock
+
+        from pilcrow import review
+        old = "\n".join(f"Line {n}." for n in range(5))
+        new = "\n".join(f"Line\u200b {n}." for n in range(5))
+        self.assertEqual(len(review.invisible_lines(old, new)), 5)
+        with mock.patch.object(review, "MAX_DIFF_LINES", 3):
+            self.assertEqual(review.invisible_lines(old, new), [
+                "~ line 1: zero-width space (U+200B) added", "~ line 2: zero-width space (U+200B) added",
+                "~ line 3: zero-width space (U+200B) added", "… 2 more invisible changes omitted"])
+
+    def test_only_blocks_with_as_many_new_lines_as_old_pair(self) -> None:
+        from pilcrow.review import invisible_lines
+        # Two lines replaced by three: nothing pairs, so nothing is explained.
+        self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nCharlie.\nDelta."), [])
+        # A line added next to an invisible edit leaves the edit a 1:1 replacement, which pairs.
+        self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nBravo.\nCharlie."),
+                         ["~ line 1: zero-width space (U+200B) added"])
+        # Renumbered clauses pair under --word-diff only, where they are visible edits anyway.
+        old, new = "1. Scope.\n2. Te\u200brm.", "1. Scope.\n3. Term."
+        self.assertEqual(invisible_lines(old, new, True), [])
+        self.assertEqual(invisible_lines(old, new, False), [])
 
 
 class ProseAlignmentTests(unittest.TestCase):

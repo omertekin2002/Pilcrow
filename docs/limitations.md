@@ -269,6 +269,31 @@ Long texts are shortened to 80 characters for display.
   Thai, Lao, Khmer, Myanmar and other scripts without spaces keep each run up to the
   next space or punctuation mark as one word: there are no syllable or dictionary
   word boundaries for them.
+- Prose keeps invisible characters and the document's own Unicode normalization,
+  so a line can change without any visible difference. Since v0.1.14,
+  `pilcrow review` lists each such line under **Invisible changes**, by its new
+  line number: a changed line pair that is equal once both lines are NFC-normalised
+  and stripped of the soft hyphen (U+00AD), zero-width space (U+200B), word joiner
+  (U+2060), byte order mark (U+FEFF), direction marks (U+200E, U+200F, U+061C) and
+  bidirectional embedding, override and isolate controls (U+202A–U+202E,
+  U+2066–U+2069), as in `~ line 2: zero-width space (U+200B) added` or
+  `~ line 1: Unicode normalization changed (the text is the same once composed)`.
+  The list is a fixed table, so every Python gives the same result. The zero-width
+  non-joiner and joiner (U+200C, U+200D) are never on it, because they change how
+  Persian, Indic and emoji text renders. Lines pair as in the prose diff, by
+  position inside a block of replaced lines with as many new lines as old ones, so
+  an invisible edit inside a block whose line count changed is not explained. A line with
+  any visible edit gets no entry. Lookalike characters (a non-breaking hyphen
+  U+2011 for `-`, a Cyrillic `а` for a Latin `a`, different quote marks) are not
+  detected, nor are invisible characters in comments, link labels, alt text or
+  other metadata. Companions are unchanged: `git diff` and GitHub Desktop still
+  show the raw characters.
+- With `--word-diff`, each character from that table inside a `[-…-]` or `{+…+}`
+  mark is written as `⟨U+XXXX⟩`, so `{+cof⟨U+200B⟩fee+}` or `{+⟨U+FEFF⟩+}`; text
+  outside the marks, and plain `review`'s `-`/`+` lines, keep the raw characters.
+  Reading each `⟨U+XXXX⟩` back as its character gives the old and new lines again,
+  but document text that already contains `⟨U+200B⟩` reads the same as an
+  escaped zero-width space: the brackets are not escaped.
 - This is English-oriented, not universal sentence detection. The abbreviation
   rules know only English forms ending in `.`, so a non-English abbreviation
   (`Nr. 5`, `рис. 5`, `डॉ. शर्मा`) can split too soon. Unknown abbreviations
