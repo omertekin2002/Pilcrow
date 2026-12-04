@@ -1859,7 +1859,8 @@ class CLITests(unittest.TestCase):
         make_docx(new, f'<w:p>{run("Terms apply. ")}{continued("2", "4", display="")}</w:p>')
         result = self.cli("review", old, new, code=1)
         self.assertIn("-Continued on next page", result.stdout)
-        self.assertNotIn("13", result.stdout)
+        # Skip the Review header line, whose temporary directory name can contain "13".
+        self.assertNotIn("13", result.stdout.split("\n", 1)[1])
 
     def test_changing_a_nested_field_code_is_stale_through_fields(self) -> None:
         source = self.root / "essay.docx"

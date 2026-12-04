@@ -28,9 +28,9 @@ CLOSING_GUILLEMET = r"[»›](?!\w)"
 # mark "፧", the Myanmar section mark "။" and the Khmer khan "។". The Greek question mark (";"
 # after NFC) and the Tibetan shad, which also separates phrases, are left out.
 LATIN_STOPS = ".!?…\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
-# A full-width terminator; a full-width full stop before a digit is a decimal point ("３．５").
-FULL_WIDTH_STOP = r"(?:[。！？]|．(?!\d))"
-ANY_STOP = rf"(?:[{LATIN_STOPS}。！？]|．(?!\d))"
+# A full-width terminator; a full-width full stop between digits is a decimal point ("３．５").
+FULL_WIDTH_STOP = r"(?:[。！？]|(?!(?<=\d)．\d)．)"
+ANY_STOP = rf"(?:[{LATIN_STOPS}。！？]|(?!(?<=\d)．\d)．)"
 FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
 # reference brackets and closing guillemets with the sentence. Decimal points have no following space.

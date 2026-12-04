@@ -19,9 +19,9 @@ rather than advising to finish saving:
 | Empty (0-byte) file | `the file is empty; if it is still being saved, finish saving and retry` |
 | Anything else that is not a ZIP | `not a ZIP-based DOCX package; finish saving, check permissions, and retry` |
 
-Encrypted and legacy files are told apart by the stream names in the OLE file's
-directory, read within a fixed budget of 64 sectors; a damaged or truncated
-directory gives the general OLE message. Pilcrow never decrypts a file, reads a
+Encrypted and legacy files are told apart by the stream names directly under the
+OLE file's root storage, read within a fixed budget of 64 sectors; a damaged or
+truncated directory gives the general OLE message. Pilcrow never decrypts a file, reads a
 `.doc`, or runs Git LFS. A damaged or half-written ZIP keeps the ZIP library's
 own message with the same advice.
 
@@ -185,8 +185,8 @@ Long texts are shortened to 80 characters for display.
   word (`Er ging. »Komm!«`) opens the next sentence, as does `«`. A straight `"` or
   `'` after a space also opens the next sentence (`end. "Next`).
 - The Chinese and Japanese terminators `。`, `！`, `？`, and `．` end a sentence with no
-  whitespace after them, so `中文句子一。中文句子二！` is two lines. A `．` before a
-  digit is a decimal point (`３．５`). When closers such as `」`, `』`, `）`, `】`,
+  whitespace after them, so `中文句子一。中文句子二！` is two lines. A `．` between
+  digits is a decimal point (`３．５`). When closers such as `」`, `』`, `）`, `】`,
   `〉`, `》`, `”`, or `’` follow, they stay with the sentence, which then ends only
   where whitespace follows them: `「こんにちは。」と言った。` is one line, while
   `「はい。」 次の文。` is two. A run of terminators that mixes these with `.`, `!`,

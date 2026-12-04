@@ -251,6 +251,45 @@ class PictureLineTests(unittest.TestCase):
         self.assertNotIn("Unsupported AlternateContent: content is not rendered in prose; inspect the DOCX in Word.",
                          meta["warnings"])
 
+    def test_picture_runs_in_alternate_content_show_their_lines_without_warnings(self) -> None:
+        wrapped = (f'<w:p>{run("Before ")}<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+                   f'<w:r><w:rPr><w:noProof/></w:rPr>{figure(descr="One")}</w:r>{in_run(figure("rId6", "Two"))}'
+                   f'</mc:Choice><mc:Fallback>{in_run(vml_picture("rId5"))}</mc:Fallback></mc:AlternateContent>'
+                   f'{run(" after.")}</w:p>')
+        prose, meta = self.export(wrapped, media={"image1.png": PNG, "image2.jpg": JPEG},
+                                  relationships=image_rel("rId5", "media/image1.png") + image_rel("rId6", "media/image2.jpg"))
+        self.assertEqual(prose, f"Before [Image {short_hash(PNG)}: One] [Image {short_hash(JPEG)}: Two] after.\n")
+        self.assertEqual([w for w in meta["warnings"] if "Unsupported" in w], [])
+        # Run properties on a picture-only run are still audited (e.g. hidden text).
+        vanished = (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+                    f'<w:r><w:rPr><w:vanish/></w:rPr>{figure(descr="One")}</w:r></mc:Choice>'
+                    f'<mc:Fallback>{in_run(vml_picture("rId5"))}</mc:Fallback></mc:AlternateContent></w:p>')
+        _, meta = self.export(vanished)
+        self.assertIn("Hidden text is included; visibility formatting is not applied.", meta["warnings"])
+        # A run mixing text with a picture is not picture-only and keeps its placeholder.
+        mixed = (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+                 f'<w:r><w:t>Caption</w:t>{figure(descr="One")}</w:r></mc:Choice>'
+                 f'<mc:Fallback>{in_run(vml_picture("rId5"))}</mc:Fallback></mc:AlternateContent></w:p>')
+        prose, meta = self.export(mixed)
+        self.assertEqual(prose, "[Unsupported AlternateContent]\n")
+        self.assertIn("Unsupported AlternateContent: content is not rendered in prose; inspect the DOCX in Word.",
+                      meta["warnings"])
+        # Non-picture runs in mc:AlternateContent (such as a chart run) keep their existing audit warnings.
+        chart_xml = ('<w:drawing><wp:inline xmlns:wp="' + WP + '"><a:graphic xmlns:a="' + A + '">'
+                     '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                     '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="chart"/>'
+                     '</a:graphicData></a:graphic></wp:inline></w:drawing>')
+        chart_alt = (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="c14">{in_run(chart_xml)}'
+                     f'</mc:Choice><mc:Fallback>{in_run(vml_picture("rId5"))}</mc:Fallback></mc:AlternateContent></w:p>')
+        chart_part = ('<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                      '<c:chart><c:title><c:tx><c:rich><a:p xmlns:a="' + A + '"><a:r><a:t>Sales</a:t></a:r></a:p>'
+                      '</c:rich></c:tx></c:title></c:chart></c:chartSpace>')
+        _, meta = self.export(chart_alt, extra={"word/charts/chart1.xml": chart_part},
+                              relationships=image_rel("rId5", "media/image1.png")
+                              + f'<Relationship Id="chart" Type="{R}/chart" Target="charts/chart1.xml"/>')
+        self.assertIn("Unsupported XML construct AlternateContent; content may be omitted or approximate.",
+                      meta["warnings"])
+
     def test_hidden_and_deleted_pictures_show_nothing(self) -> None:
         deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="A">{in_run(figure(descr="Gone"))}</w:del></w:p>'
         # A picture in the result of a field nested in another field's code, which Word never shows.

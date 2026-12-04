@@ -762,6 +762,23 @@ def picture_drawing(node: Element) -> bool:
     return bool(frames) and all(len(frame) and all(item.tag == PICTURE for item in frame) for frame in frames)
 
 
+def branch_drawings(branch: Element) -> list[Element] | None:
+    """The drawings of an mc:AlternateContent copy holding only w:drawing elements (directly or in
+    w:r runs with no other content than w:rPr), else None."""
+    drawings: list[Element] = []
+    for child in branch:
+        if child.tag == w("drawing"):
+            drawings.append(child)
+        elif child.tag == w("r"):
+            items = [item for item in child if item.tag != w("rPr")]
+            if not items or any(item.tag != w("drawing") for item in items):
+                return None
+            drawings.extend(items)
+        else:
+            return None
+    return drawings or None
+
+
 def picture_line(entry: dict[str, Any]) -> str:
     """A picture's prose: ``[Image <hash>: <label>]`` from its recorded image entry, where the hash
     is the first 8 hex digits of its media part's SHA-256, or ``linked`` for an external picture
@@ -1123,12 +1140,12 @@ class Reader:
 
     def picture_drawings(self, node: Element) -> list[Element] | None:
         """The drawings of a w:drawing that holds only pictures, or of an mc:AlternateContent whose
-        chosen copy holds only such drawings; None for anything else."""
+        chosen copy holds only such drawings (directly or in picture-only runs); None for anything else."""
         if node.tag == w("drawing"):
-            drawings = [node]
+            drawings: list[Element] | None = [node]
         else:
             copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
-            drawings = [] if copy is None else list(copy)
+            drawings = None if copy is None else branch_drawings(copy)
         return drawings if drawings and all(picture_drawing(drawing) for drawing in drawings) else None
 
     def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
@@ -1591,7 +1608,7 @@ class Reader:
             if rid and not rel:
                 self.warn("Some hyperlink relationships are missing; destinations may be incomplete.")
             visible = "".join(self.inline(child) for child in node)
-            self.links.append({"text": normalize(plain(visible)), "target": target, "part": self.part})
+            self.record_link(target, visible)
             return visible
         if tag == w("fldChar"):
             kind = attr(node, "fldCharType")
@@ -1637,7 +1654,8 @@ class Reader:
                     self.volatile_simple -= volatile
             else:
                 value = "".join(self.inline(child) for child in node)
-            self.record_field_link(instruction, value)
+            if (link_target := hyperlink_target(instruction)) is not None:
+                self.record_link(link_target, value)
             return value
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
@@ -1753,15 +1771,13 @@ class Reader:
         field = self.field_stack.pop()
         instruction = "".join(field.instruction)
         self.record_field(instruction, field.form)
-        # The result as prose shows it: the story text since its separate; nothing when hidden.
-        shown = "" if field.result is None or field.hidden else "".join(self.story[field.result:])
-        self.record_field_link(instruction, shown)
-
-    def record_field_link(self, instruction: str, shown: str) -> None:
-        """Record a HYPERLINK field, where it ends, as a link like a w:hyperlink: its result as
-        prose shows it, and its destination from its instruction."""
         if (target := hyperlink_target(instruction)) is not None:
-            self.links.append({"text": normalize(plain(shown)), "target": target, "part": self.part})
+            # The result as prose shows it: the story text since its separate; nothing when hidden.
+            shown = "" if field.result is None or field.hidden else "".join(self.story[field.result:])
+            self.record_link(target, shown)
+
+    def record_link(self, target: str, shown: str) -> None:
+        self.links.append({"text": normalize(plain(shown)), "target": target, "part": self.part})
 
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
@@ -2188,9 +2204,15 @@ class Reader:
                 for child in branch:
                     visit(child, math)
                 return
-            if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None \
-                    and len(copy) and all(self.recognised_drawing(child) for child in copy):
-                return  # the copy whose images and objects are recorded holds only recognised graphics
+            if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None:
+                if len(copy) and all(self.recognised_drawing(child) for child in copy):
+                    return  # the copy whose images and objects are recorded holds only recognised graphics
+                if (drawings := branch_drawings(copy)) is not None and all(picture_drawing(drawing) for drawing in drawings):
+                    for child in copy:
+                        if child.tag == w("r"):
+                            for prop in child.findall("w:rPr", NS):
+                                visit(prop, math)
+                    return  # a picture-only copy (including picture-only runs) shows its pictures in prose
             if self.recognised_drawing(node):
                 return  # inline() notes the picture, chart or diagram; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
@@ -2485,7 +2507,7 @@ class Reader:
 
 
 def ole_names(read: Callable[[int, int], bytes], size: int, names: set[str]) -> None:
-    """Add the names in an OLE compound file's directory to ``names``, as far as it can be read.
+    """Add the stream names directly under an OLE compound file's root storage to ``names``.
 
     ``read(offset, length)`` reads from the file, which is ``size`` bytes long. Reads at most
     MAX_OLE_SECTORS sectors; raises ValueError (or struct.error) at the first
@@ -2499,8 +2521,9 @@ def ole_names(read: Callable[[int, int], bytes], size: int, names: set[str]) -> 
     (shift,) = struct.unpack_from("<H", header, 0x1E)
     if (major, shift) not in ((3, 9), (4, 12)):
         raise ValueError("unknown sector size")
-    sector = 1 << shift
+    sector: int = 1 << int(shift)
     per_sector = sector // 4
+    per_directory = sector // 128
     (first_directory,) = struct.unpack_from("<I", header, 0x30)
     (next_difat,) = struct.unpack_from("<I", header, 0x44)
     difat = list(struct.unpack_from("<109I", header, 0x4C))  # where the FAT sectors are
@@ -2529,16 +2552,49 @@ def ole_names(read: Callable[[int, int], bytes], size: int, names: set[str]) -> 
             fat[index] = load(difat[index])
         return int(struct.unpack_from("<I", fat[index], slot * 4)[0])
 
-    seen: set[int] = set()
-    current = first_directory
-    while current < OLE_END and current not in seen:
+    directory: list[bytes] = []
+    seen_sectors: set[int] = set()
+    next_directory: int | None = first_directory
+    last_sector = first_directory
+
+    def entry(number: int) -> bytes:
+        nonlocal next_directory, last_sector
+        sector_index, slot = divmod(number, per_directory)
+        if sector_index >= MAX_OLE_SECTORS:
+            raise ValueError("directory entry out of range")
+        while len(directory) <= sector_index:
+            current = following(last_sector) if next_directory is None else next_directory
+            next_directory = None
+            if current >= OLE_END or current in seen_sectors:
+                raise ValueError("directory chain ended")
+            seen_sectors.add(current)
+            directory.append(load(current))
+            last_sector = current
+        start = slot * 128
+        return directory[sector_index][start:start + 128]
+
+    root = entry(0)
+    if root[66] != 5:  # entry 0 is the root storage; its child is the root of its direct-children tree
+        raise ValueError("missing root storage")
+    (child,) = struct.unpack_from("<I", root, 76)
+    seen: set[int] = {0}
+    stack = [child] if child < OLE_END else []
+    while stack:
+        current = stack.pop()
+        if current >= OLE_END or current in seen:
+            continue
         seen.add(current)
-        entries = load(current)
-        for start in range(0, sector, 128):
-            length, kind = struct.unpack_from("<HB", entries, start + 64)
-            if kind in (1, 2) and 2 <= length <= 64 and length % 2 == 0:  # a storage or a stream
-                names.add(entries[start:start + length - 2].decode("utf-16-le", "replace"))
-        current = following(current)
+        raw = entry(current)
+        length, kind = struct.unpack_from("<HB", raw, 64)
+        if kind not in (1, 2):  # storage or stream
+            continue
+        left, right = struct.unpack_from("<II", raw, 68)
+        if left < OLE_END:
+            stack.append(left)
+        if right < OLE_END:
+            stack.append(right)
+        if kind == 2 and 2 <= length <= 64 and length % 2 == 0:
+            names.add(raw[:length - 2].decode("utf-16-le", "replace"))
 
 
 def not_a_package(stream: BinaryIO, committed: bool) -> tuple[str | None, bytes]:

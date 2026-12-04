@@ -86,9 +86,10 @@ FULL_WIDTH_CLOSERS = "」』）】〉》”’\"')]»›"
 
 
 def full_width_stop(line: str, index: int) -> bool:
-    """Whether ``line[index]`` ends a Chinese or Japanese sentence; "．" before a digit is a decimal point."""
+    """Whether ``line[index]`` ends a Chinese or Japanese sentence; "．" between digits is a decimal point."""
     char = line[index]
-    return char in "。！？" or (char == "．" and not line[index + 1:index + 2].isdecimal())
+    return char in "。！？" or (char == "．" and not (
+        index > 0 and line[index - 1].isdecimal() and line[index + 1:index + 2].isdecimal()))
 
 
 def closing_guillemet(line: str, index: int) -> bool:
@@ -238,6 +239,8 @@ CHANGED_BY_122 = {
         "中文句子一。", "中文句子二！", "中文句子三？", "日本語の文です。", "次の文です。"],
     "本当？！ はい。。。 いいえ。": ["本当？！", "はい。。。", "いいえ。"],
     "全角の句点．次の文．": ["全角の句点．", "次の文．"],
+    "ここで終了．2026年に再開します。": ["ここで終了．", "2026年に再開します。"],
+    "値は３．次の文。": ["値は３．", "次の文。"],
     "他说：“好。”然后走了。 iPhone は便利です。macOS も。": [
         "他说：“好。”然后走了。", "iPhone は便利です。", "macOS も。"],
     "（注。） 次。": ["（注。）", "次。"],

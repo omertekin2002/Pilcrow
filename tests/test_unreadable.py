@@ -44,10 +44,10 @@ EMPTY = "cannot read DOCX: the file is empty; if it is still being saved, finish
 NOT_ZIP = "cannot read DOCX: not a ZIP-based DOCX package; finish saving, check permissions, and retry"
 
 
-def entry(name: str, kind: int) -> bytes:
-    """One 128-byte directory entry: a storage (1), stream (2) or root (5) with no siblings or data."""
+def entry(name: str, kind: int, *, left: int = FREE, right: int = FREE, child: int = FREE) -> bytes:
+    """One 128-byte directory entry: a storage (1), stream (2) or root (5) with sibling/child links."""
     encoded = (name + "\0").encode("utf-16-le")
-    return (encoded.ljust(64, b"\0") + struct.pack("<HBB3I", len(encoded), kind, 1, FREE, FREE, FREE)).ljust(128, b"\0")
+    return (encoded.ljust(64, b"\0") + struct.pack("<HBB3I", len(encoded), kind, 1, left, right, child)).ljust(128, b"\0")
 
 
 def header(version: int, first_directory: int, difat: list[int], first_difat: int = END, difat_sectors: int = 0) -> bytes:
@@ -57,14 +57,13 @@ def header(version: int, first_directory: int, difat: list[int], first_difat: in
     return (fields + struct.pack("<109I", *difat, *[FREE] * (109 - len(difat)))).ljust(1 << shift, b"\0")
 
 
-def ole(*streams: str, version: int = 3, skip: int = 0) -> bytes:
-    """A minimal OLE compound file whose root storage lists ``streams``.
+def ole_entries(entries: list[bytes], *, version: int = 3, skip: int = 0) -> bytes:
+    """A minimal OLE compound file whose directory holds ``entries``.
 
     The FAT is sector 0; the directory starts ``skip`` empty sectors later and
     spans as many chained sectors as its entries need.
     """
     sector = 512 if version == 3 else 4096
-    entries = [entry("Root Entry", 5), *(entry(name, 2) for name in streams)]
     per_sector = sector // 128
     count = max(1, -(-len(entries) // per_sector))
     first = 1 + skip
@@ -74,6 +73,14 @@ def ole(*streams: str, version: int = 3, skip: int = 0) -> bytes:
         fat[first + i] = first + i + 1 if i < count - 1 else END
     directory = b"".join(entries).ljust(count * sector, b"\0")
     return header(version, first, [0]) + struct.pack(f"<{sector // 4}I", *fat) + bytes(skip * sector) + directory
+
+
+def ole(*streams: str, version: int = 3, skip: int = 0) -> bytes:
+    """A minimal OLE compound file whose root storage lists ``streams`` in its sibling tree."""
+    entries = [entry("Root Entry", 5, child=1 if streams else FREE)]
+    for i, name in enumerate(streams, start=1):
+        entries.append(entry(name, 2, right=i + 1 if i < len(streams) else FREE))
+    return ole_entries(entries, version=version, skip=skip)
 
 
 def ole_with_difat() -> bytes:
@@ -90,7 +97,8 @@ def ole_with_difat() -> bytes:
     data[1024:1536] = struct.pack("<128I", *fat)
     start = (directory + 1) * 512
     # Four entries fill the first directory sector; the Word stream is in the second.
-    first = entry("Root Entry", 5) + b"".join(entry(f"Stream{i}", 2) for i in range(3))
+    first = (entry("Root Entry", 5, child=1)
+             + b"".join(entry(f"Stream{i}", 2, right=i + 2) for i in range(3)))
     data[start:start + 1024] = (first + entry("WordDocument", 2)).ljust(1024, b"\0")
     return bytes(data)
 
@@ -140,6 +148,33 @@ class DetectionTests(unittest.TestCase):
     def test_encrypted_wins_over_a_word_stream(self) -> None:
         self.assertEqual(classify(ole("WordDocument", "EncryptedPackage")), ENCRYPTED.removeprefix("cannot read DOCX: "))
 
+    def test_only_streams_directly_under_the_root_storage_classify(self) -> None:
+        # An Excel file with an embedded Word document holds WordDocument inside a nested storage,
+        # not under the root storage, so it stays a general OLE compound file.
+        embedded_word = ole_entries([
+            entry("Root Entry", 5, child=1),
+            entry("Workbook", 2, right=2),
+            entry("MBD00000001", 1, child=3),
+            entry("WordDocument", 2),
+        ])
+        self.assertEqual(classify(embedded_word), OLE.removeprefix("cannot read DOCX: "))
+        # A storage directly under root named WordDocument is not a WordDocument stream.
+        word_storage = ole_entries([
+            entry("Root Entry", 5, child=1),
+            entry("WordDocument", 1, right=2),
+            entry("Workbook", 2),
+        ])
+        self.assertEqual(classify(word_storage), OLE.removeprefix("cannot read DOCX: "))
+        # Sibling streams past a root-level storage (such as \x06DataSpaces) are still reached.
+        past_storage = ole_entries([
+            entry("Root Entry", 5, child=1),
+            entry("\x06DataSpaces", 1, left=2, right=3, child=4),
+            entry("EncryptionInfo", 2),
+            entry("EncryptedPackage", 2),
+            entry("WordDocument", 2),
+        ])
+        self.assertEqual(classify(past_storage), ENCRYPTED.removeprefix("cannot read DOCX: "))
+
     def test_hostile_and_truncated_files_fall_back(self) -> None:
         """Every truncation and many corruptions of the fixtures classify without raising."""
         ole_messages = {m.removeprefix("cannot read DOCX: ") for m in (ENCRYPTED, LEGACY, OLE)}
@@ -165,9 +200,17 @@ class DetectionTests(unittest.TestCase):
             self.assertIn(classify(bytes(data)), ole_messages)
 
     def test_a_directory_loop_stops(self) -> None:
-        data = bytearray(ole("Stream", skip=0))
-        struct.pack_into("<I", data, 512 + 4, 1)  # the directory sector points back to itself
+        # Five entries force reading a second directory sector; loop sector 1 back to itself.
+        data = bytearray(ole("Stream0", "Stream1", "Stream2", "Stream3", skip=0))
+        struct.pack_into("<I", data, 512 + 4, 1)
         self.assertEqual(classify(bytes(data)), OLE.removeprefix("cannot read DOCX: "))
+        # A cycle in the root storage's sibling tree also stops.
+        sibling_loop = ole_entries([
+            entry("Root Entry", 5, child=1),
+            entry("First", 2, right=2),
+            entry("Second", 2, left=1),
+        ])
+        self.assertEqual(classify(sibling_loop), OLE.removeprefix("cannot read DOCX: "))
 
     def test_a_readable_document_reads_the_same_from_a_file_and_from_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
