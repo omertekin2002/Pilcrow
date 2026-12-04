@@ -483,6 +483,84 @@ class ReviewAllTests(unittest.TestCase):
                 self.assertTrue(stderr.startswith(message), stderr)
         self.assertEqual(self.state(), before)
 
+    def conflicted_merge(self) -> None:
+        """A merge stopped with a.docx and "docs/b c.docx" conflicted; main alone changed c.docx."""
+        (self.repo / ".gitattributes").write_text("*.[dD][oO][cC][xX] -merge\n", encoding="utf-8")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, "The supplier shall deliver the goods within 30 days.")
+        self.doc("c.docx", "Unchanged on feature.")
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, "The supplier may deliver the goods within 30 days.")
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, "The supplier shall deliver the goods within 60 days.")
+        self.doc("c.docx", "Edited on main.")
+        self.commit("main")
+        result = subprocess.run(["git", "merge", "-q", "feature"], cwd=self.repo, env=self.env, capture_output=True,
+                                timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(sorted({line.split("\t", 1)[1] for line in self.git("ls-files", "-u").splitlines()}),
+                         ["a.docx", "docs/b c.docx"])
+
+    def test_a_conflicted_document_against_the_work_tree_is_listed_not_compared(self) -> None:
+        self.conflicted_merge()
+        hint = "(review it with pilcrow review --conflict --all)"
+        expected = f"Conflicted: a.docx {hint}\n\nConflicted: docs/b c.docx {hint}\n"
+        before = self.state()
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), expected)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(self.out("--format", "markdown", "--rev", "HEAD", "--all", code=1),
+                         "- Conflicted: `a.docx` (review it with `pilcrow review --conflict --all`)\n\n"
+                         "- Conflicted: `docs/b c.docx` (review it with `pilcrow review --conflict --all`)\n")
+        # With another revision, conflicted documents are listed the same way, in path order with the others.
+        printed = self.out("--rev", "HEAD~1", "--all", code=1)
+        single = self.out("--rev", "HEAD~1", "c.docx", code=1)
+        self.assertEqual(printed, f"Conflicted: a.docx {hint}\n\n{single}\nConflicted: docs/b c.docx {hint}\n")
+        # From a subfolder, or with --root, only that scope, named by the path in the repository.
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1, cwd=self.repo / "docs"),
+                         f"Conflicted: docs/b c.docx {hint}\n")
+        self.assertEqual(self.out("--rev", "HEAD", "--all", "--root", "docs", code=1),
+                         f"Conflicted: docs/b c.docx {hint}\n")
+        self.assertEqual(self.state(), before)
+        # The work tree's copy is not compared, even when it differs from ours.
+        self.doc("a.docx", "Conflict junk.")
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1), expected)
+
+    def test_a_document_touched_but_not_changed_is_not_listed_and_the_index_is_not_refreshed(self) -> None:
+        self.doc("a.docx", "Committed.")
+        self.doc("b.docx", "Edited later.")
+        self.commit("first")
+        index = self.repo / ".git" / "index"
+        # Newer than the index, so Git cannot trust the stat information it recorded for these files.
+        later = index.stat().st_mtime_ns + 5_000_000_000
+        self.doc("b.docx", "Uncommitted edit.")
+        for name in ("a.docx", "b.docx"):
+            os.utime(self.repo / name, ns=(later, later))
+        before = self.state()
+        printed = self.out("--rev", "HEAD", "--all", code=1)
+        self.assertTrue(printed.startswith("Review: HEAD:b.docx → b.docx\n"), printed)
+        self.assertNotIn("a.docx", printed)
+        self.assertEqual(self.state(), before)
+        self.git("checkout", "--", "b.docx")
+        os.utime(self.repo / "b.docx", ns=(later, later))
+        before = self.state()
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=0), NONE)
+        self.assertEqual(self.state(), before)
+
+    def test_two_revisions_do_not_read_the_index(self) -> None:
+        self.conflicted_merge()
+        expected = self.out("--rev", "main~1", "--rev", "feature", "--all", code=1)
+        self.assertNotIn("Conflicted", expected)
+        self.assertEqual(expected.count("Review: "), 2)
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1).count("Review: "), 3)
+        self.assertEqual(self.out("--rev", "main~1..feature", "--all", code=1), expected)
+        self.assertNotIn("Conflicted", self.out("--rev", "feature...main", "--all", code=1))
+        self.assertNotIn("Conflicted", self.out("--rev", "feature..", "--all", code=1))
+
     def test_help_shows_the_all_form(self) -> None:
         result = self.pilcrow("review", "--help", code=0)
         self.assertIn(b"--rev REV [--rev REV] --all", result.stdout)

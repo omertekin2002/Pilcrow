@@ -604,11 +604,214 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertEqual(self.error("doc.docx"), "error: doc.docx: stage 1 (base) is a symlink, not a file\n")
 
     def test_conflict_excludes_the_other_forms(self) -> None:
-        for args in (("--rev", "HEAD", "doc.docx"), ("--all",), ("--merge-base", "doc.docx"),
-                     ("--root", ".", "doc.docx"), ("a.docx", "b.docx"), ()):
-            result = self.pilcrow("review", "--conflict", *args, code=2)
-            self.assertIn(b"--conflict", result.stderr)
-            self.assertIn(b"usage:", result.stderr)
+        for args in (("--rev", "HEAD", "doc.docx"), ("--merge-base", "doc.docx"),
+                     ("--root", ".", "doc.docx"), ("a.docx", "b.docx"), (),
+                     ("--all", "doc.docx"), ("--all", "--rev", "HEAD"), ("--all", "--merge-base"),
+                     ("--all", "--rev", "HEAD", "--merge-base", "--root", ".")):
+            with self.subTest(args=args):
+                result = self.pilcrow("review", "--conflict", *args, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"--conflict", result.stderr)
+                self.assertIn(b"usage:", result.stderr)
+        self.assertIn(b"--conflict --all reviews every conflicted DOCX; give no PATH",
+                      self.pilcrow("review", "--conflict", "--all", "doc.docx", code=2).stderr)
+        self.assertIn(b"drop --rev, --merge-base",
+                      self.pilcrow("review", "--conflict", "--all", "--rev", "HEAD", "--merge-base", code=2).stderr)
+        self.assertIn(b"drop --root", self.pilcrow("review", "--conflict", "--root", ".", "doc.docx", code=2).stderr)
+
+    # --conflict --all: every conflicted DOCX within a scope.
+
+    def all_out(self, *args: str | Path, code: int = 1, cwd: Path | None = None) -> str:
+        result = self.pilcrow("review", "--conflict", "--all", *args, code=code, cwd=cwd)
+        self.assertEqual(result.stderr, b"")
+        return result.stdout.decode("utf-8")
+
+    def single(self, *args: str, path: str) -> str:
+        """``--conflict PATH``'s report for ``path``, naming it as ``--all`` does: by its ``/``-separated path.
+
+        The single-path form names the document as given, which is ``docs\\b c.docx`` on Windows.
+        """
+        return self.out(*args, path).replace(str(Path(path)), path)
+
+    def companion(self, path: str, text: str) -> None:
+        target = self.repo / ".pilcrow" / f"{path}.prose.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def merge_several(self) -> None:
+        """main and feature each edit a.docx, "docs/b c.docx" and their companions; c.docx merges cleanly."""
+        with (self.repo / ".gitattributes").open("a", encoding="utf-8") as handle:
+            handle.write(".pilcrow/** text eol=lf -merge\n")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, FIRST, SECOND)
+            self.companion(path, f"{FIRST}\n{SECOND}\n")
+        self.doc("c.docx", THIRD)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, FIRST.replace("shall", "may"), SECOND)
+            self.companion(path, "theirs\n")
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        for path in ("a.docx", "docs/b c.docx"):
+            self.doc(path, FIRST.replace("30", "60"), SECOND)
+            self.companion(path, "ours\n")
+        self.doc("c.docx", THIRD, FOURTH)  # changed on main only
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+
+    def test_all_reports_every_conflicted_document_in_path_order(self) -> None:
+        self.merge_several()
+        unmerged = self.git("ls-files", "-u")
+        self.assertIn(".pilcrow/a.docx.prose.md", unmerged)  # the companions conflict too, and are left out
+        self.assertNotIn("\tc.docx", unmerged)
+        before = self.state()
+        for flags in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
+            with self.subTest(flags=flags):
+                printed = self.all_out(*flags)
+                first = self.single(*flags, path="a.docx")
+                second = self.single(*flags, path="docs/b c.docx")
+                # Each report is byte-identical to the single-path form, separated by a blank line.
+                self.assertEqual(printed, f"{first}\n{second}")
+                self.assertEqual(self.pilcrow("review", *flags, "--all", "--conflict", code=1).stdout,
+                                 printed.encode("utf-8"))
+                self.assertNotIn(".pilcrow", printed)
+                self.assertNotIn("Conflict: c.docx", printed)
+                self.assertNotIn(": `c.docx`", printed)
+        self.assertIn("[-30-]{+60+}", self.all_out("--word-diff"))
+        self.assertEqual(self.state(), before)
+
+    def test_all_from_a_subdirectory_or_with_root(self) -> None:
+        self.merge_several()
+        expected = self.single(path="docs/b c.docx")
+        self.assertTrue(expected.startswith("Conflict: docs/b c.docx (stage 1"), expected)
+        before = self.state()
+        self.assertEqual(self.all_out(cwd=self.repo / "docs"), expected)
+        self.assertEqual(self.all_out("--root", "docs"), expected)
+        self.assertEqual(self.all_out("--root", self.repo / "docs", cwd=self.outside), expected)
+        self.assertEqual(self.state(), before)
+        result = self.pilcrow("review", "--conflict", "--all", "--root", "missing", code=2)
+        self.assertIn(b"error: --root is not an existing directory", result.stderr)
+
+    def test_all_reports_modify_delete_and_add_add_with_a_three_stage_conflict(self) -> None:
+        self.doc("a.docx", FIRST, SECOND)
+        self.doc("m.docx", FIRST, SECOND)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        self.doc("a.docx", FIRST.replace("shall", "may"), SECOND)
+        self.git("rm", "-q", "m.docx")
+        self.doc("n.docx", "Theirs adds it.")
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        self.doc("a.docx", FIRST.replace("30", "60"), SECOND)
+        self.doc("m.docx", FIRST.replace("30", "60"), SECOND)
+        self.doc("n.docx", "Ours adds it.")
+        self.commit("main")
+        # DOCX packages share most of their bytes: keep Git from pairing the deleted m with the added n.
+        self.git("merge", "-q", "-X", "no-renames", "feature", code=1)
+        before = self.state()
+        printed = self.all_out()
+        self.assertEqual(printed, "\n".join(self.out(path) for path in ("a.docx", "m.docx", "n.docx")))
+        self.assertIn("Conflict: m.docx (stage 1: base, stage 2: ours)\n", printed)
+        self.assertIn("Theirs (stage 3) deleted the document; ours (stage 2) changed it.\n", printed)
+        self.assertIn("Conflict: n.docx (stage 2: ours, stage 3: theirs)\n", printed)
+        self.assertEqual(self.state(), before)
+
+    def test_all_in_a_rebase(self) -> None:
+        self.merge_several()
+        self.git("merge", "--abort")
+        self.git("checkout", "-q", "feature")
+        self.git("rebase", "-q", "main", code=1)
+        printed = self.all_out()
+        self.assertEqual(printed, f"{self.out('a.docx')}\n{self.single(path='docs/b c.docx')}")
+        self.assertEqual(printed.count("\nOperation: rebase REBASE_HEAD "), 2)
+        self.git("rebase", "--abort")
+
+    def test_all_reports_the_others_when_one_cannot_be_reviewed(self) -> None:
+        self.doc("a.docx", FIRST)
+        self.doc("b.docx", FIRST)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        self.doc("a.docx", FIRST.replace("shall", "may"))
+        (self.repo / "b.docx").write_bytes(LFS)
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        self.doc("a.docx", FIRST.replace("30", "60"))
+        self.doc("b.docx", "Ours.")
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+        # A path with a single stage left; Git leaves one after some rename conflicts.
+        self.doc("single.docx", FIRST)
+        oid = self.git("hash-object", "-w", "single.docx").strip()
+        (self.repo / "single.docx").unlink()
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.repo, env=self.env, check=True,
+                       input=f"100644 {oid} 2\tsingle.docx\n".encode(), timeout=60)
+        before = self.state()
+        result = self.pilcrow("review", "--conflict", "--all", code=2)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(result.stdout.decode("utf-8"), self.out("a.docx"))
+        stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
+        self.assertEqual(stderr, self.error("b.docx") + self.error("single.docx"))
+        self.assertTrue(stderr.startswith("error: b.docx, stage 3 (theirs): "), stderr)
+        self.assertIn("it is a Git LFS pointer, not the document", stderr)
+        self.assertIn("error: single.docx: the index holds only stage 2 (ours)", stderr)
+
+    def test_all_skips_a_conflict_between_symlinks(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("no symlinks")
+        try:
+            os.symlink("base-target", self.repo / "link.docx")
+        except OSError:
+            self.skipTest("cannot create symlinks here")
+        self.git("config", "core.symlinks", "true")
+        self.doc("a.docx", FIRST)
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        (self.repo / "link.docx").unlink()
+        os.symlink("theirs-target", self.repo / "link.docx")
+        self.doc("a.docx", FIRST.replace("shall", "may"))
+        self.commit("feature")
+        self.git("checkout", "-q", "main")
+        (self.repo / "link.docx").unlink()
+        os.symlink("ours-target", self.repo / "link.docx")
+        self.doc("a.docx", FIRST.replace("30", "60"))
+        self.commit("main")
+        self.git("merge", "-q", "feature", code=1)
+        self.assertIn("\tlink.docx", self.git("ls-files", "-u"))
+        note = "note: skipped link.docx: symlinks are not followed\n"
+        result = self.pilcrow("review", "--conflict", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), self.out("a.docx"))
+        self.assertEqual(result.stderr.decode("utf-8").replace("\r\n", "\n"), note)
+        # With only the links conflicted, nothing is reported and the exit stays 0.
+        self.git("checkout", "-q", "--theirs", "--", "a.docx")
+        self.git("add", "a.docx")
+        result = self.pilcrow("review", "--conflict", "--all", code=0)
+        self.assertEqual(result.stdout, b"No conflicted DOCX documents.\n")
+        self.assertEqual(result.stderr.decode("utf-8").replace("\r\n", "\n"), note)
+
+    def test_all_with_no_conflicted_documents(self) -> None:
+        self.doc("a.docx", FIRST)
+        self.commit("base")
+        before = self.state()
+        self.assertEqual(self.all_out(code=0), "No conflicted DOCX documents.\n")
+        self.assertEqual(self.all_out("--format", "markdown", code=0), "No conflicted DOCX documents.\n")
+        self.assertEqual(self.state(), before)
+        # A merge whose only conflict is outside the scope, or not a DOCX.
+        self.merge_several()
+        (self.repo / "empty").mkdir()
+        self.assertEqual(self.all_out("--root", "empty", code=0), "No conflicted DOCX documents.\n")
+        self.git("checkout", "-q", "--ours", "--", "a.docx", "docs/b c.docx")
+        self.git("add", "a.docx", "docs/b c.docx")
+        self.assertIn(".pilcrow/a.docx.prose.md", self.git("ls-files", "-u"))
+        self.assertEqual(self.all_out(code=0), "No conflicted DOCX documents.\n")
+        result = self.pilcrow("review", "--conflict", "--all", code=2, cwd=self.outside)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"error: not a git repository", result.stderr)
+
+    def test_help_shows_the_conflict_all_form(self) -> None:
+        result = self.pilcrow("review", "--help", code=0)
+        self.assertIn(b"[--root ROOT] --conflict --all", result.stdout)
+        self.assertIn(b"every conflicted DOCX within --root", b" ".join(result.stdout.split()))
 
 
 if __name__ == "__main__":

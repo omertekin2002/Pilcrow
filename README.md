@@ -371,6 +371,8 @@ When branches conflict:
    changed; when one side deleted the document it shows the kept side's
    changes, and when both added it, it compares the two added versions (see
    [Review a conflicted document](#review-a-conflicted-document)).
+   `pilcrow review --conflict --all` does this for every conflicted DOCX at once,
+   so you need not find them with `git status` first.
    During a rebase, "ours" (stage 2) is the branch you are rebasing onto and
    "theirs" (stage 3) is your commit being replayed. Then choose the
    authoritative version or reconcile the documents manually in Word. If using
@@ -644,6 +646,12 @@ work as above.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
+  During a merge, rebase or cherry-pick that stopped with conflicts, a document
+  Git left conflicted is not compared, because the working copy of a binary
+  conflict holds only one side: it gets one line, `Conflicted: docs/a.docx
+  (review it with pilcrow review --conflict --all)` (a list item in Markdown),
+  and the exit is at least 1. Two revisions and ranges never read the index, so
+  they are unaffected.
 - **Two `--rev`s** compare the two revisions; the working copy is not read.
 - **A range** (first shipped in v0.1.10) names both sides in
   one `--rev`, as in `git diff`: `A..B` is `--rev A --rev B`, and `A...B` is
@@ -661,7 +669,7 @@ work as above.
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
 reported. It exits 2 if any revision or document could not be read, 1 if any
-document changed, was added or was removed, and 0 otherwise. When no document
+document changed, was added, was removed or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
 
 In CI, the GitHub Action can publish these reports for every changed document in
@@ -677,6 +685,7 @@ common base (`--conflict` first shipped in v0.1.14):
 git merge feature                      # CONFLICT (content): Merge conflict in report.docx
 pilcrow review --conflict report.docx
 pilcrow review --conflict --format markdown --word-diff report.docx
+pilcrow review --conflict --all        # every conflicted DOCX
 ```
 
 It reads the three versions Git keeps in the index for a conflicted path: stage
@@ -772,8 +781,31 @@ not in a Git repository, only one stage is left (there is nothing to compare it
 with), a stage is not a regular file (a symlink or submodule), or a stage cannot
 be read (for example a Git LFS pointer); an exit of 2 prints no report. Rename
 conflicts are not paired: only the stages Git leaves at the path you name are
-read. `--conflict` takes one path and cannot be combined with `--rev`, `--all`,
+read. `--conflict` takes one path and cannot be combined with `--rev`,
 `--merge-base` or `--root`. It writes nothing and does not resolve the conflict.
+
+To review every conflicted document at once, give `--all` instead of a path
+(`--conflict --all` also first shipped in v0.1.14):
+
+```sh
+pilcrow review --conflict --all
+pilcrow review --conflict --all --root docs --format markdown
+```
+
+It lists the DOCX files with unmerged entries in Git's index within `--root`
+(the default is the current directory), with the same read-only index query,
+and prints each one's report exactly as `--conflict PATH` does, in path order,
+named by its path in the repository and separated by a blank line. As in
+`review --all`, Word lock files (`~$*.docx`) and anything under `.pilcrow/`
+are skipped (conflicted companions stay a re-export after you resolve the
+DOCX), and a path whose stages are all symlinks gets a `note: skipped …` on
+stderr. A document that cannot be reviewed, such as one with only one stage
+left or a stage that cannot be read, is an error on stderr naming its path,
+and the others are still reported. When nothing in scope is conflicted, it
+prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
+document could not be reviewed, 1 if any report shows a change or a side
+deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with
+a path, `--rev` or `--merge-base`.
 
 ## Coverage and maintenance
 

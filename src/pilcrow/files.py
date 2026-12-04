@@ -183,7 +183,36 @@ def conflict_stages(path: Path) -> tuple[Path, dict[int, tuple[str, str]]]:
     return directory, stages
 
 
-def unmerged_problem(path: Path, stages: dict[int, tuple[str, str]]) -> str | None:
+def conflicted(root: Path, links: list[str] | None = None) -> list[tuple[str, dict[int, tuple[str, str]]]]:
+    """(path relative to ``root``, its unmerged index entries) of each eligible DOCX within ``root``, by path.
+
+    The same read-only index query as ``conflict_stages``, run in ``root`` so
+    paths are relative to it. A path whose stages are all symlinks is not a
+    document: it is left out and appended to ``links``, if given. Raises
+    ValueError outside a repository or if Git is missing.
+    """
+    listing = git_output(root, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--unmerged", "-z",
+                         "--", ".")
+    found: dict[str, dict[int, tuple[str, str]]] = {}
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record:
+            continue
+        mode, oid, stage = info.decode("ascii").split(" ")
+        found.setdefault(os.fsdecode(listed), {})[int(stage)] = (mode, oid)
+    result = []
+    for path, stages in sorted(found.items()):
+        if not eligible(Path(path)):
+            continue
+        if all(mode == LINK for mode, _ in stages.values()):
+            if links is not None:
+                links.append(path)
+            continue
+        result.append((path, stages))
+    return result
+
+
+def unmerged_problem(path: Path | str, stages: dict[int, tuple[str, str]]) -> str | None:
     """Why ``stages`` cannot be reviewed as a conflict of one document, or None if they can.
 
     Three stages, or two of them (modify/delete: the base and one side; add/add:
@@ -261,9 +290,12 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     # --relative limits the listing to the root and prints paths relative to it; no rename
     # detection, so a renamed document is listed as removed and added. --raw gives each side's mode.
     if head is None:
-        # --no-optional-locks: comparing with the work tree must not refresh the index.
-        output = git_output(root, "--no-optional-locks", "diff", "--no-ext-diff", "--raw", "--no-renames",
-                            "--relative", "-z", base, "--", ".")
+        # Comparing with the work tree must not refresh the index. --no-optional-locks is not enough: git diff
+        # still rewrites it when it finds files whose stat information is stale (which every unmerged entry
+        # is), unless diff.autoRefreshIndex is off. Those files are listed instead, and checked below.
+        output = git_output(root, "-c", "diff.autoRefreshIndex=false", "--no-optional-locks", "diff",
+                            "--no-ext-diff", "--raw", "--no-abbrev", "--no-renames", "--relative", "-z", base,
+                            "--", ".")
     else:
         output = git_output(root, "diff", "--no-ext-diff", "--raw", "--no-renames", "--relative", "-z",
                             base, head, "--", ".")
@@ -272,7 +304,10 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     skipped: set[str] = set()
     # Each record is ":OLDMODE NEWMODE OLDID NEWID STATUS" and then the path.
     for record, path in zip(fields[::2], fields[1::2], strict=True):
-        old_mode, new_mode, _, _, status = record.removeprefix(":").split(" ")
+        old_mode, new_mode, old_id, new_id, status = record.removeprefix(":").split(" ")
+        if (head is None and status == "M" and old_mode == new_mode and new_id.strip("0") == ""
+                and eligible(Path(path)) and same_content(root, path, old_id)):
+            continue  # only its stat information changed, as git diff would find when it refreshes the index
         old_link = old_mode == LINK
         # The work tree side, as Git saw it, is checked again on disk, lexically: the link itself, not its target.
         new_link = new_mode == LINK or (head is None and new_mode != ABSENT and (root / path).is_symlink())
@@ -298,6 +333,23 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     if links is not None:
         links.extend(sorted(path for path in skipped if eligible(Path(path))))
     return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
+
+
+def same_content(root: Path, path: str, oid: str) -> bool:
+    """Whether the work-tree file at ``path``, relative to ``root``, hashes to ``oid`` as Git would store it.
+
+    ``hash-object`` without ``-w`` writes nothing; ``--path`` applies the
+    path's attributes (line endings, filters), as the index would. A symlink
+    or a missing or unreadable file is never the same.
+    """
+    source = root / path
+    if source.is_symlink() or not source.is_file():
+        return False
+    try:
+        found = git_output(root, "hash-object", f"--path={path}", "--", path)
+    except ValueError:
+        return False
+    return (found or b"").decode("ascii").strip() == oid
 
 
 def eligible(path: Path) -> bool:
