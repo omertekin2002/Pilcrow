@@ -222,7 +222,8 @@ class ExportStagedTests(unittest.TestCase):
         self.assertIn("+The second sentence has changed.", diff)
         self.assertNotIn("-The first sentence stays.", diff)
         clone = Path(self.temp.name) / "clone"
-        self.git("clone", "-q", str(self.repo), str(clone))
+        # As in the test repository: a Windows runner's global core.autocrlf would check the companions out as CRLF.
+        self.git("clone", "-q", "-c", "core.autocrlf=false", str(self.repo), str(clone))
         self.pilcrow("check", "--all", code=0, cwd=clone)
 
     def test_unstaged_and_untracked_documents_are_ignored(self) -> None:
