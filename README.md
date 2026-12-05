@@ -122,7 +122,7 @@ release: companions exported by one release can be stale to another. In
 ```yaml
 repos:
   - repo: https://github.com/omertekin2002/Pilcrow
-    rev: v0.1.13
+    rev: v0.1.14
     hooks:
       - id: pilcrow-check
 ```
@@ -130,7 +130,7 @@ repos:
 Or as a step in a GitHub Actions job, after `actions/checkout`:
 
 ```yaml
-      - uses: omertekin2002/Pilcrow@v0.1.13
+      - uses: omertekin2002/Pilcrow@v0.1.14
 ```
 
 More, including the optional review report in the job summary:
@@ -261,7 +261,7 @@ exported by one release can be stale to another.
 ```yaml
 repos:
   - repo: https://github.com/omertekin2002/Pilcrow
-    rev: v0.1.13
+    rev: v0.1.14
     hooks:
       - id: pilcrow-check
 ```
@@ -285,7 +285,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: omertekin2002/Pilcrow@v0.1.13
+      - uses: omertekin2002/Pilcrow@v0.1.14
         with:
           root: .              # optional, default "."
           python-version: "3.12"  # optional, default "3.12"
@@ -308,7 +308,7 @@ inputs first shipped in v0.1.8.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0       # the summary compares from the base's history, so fetch it
-      - uses: omertekin2002/Pilcrow@v0.1.13
+      - uses: omertekin2002/Pilcrow@v0.1.14
         with:
           summary: outline     # none (default), outline or full
           # base: <revision>   # optional; default: the pull request's base, or the push's previous commit

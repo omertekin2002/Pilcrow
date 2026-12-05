@@ -13,6 +13,8 @@ covers them all.
 
 ## Unreleased
 
+## v0.1.14 — 2026-12-05
+
 ### Added
 
 - `pilcrow review --conflict PATH` reviews a DOCX that Git left conflicted. It shows
