@@ -13,6 +13,8 @@ covers them all.
 
 ## Unreleased
 
+## v0.1.15 — 2026-12-05
+
 ### Added
 
 - `pilcrow export --staged` exports each DOCX staged for the next commit from its
