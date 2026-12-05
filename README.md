@@ -604,7 +604,8 @@ and an edited diagram node or chart label also shows as its `-`/`+` lines in the
 Striking a clause reads `+ added strikethrough: "The tenant shall pay rent
 monthly."` (with `in footer` and the like outside the body), turning `10⁵` into `105`
 reads `- removed superscript: "5" after "The dose is 10"`, and the same text turned
-from superscript to subscript `~ "5" after "The dose is 10": superscript → subscript`.
+from superscript to subscript `~ "5" after "The dose is 10": superscript → subscript`;
+an edit just before a superscript, or inside a struck clause, is one `~ superscript: … → …` line.
 Edited image alt text reads `~ image 1 (word/document.xml) alt text: "A red cat"
 → "A blue dog"`, and edited WordArt text `~ WordArt 1 (word/document.xml):
 "SALE" → "CLOSED"`.

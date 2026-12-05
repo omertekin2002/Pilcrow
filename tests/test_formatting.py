@@ -30,9 +30,11 @@ try:
         code,
         complex_field,
         deleted,
+        described_picture,
         equation,
         extract_outputs,
         hf_part,
+        image_rel,
         make_docx,
         modern_text_box,
         note_ref,
@@ -50,9 +52,11 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         code,
         complex_field,
         deleted,
+        described_picture,
         equation,
         extract_outputs,
         hf_part,
+        image_rel,
         make_docx,
         modern_text_box,
         note_ref,
@@ -249,6 +253,51 @@ class FormattingMetadataTests(unittest.TestCase):
         self.assertIn("Claim.[^footnote]12", prose)
         self.assertNotIn("formatting", meta)
 
+    def test_moves_endnote_references_pictures_and_placeholders_record_nothing(self) -> None:
+        moved_away = (f'<w:moveFrom w:id="6" w:author="Rev"><w:r><w:rPr>{STRIKE}</w:rPr>'
+                      "<w:t>Moved away.</w:t></w:r></w:moveFrom>")
+        endnote = note_ref("2", "endnote").replace("<w:r>", f"<w:r><w:rPr>{SUP}</w:rPr>")
+        image = f"<w:r><w:rPr>{SUP}</w:rPr>{described_picture('img', 'Icon')}</w:r>"
+        placeholder = f"<w:r><w:rPr>{SUP}</w:rPr><w:object/></w:r>"
+        body = para(run("Text"), moved_away, endnote, image, placeholder)
+        extra = {"word/footnotes.xml": notes_part(), "word/media/icon.png": "PNG",
+                 "word/endnotes.xml": notes_part(f'<w:endnote w:id="2"><w:p>{run("End.")}</w:p></w:endnote>', kind="endnote")}
+        prose, meta = self.extract(body, extra=extra, relationships=NOTES_RELS + image_rel("img", "media/icon.png"))
+        self.assertIn("[Image", prose)
+        self.assertNotIn("formatting", meta)
+
+    def test_a_span_runs_on_across_a_note_reference_a_field_result_and_a_picture(self) -> None:
+        reference = note_ref("1").replace("<w:r>", f"<w:r><w:rPr>{SUP}</w:rPr>")
+        cited = complex_field(code(" REF terms \\h "), styled("Clause 4", STRIKE))
+        image = f"<w:r><w:rPr>{STRIKE}</w:rPr>{described_picture('img', 'Logo')}</w:r>"
+        body = para(styled("Struck one", STRIKE), reference, styled(" struck two, see ", STRIKE), cited,
+                    styled(" for terms", STRIKE), image, styled(" and more.", STRIKE))
+        extra = {"word/footnotes.xml": notes_part(f'<w:footnote w:id="1"><w:p>{run("A note.")}</w:p></w:footnote>'),
+                 "word/endnotes.xml": notes_part(kind="endnote"), "word/media/logo.png": "PNG"}
+        meta = self.extract(body, extra=extra, relationships=NOTES_RELS + image_rel("img", "media/logo.png"))[1]
+        # Their text is left out, so a changed picture or field result is reported once, in its own section.
+        self.assertEqual(meta["formatting"], [{"kind": "strikethrough", "text": "Struck one struck two, see for terms and more.",
+                                               "part": "word/document.xml", "before": ""}])
+
+    def test_ruby_is_read_base_first(self) -> None:
+        ruby = (f'<w:r><w:ruby><w:rubyPr/><w:rt>{styled("kanji", SUP)}</w:rt>'
+                f'<w:rubyBase>{styled("漢字", STRIKE)}</w:rubyBase></w:ruby></w:r>')
+        prose, meta = self.extract(para(run("Read "), ruby, run(" aloud.")))
+        self.assertEqual(prose, "Read 漢字(kanji) aloud.\n")
+        self.assertEqual(meta["formatting"], [
+            {"kind": "strikethrough", "text": "漢字", "part": "word/document.xml", "before": "Read"},
+            {"kind": "superscript", "text": "kanji", "part": "word/document.xml", "before": "Read 漢字("},
+        ])
+
+    def test_a_missing_style_falls_back_to_the_default_style(self) -> None:
+        styles = styles_part().replace('<w:name w:val="Normal"/>', f'<w:name w:val="Normal"/><w:rPr>{SUP}</w:rPr>')
+        self.assertEqual(self.entries(para(styled("Up", '<w:rStyle w:val="Nope"/>'), style="Nope"), styles=styles),
+                         [("superscript", "Up")])
+        # The last style marked default for its type is the default.
+        later = styles_part(char_style("Later", SUB, kind="paragraph").replace(
+            'w:styleId="Later"', 'w:default="1" w:styleId="Later"'))
+        self.assertEqual(self.entries(para(run("Down")), styles=later), [("subscript", "Down")])
+
     def test_tracked_insertions_are_recorded(self) -> None:
         body = para(run("E = mc"), f'<w:ins w:id="5" w:author="Rev">{styled("2", SUP)}</w:ins>')
         self.assertEqual(self.formatting(body), [{"kind": "superscript", "text": "2", "part": "word/document.xml",
@@ -337,6 +386,32 @@ class FormattingCliTests(unittest.TestCase):
         old = para(run("The dose is 10"), styled("5", SUP), run(" units."))
         new = para(run("The dose is 10"), styled("5", SUB), run(" units."))
         self.assertEqual(self.review(old, new), ['~ "5" after "The dose is 10": superscript → subscript'])
+
+    def test_an_edit_before_a_span_or_inside_it_is_one_line(self) -> None:
+        old = para(run("The dose is 10"), styled("5", SUP), run(" units."))
+        new = para(run("The dosage is 10"), styled("5", SUP), run(" units."))
+        make_docx(self.root / "old.docx", old)
+        make_docx(self.root / "new.docx", new)
+        report = self.pilcrow("review", "old.docx", "new.docx", code=1)
+        self.assertIn(f'{TITLE}:\n~ superscript: "5" after "The dose is 10" → "5" after "The dosage is 10"\n', report)
+        old, new = para(styled(CLAUSE, STRIKE)), para(styled(CLAUSE.replace("monthly", "weekly"), STRIKE))
+        make_docx(self.root / "old.docx", old)
+        make_docx(self.root / "new.docx", new)
+        report = self.pilcrow("review", "old.docx", "new.docx", code=1)
+        self.assertIn(f'{TITLE}:\n~ strikethrough: "{CLAUSE}" → "{CLAUSE.replace("monthly", "weekly")}"\n', report)
+
+    def test_a_footnote_entry_names_its_part(self) -> None:
+        def footnotes(text: str) -> str:
+            return notes_part(f'<w:footnote w:id="1"><w:p>{run("See 10")}{text}</w:p></w:footnote>')
+        body = para(run("Body."), note_ref("1"))
+        make_docx(self.root / "old.docx", body, extra={"word/footnotes.xml": footnotes(styled("3", SUP)),
+                                                       "word/endnotes.xml": notes_part(kind="endnote")},
+                  relationships=NOTES_RELS)
+        make_docx(self.root / "new.docx", body, extra={"word/footnotes.xml": footnotes(run("3")),
+                                                       "word/endnotes.xml": notes_part(kind="endnote")},
+                  relationships=NOTES_RELS)
+        report = self.pilcrow("review", "old.docx", "new.docx", code=1)
+        self.assertIn(f'{TITLE}:\n- removed superscript in word/footnotes.xml: "3" after "See 10"\n', report)
 
     def test_the_section_follows_equations_and_symbols(self) -> None:
         old = para(run("x"), equation("a")) + para(run("The dose is 10"), styled("5", SUP))

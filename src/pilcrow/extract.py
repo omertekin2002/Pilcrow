@@ -225,6 +225,11 @@ SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # by the name the review uses: single and double strike, and w:vertAlign's raised and lowered values.
 STRIKES = ("dstrike", "strike")
 VERTICAL = {"superscript": "superscript", "subscript": "subscript"}
+# The kinds of a fragment whose formatting is not recorded (a field result, note reference,
+# equation, picture line or placeholder). Its text is left out of spans and their context, so a
+# span runs on across it, as across proofing marks and bookmarks, and a changed field result
+# or picture is reported once, in its own section.
+UNFORMATTED = ""
 # Visible text before a formatted span that its entry keeps as context, in characters.
 FORMATTING_CONTEXT = 30
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
@@ -1468,13 +1473,15 @@ class Reader:
             shown = text if anchored is None else anchored
             self.story.append(shown)
             if self.fragments and shown:
-                # Field codes and results, note references and equations record no formatting.
+                # Field codes and results, note references, equations, picture lines and
+                # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
-                self.fragments[-1].append((shown, *((None, None) if plain_text else self.run_kinds)))
+                self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
         return text
 
     def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
-        """emit() text whose run formatting is not recorded: a note reference or an equation."""
+        """emit() text whose run formatting is not recorded: a note reference, an equation, a
+        picture line or a placeholder."""
         self.unformatted += 1
         try:
             return self.emit(text, anchored)
@@ -1831,11 +1838,11 @@ class Reader:
             return ""
         if local in {"drawing", "pict", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
             # Marked, like an equation, so sentence splitting never breaks a picture line.
-            return self.emit(MATH_START + pictures + MATH_END, pictures)
+            return self.unformatted_emit(MATH_START + pictures + MATH_END, pictures)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
-            return self.emit(f"[Unsupported {local}]")
+            return self.unformatted_emit(f"[Unsupported {local}]")
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
@@ -1982,9 +1989,11 @@ class Reader:
         return {"type": "dropdown", "name": label, "entries": entries, "selected": selected}
 
     def paragraph_style_id(self, paragraph: Element) -> str:
-        """The paragraph style a w:p applies: its w:pStyle, else the default paragraph style."""
+        """The paragraph style a w:p applies: its w:pStyle, else (or when no such style exists,
+        as Word reads it) the default paragraph style."""
         style = paragraph.find("w:pPr/w:pStyle", NS)
-        return attr(style, "val") if style is not None else self.default_styles.get("paragraph", "")
+        style_id = attr(style, "val") if style is not None else ""
+        return style_id if style_id and style_id in self.styles else self.default_styles.get("paragraph", "")
 
     def style_run(self, style_id: str) -> dict[str, Any]:
         """A style's run properties through its w:basedOn chain: "strike" is whether the styles
@@ -2023,7 +2032,8 @@ class Reader:
         direct = run.find("w:rPr", NS)
         own = run_properties(direct)
         style = direct.find("w:rStyle", NS) if direct is not None else None
-        character = self.style_run(attr(style, "val") if style is not None
+        style_id = attr(style, "val") if style is not None else ""
+        character = self.style_run(style_id if style_id and style_id in self.styles
                                    else self.default_styles.get("character", ""))
         paragraph = self.style_run(self.paragraph_style)
         defaults = run_properties(self.run_defaults)
@@ -2090,9 +2100,11 @@ class Reader:
         Neighbouring fragments of one kind are one span however the runs are split; strike and
         vertical alignment are spanned independently. A span keeps up to FORMATTING_CONTEXT
         characters of the paragraph's text before it, from a word boundary, as its context.
+        UNFORMATTED fragments are left out of both.
         """
         if not any(strike or vertical for _, strike, vertical in fragments):
             return
+        fragments = [fragment for fragment in fragments if fragment[1] != UNFORMATTED]
         text = "".join(piece for piece, _, _ in fragments)
         for start, stop, _, kind in sorted(formatted_spans(fragments)):
             span = text[start:stop]
@@ -2604,7 +2616,8 @@ class Reader:
                 self.run_defaults = styles.find("w:docDefaults/w:rPrDefault/w:rPr", NS)
                 for style in styles.findall("w:style", NS):
                     if on_off(attr(style, "default")):
-                        self.default_styles.setdefault(attr(style, "type"), attr(style, "styleId"))
+                        # The last style marked default for its type is the default (ECMA-376 17.7.4.17).
+                        self.default_styles[attr(style, "type")] = attr(style, "styleId")
                 supported.add(target)
             elif kind == "numbering" and not external:
                 if target not in self.names:

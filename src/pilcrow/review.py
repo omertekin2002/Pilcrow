@@ -1241,10 +1241,14 @@ def describe_formatting(entry: Entry, _: int) -> str:
 
 
 def change_formatting(old: Entry, new: Entry, _: int, __: int) -> str | None:
-    """Word the same text in the same place changing kind, such as superscript → subscript."""
-    if not only_differs(old, new, "kind"):
-        return None
-    return f"~ {formatted(new)}{where(new.get('part'))}: {one_spaced(old.get('kind'))} → {one_spaced(new.get('kind'))}"
+    """Word the same text in the same place changing kind, such as superscript → subscript, or
+    one span whose text or context alone changed, such as an edit just before a superscript."""
+    if only_differs(old, new, "kind"):
+        return (f"~ {formatted(new)}{where(new.get('part'))}: "
+                f"{one_spaced(old.get('kind'))} → {one_spaced(new.get('kind'))}")
+    if only_differs(old, new, "text", "before"):
+        return f"~ {one_spaced(new.get('kind'))}{where(new.get('part'))}: {formatted(old)} → {formatted(new)}"
+    return None
 
 
 @dataclass
