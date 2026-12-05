@@ -5,6 +5,7 @@ Usage (Pilcrow must be importable by this Python, e.g. after ``pip install .``):
     python scripts/make_fixture_repo.py DIR           # fresh: DOCX + exported companions, committed
     python scripts/make_fixture_repo.py DIR --stale   # edit and stage the DOCX without re-exporting
     python scripts/make_fixture_repo.py DIR --commit  # edit the DOCX, re-export and commit it
+    python scripts/make_fixture_repo.py DIR --new     # add and stage a second DOCX without exporting it
 
 The DOCX is generated deterministically; no binary fixture is checked in.
 """
@@ -19,8 +20,10 @@ W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_R = "http://schemas.openxmlformats.org/package/2006/relationships"
 DOCUMENT = "report.docx"
+NEW_DOCUMENT = "notes.docx"
 FRESH_TEXT = "The fixture report says one thing."
 STALE_TEXT = "The fixture report now says something else."
+NEW_TEXT = "The fixture notes are new."
 # Fixed identity and settings so commits work on clean CI runners and ignore user config.
 GIT = [
     "git",
@@ -92,14 +95,24 @@ def make_commit(root: Path) -> None:
     run(*GIT, "commit", "--quiet", "-m", "Edit the fixture report and re-export its companions", cwd=root)
 
 
+def make_new(root: Path) -> None:
+    """Stage a second, new DOCX without companions, for the pilcrow-export hook's commit sequence."""
+    if not (root / DOCUMENT).is_file():
+        raise SystemExit(f"{root}: run without --new first")
+    write_docx(root / NEW_DOCUMENT, NEW_TEXT)
+    run(*GIT, "add", NEW_DOCUMENT, cwd=root)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directory", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stale", action="store_true", help="edit and stage the DOCX without re-exporting")
     mode.add_argument("--commit", action="store_true", help="edit the DOCX, re-export and commit it")
+    mode.add_argument("--new", action="store_true", help="add and stage a second DOCX without exporting it")
     args = parser.parse_args(argv)
-    (make_stale if args.stale else make_commit if args.commit else make_fresh)(args.directory)
+    (make_stale if args.stale else make_commit if args.commit else make_new if args.new
+     else make_fresh)(args.directory)
 
 
 if __name__ == "__main__":

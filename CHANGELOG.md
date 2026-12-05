@@ -13,6 +13,14 @@ covers them all.
 
 ## Unreleased
 
+### Added
+
+- `pilcrow export --staged` exports each DOCX staged for the next commit from its
+  staged version, and exits 1 until its companions are staged too. The new opt-in
+  `pilcrow-export` pre-commit hook runs it, so a commit writes the companions and
+  stops until you `git add .pilcrow` and commit again; it never stages anything
+  itself ([#154](https://github.com/omertekin2002/Pilcrow/issues/154)).
+
 ### Changed
 
 - `pilcrow review`'s **Invisible changes** section also explains a line next to an
