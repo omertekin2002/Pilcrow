@@ -43,6 +43,19 @@ SVG_BLIP = "{http://schemas.microsoft.com/office/drawing/2016/SVG/main}svgBlip"
 VML = "urn:schemas-microsoft-com:vml"
 IMAGEDATA = f"{{{VML}}}imagedata"
 O_RELID = "{urn:schemas-microsoft-com:office:office}relid"
+# A legacy VML picture: a w:pict holding only shape types (v:shapetype) and shapes (v:shape) that
+# each hold one v:imagedata and only presentation markup beside it (see picture_pict).
+VML_SHAPE = f"{{{VML}}}shape"
+VML_SHAPETYPE = f"{{{VML}}}shapetype"
+VML_FILL = f"{{{VML}}}fill"
+VML_FORMULAS = f"{{{VML}}}formulas"
+VML_FORMULA = f"{{{VML}}}f"
+O_LOCK = "{urn:schemas-microsoft-com:office:office}lock"
+W10 = "urn:schemas-microsoft-com:office:word"
+VML_SHAPETYPE_PARTS = frozenset({f"{{{VML}}}stroke", f"{{{VML}}}path", VML_FORMULAS, O_LOCK})
+VML_PICTURE_PARTS = VML_SHAPETYPE_PARTS | {f"{{{VML}}}shadow", f"{{{W10}}}wrap", f"{{{W10}}}anchorlock", VML_FILL}
+# What makes a v:fill an image fill (a picture, texture or pattern) rather than a colour.
+VML_FILL_IMAGE = frozenset({f"{{{R}}}id", O_RELID, "src"})
 # Where an image's alt text lives: the drawing's wp:docPr, else the picture's own pic:cNvPr,
 # and a VML shape's alt attribute. A group's wp:docPr describes the group, not its members.
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -762,16 +775,59 @@ def picture_drawing(node: Element) -> bool:
     return bool(frames) and all(len(frame) and all(item.tag == PICTURE for item in frame) for frame in frames)
 
 
+def vml_presentation(node: Element, allowed: frozenset[str]) -> bool:
+    """Whether ``node`` is presentation markup among ``allowed`` that holds no content of its own:
+    nothing below it but a v:formulas element's v:f formulas, and, for a v:fill, no image."""
+    if node.tag not in allowed:
+        return False
+    if node.tag == VML_FILL and (any(key in node.attrib for key in VML_FILL_IMAGE)
+                                 or node.get("type") in {"frame", "tile", "pattern"}):
+        return False
+    return all(child.tag == VML_FORMULA and not len(child) for child in node) if node.tag == VML_FORMULAS else not len(node)
+
+
+def vml_picture_shape(node: Element) -> bool:
+    """Whether ``node`` is a v:shape holding exactly one v:imagedata with an r:id or o:relid, and
+    otherwise only presentation markup (stroke, path, formulas, shadow, lock, wrapping, a plain fill)."""
+    if node.tag != VML_SHAPE:
+        return False
+    images = [child for child in node if child.tag == IMAGEDATA]
+    return (len(images) == 1 and not len(images[0])
+            and bool(images[0].get(f"{{{R}}}id") or images[0].get(O_RELID))
+            and all(child.tag == IMAGEDATA or vml_presentation(child, VML_PICTURE_PARTS) for child in node))
+
+
+def picture_pict(node: Element) -> bool:
+    """Whether ``node`` is a w:pict holding only legacy VML pictures: shape types (v:shapetype with
+    their usual stroke, formulas, path and lock) and at least one v:shape that vml_picture_shape accepts."""
+    if node.tag != w("pict"):
+        return False
+    shapes = [child for child in node if child.tag != VML_SHAPETYPE]
+    return (bool(shapes) and all(vml_picture_shape(shape) for shape in shapes)
+            and all(vml_presentation(part, VML_SHAPETYPE_PARTS)
+                    for shapetype in node if shapetype.tag == VML_SHAPETYPE for part in shapetype))
+
+
+def picture_only(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing holding only pictures or a w:pict holding only VML pictures."""
+    return picture_drawing(node) or picture_pict(node)
+
+
+def picture_shapes(node: Element) -> list[Element]:
+    """The pictures of a picture_only element, in document order: its pic:pic or v:shape elements."""
+    return list(node.iter(PICTURE)) if node.tag == w("drawing") else [child for child in node if child.tag == VML_SHAPE]
+
+
 def branch_drawings(branch: Element) -> list[Element] | None:
-    """The drawings of an mc:AlternateContent copy holding only w:drawing elements (directly or in
-    w:r runs with no other content than w:rPr), else None."""
+    """The drawings of an mc:AlternateContent copy holding only w:drawing and w:pict elements
+    (directly or in w:r runs with no other content than w:rPr), else None."""
     drawings: list[Element] = []
     for child in branch:
-        if child.tag == w("drawing"):
+        if child.tag in {w("drawing"), w("pict")}:
             drawings.append(child)
         elif child.tag == w("r"):
             items = [item for item in child if item.tag != w("rPr")]
-            if not items or any(item.tag != w("drawing") for item in items):
+            if not items or any(item.tag not in {w("drawing"), w("pict")} for item in items):
                 return None
             drawings.extend(items)
         else:
@@ -1067,7 +1123,7 @@ class Reader:
     def image_refs(self, node: Element, alt: AltText = ("", ""),
                    picture: Element | None = None) -> Iterator[tuple[list[str | None], AltText, Element | None]]:
         """Relationship IDs and alt text of each image in ``node``, in document order, with the
-        pic:pic holding it (None for a VML image).
+        pic:pic or VML v:shape holding it (None for an image in neither).
 
         Text box content is skipped (it is read when the box renders), and only one
         copy of an mc:AlternateContent is read: the text box branch, else the first
@@ -1081,7 +1137,7 @@ class Reader:
                 yield from self.image_refs(branch, alt, picture)
             return
         alt = alt_text(node, alt)
-        if node.tag == PICTURE:
+        if node.tag in {PICTURE, VML_SHAPE}:
             picture = node
         if node.tag in {BLIP, SVG_BLIP}:
             yield [node.get(f"{{{R}}}embed"), node.get(f"{{{R}}}link")], alt, picture
@@ -1099,10 +1155,11 @@ class Reader:
 
     def record_images(self, node: Element) -> list[tuple[Element | None, dict[str, Any]]]:
         """Record each image in ``node`` by content hash (internal) or target (external), and its
-        alt text; return each entry with the pic:pic holding it, for its picture line.
+        alt text; return each entry with the pic:pic or v:shape holding it, for its picture line.
 
         In an unselected mc:AlternateContent copy, whose prose is still read, only the images of
-        a picture drawing are read, for its picture lines, and they are neither recorded nor noted.
+        a picture drawing or VML picture are read, for its picture lines, and they are neither
+        recorded nor noted.
         """
         recording = not self.unselected
         if not recording and self.picture_drawings(node) is None:
@@ -1139,19 +1196,21 @@ class Reader:
         return found
 
     def picture_drawings(self, node: Element) -> list[Element] | None:
-        """The drawings of a w:drawing that holds only pictures, or of an mc:AlternateContent whose
-        chosen copy holds only such drawings (directly or in picture-only runs); None for anything else."""
-        if node.tag == w("drawing"):
+        """The drawings of a w:drawing that holds only pictures or a w:pict that holds only VML
+        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings (directly
+        or in picture-only runs); None for anything else."""
+        if node.tag in {w("drawing"), w("pict")}:
             drawings: list[Element] | None = [node]
         else:
             copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
             drawings = None if copy is None else branch_drawings(copy)
-        return drawings if drawings and all(picture_drawing(drawing) for drawing in drawings) else None
+        return drawings if drawings and all(picture_only(drawing) for drawing in drawings) else None
 
     def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
-        """The picture lines of a w:drawing that holds only pictures, or of an mc:AlternateContent
-        whose chosen copy holds only such drawings, joined by a space in document order; None for
-        anything else, which keeps its placeholder. ``images`` is what record_images returned for it.
+        """The picture lines of a w:drawing that holds only pictures or a w:pict that holds only VML
+        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings, joined by
+        a space in document order; None for anything else, which keeps its placeholder. ``images``
+        is what record_images returned for it.
 
         A picture is shown by its first image, the a:blip, not the SVG copy Word stores beside it.
         """
@@ -1162,7 +1221,7 @@ class Reader:
         for picture, entry in images:
             if picture is not None:
                 first.setdefault(picture, entry)
-        pictures = [picture for drawing in drawings for picture in drawing.iter(PICTURE)]
+        pictures = [picture for drawing in drawings for picture in picture_shapes(drawing)]
         if any(picture not in first for picture in pictures):
             return None  # a picture without an image reference: not one this can show
         return " ".join(picture_line(first[picture]) for picture in pictures)
@@ -1685,7 +1744,7 @@ class Reader:
         elif (tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} and anchoring
               and (rendered := self.anchor_objects(node)) and not self.unrendered_shape_parts(node, rendered)):
             return ""
-        if local in {"drawing", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
+        if local in {"drawing", "pict", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
             # Marked, like an equation, so sentence splitting never breaks a picture line.
             return self.emit(MATH_START + pictures + MATH_END, pictures)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
@@ -2184,8 +2243,11 @@ class Reader:
         # before the paragraphs holding them are visited.
         represented: set[Element] = set()
 
-        def visit(node: Element, math: bool = False) -> None:
+        def visit(node: Element, math: bool = False, placeholder: bool = False) -> None:
+            # ``placeholder``: inside an mc:AlternateContent shown as its placeholder, up to a
+            # paragraph (a block-level copy's paragraphs are shown), where VML pictures still warn.
             local = node.tag.rsplit("}", 1)[-1]
+            placeholder = placeholder and node.tag != w("p")
             represented.update(represented_marks(node))
             if node.tag == w("tr"):
                 marks = row_marks(node)  # prose shows inserted rows and omits deleted ones
@@ -2207,13 +2269,13 @@ class Reader:
             if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None:
                 if len(copy) and all(self.recognised_drawing(child) for child in copy):
                     return  # the copy whose images and objects are recorded holds only recognised graphics
-                if (drawings := branch_drawings(copy)) is not None and all(picture_drawing(drawing) for drawing in drawings):
+                if (drawings := branch_drawings(copy)) is not None and all(picture_only(drawing) for drawing in drawings):
                     for child in copy:
                         if child.tag == w("r"):
                             for prop in child.findall("w:rPr", NS):
                                 visit(prop, math)
                     return  # a picture-only copy (including picture-only runs) shows its pictures in prose
-            if self.recognised_drawing(node):
+            if self.recognised_drawing(node) or (picture_pict(node) and not placeholder):
                 return  # inline() notes the picture, chart or diagram; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
                 # A rendered text box: audit its Word content, not the shape markup around it.
@@ -2240,8 +2302,9 @@ class Reader:
                 return
             if not node.tag.startswith("{" + W + "}") and not (math and node.tag.startswith("{" + M + "}")):
                 self.warn(f"Unsupported XML construct {local}; content may be omitted or approximate.")
+            placeholder = placeholder or node.tag == f"{{{MC}}}AlternateContent"
             for child in node:
-                visit(child, math)
+                visit(child, math, placeholder)
         visit(tree)
 
     def recognised_drawing(self, node: Element) -> bool:

@@ -130,7 +130,14 @@ def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str 
     blob = git_output(directory, "rev-parse", "--verify", "--quiet", f"{tree.decode('ascii').strip()}:./{name}")
     if blob is None:
         raise ValueError(f"no such file at {shown}")
-    oid = blob.decode("ascii").strip()
+    return read_object(directory, blob.decode("ascii").strip(), limit, shown)
+
+
+def read_object(directory: Path, oid: str, limit: int, shown: str) -> bytes:
+    """Read the blob ``oid`` from the repository holding ``directory``, checking its size against ``limit`` first.
+
+    Read-only plumbing only. Errors name where the blob came from as ``shown``.
+    """
     kind = (git_output(directory, "cat-file", "-t", oid) or b"").strip()
     if kind != b"blob":
         raise ValueError(f"not a file at {shown}")
@@ -141,6 +148,112 @@ def read_blob(directory: Path, revision: str, name: str, limit: int, shown: str 
     if len(content) != size:
         raise ValueError(f"Git returned {len(content)} bytes for a {size}-byte file")
     return content
+
+
+# The index stages of an unmerged path, and what each holds.
+STAGES = {1: "base", 2: "ours", 3: "theirs"}
+REGULAR = ("100644", "100755")  # Git's modes for a regular file
+MODES = {"120000": "a symlink", "160000": "a submodule"}
+
+
+def stage_name(stage: int) -> str:
+    return f"stage {stage} ({STAGES.get(stage, 'unknown')})"
+
+
+def conflict_stages(path: Path) -> tuple[Path, dict[int, tuple[str, str]]]:
+    """The directory Git runs in for ``path``, and its unmerged index entries: stage -> (mode, object ID).
+
+    One read-only index query: ``--no-optional-locks`` so the index is never
+    refreshed or rewritten, and literal pathspecs so brackets or ``*`` in a name
+    match only that name. The work tree is not read, so the path may be missing
+    or hold conflict junk. An empty result means the path is not unmerged.
+    Raises ValueError outside a repository or if Git is missing.
+    """
+    directory, name = blob_location(path)
+    listing = git_output(directory, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--unmerged", "-z",
+                         "--", name)
+    stages: dict[int, tuple[str, str]] = {}
+    # Each record is "MODE OBJECT STAGE\tPATH", the path relative to the directory Git ran in.
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record or os.fsdecode(listed) != name:
+            continue
+        mode, oid, stage = info.decode("ascii").split(" ")
+        stages[int(stage)] = (mode, oid)
+    return directory, stages
+
+
+def conflicted(root: Path, links: list[str] | None = None) -> list[tuple[str, dict[int, tuple[str, str]]]]:
+    """(path relative to ``root``, its unmerged index entries) of each eligible DOCX within ``root``, by path.
+
+    The same read-only index query as ``conflict_stages``, run in ``root`` so
+    paths are relative to it. A path whose stages are all symlinks is not a
+    document: it is left out and appended to ``links``, if given. Raises
+    ValueError outside a repository or if Git is missing.
+    """
+    listing = git_output(root, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--unmerged", "-z",
+                         "--", ".")
+    found: dict[str, dict[int, tuple[str, str]]] = {}
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record:
+            continue
+        mode, oid, stage = info.decode("ascii").split(" ")
+        found.setdefault(os.fsdecode(listed), {})[int(stage)] = (mode, oid)
+    result = []
+    for path, stages in sorted(found.items()):
+        if not eligible(Path(path)):
+            continue
+        if all(mode == LINK for mode, _ in stages.values()):
+            if links is not None:
+                links.append(path)
+            continue
+        result.append((path, stages))
+    return result
+
+
+def unmerged_problem(path: Path | str, stages: dict[int, tuple[str, str]]) -> str | None:
+    """Why ``stages`` cannot be reviewed as a conflict of one document, or None if they can.
+
+    Three stages, or two of them (modify/delete: the base and one side; add/add:
+    both sides and no base), can be reviewed when every stage is a regular file.
+    """
+    if not stages:
+        return f"{path}: not a conflicted path; the index has no unmerged entries for it"
+    if len(stages) == 1:
+        (only,) = stages
+        lacking = " or ".join(stage_name(n) for n in STAGES if n != only)
+        return (f"{path}: the index holds only {stage_name(only)}, no {lacking}; "
+                "there is no other version to compare it with")
+    for stage, (mode, _) in sorted(stages.items()):
+        if mode not in REGULAR:
+            return f"{path}: {stage_name(stage)} is {MODES.get(mode, f'mode {mode}')}, not a file"
+    return None
+
+
+def in_progress(directory: Path) -> tuple[str, str | None] | None:
+    """The operation that left the repository holding ``directory`` with conflicts, and the short ID of the
+    commit it is applying, or None when no rebase, cherry-pick, revert or merge is in progress.
+
+    Read-only: it only resolves Git's state files and pseudo-refs.
+    """
+    def state(name: str) -> Path:
+        found = os.fsdecode((git_output(directory, "rev-parse", "--git-path", name) or b"").strip())
+        return directory / found  # an absolute path stays absolute
+
+    def short(ref: str) -> str | None:
+        found = git_output(directory, "rev-parse", "--verify", "--quiet", "--short", ref)
+        return found.decode("ascii").strip() if found else None
+
+    # rebase-apply is also git am's directory; "applying" marks am.
+    apply = state("rebase-apply")
+    if state("rebase-merge").is_dir() or (apply.is_dir() and not (apply / "applying").exists()):
+        return "rebase", short("REBASE_HEAD")
+    for kind, ref in (("cherry-pick", "CHERRY_PICK_HEAD"), ("revert", "REVERT_HEAD"), ("merge", "MERGE_HEAD")):
+        found = short(ref)
+        if found is not None:
+            return kind, found
+    return None
 
 
 def resolve(root: Path, revision: str) -> str | None:
@@ -177,9 +290,12 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     # --relative limits the listing to the root and prints paths relative to it; no rename
     # detection, so a renamed document is listed as removed and added. --raw gives each side's mode.
     if head is None:
-        # --no-optional-locks: comparing with the work tree must not refresh the index.
-        output = git_output(root, "--no-optional-locks", "diff", "--no-ext-diff", "--raw", "--no-renames",
-                            "--relative", "-z", base, "--", ".")
+        # Comparing with the work tree must not refresh the index. --no-optional-locks is not enough: git diff
+        # still rewrites it when it finds files whose stat information is stale (which every unmerged entry
+        # is), unless diff.autoRefreshIndex is off. Those files are listed instead, and checked below.
+        output = git_output(root, "-c", "diff.autoRefreshIndex=false", "--no-optional-locks", "diff",
+                            "--no-ext-diff", "--raw", "--no-abbrev", "--no-renames", "--relative", "-z", base,
+                            "--", ".")
     else:
         output = git_output(root, "diff", "--no-ext-diff", "--raw", "--no-renames", "--relative", "-z",
                             base, head, "--", ".")
@@ -188,7 +304,10 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     skipped: set[str] = set()
     # Each record is ":OLDMODE NEWMODE OLDID NEWID STATUS" and then the path.
     for record, path in zip(fields[::2], fields[1::2], strict=True):
-        old_mode, new_mode, _, _, status = record.removeprefix(":").split(" ")
+        old_mode, new_mode, old_id, new_id, status = record.removeprefix(":").split(" ")
+        if (head is None and status == "M" and old_mode == new_mode and new_id.strip("0") == ""
+                and eligible(Path(path)) and same_content(root, path, old_id)):
+            continue  # only its stat information changed, as git diff would find when it refreshes the index
         old_link = old_mode == LINK
         # The work tree side, as Git saw it, is checked again on disk, lexically: the link itself, not its target.
         new_link = new_mode == LINK or (head is None and new_mode != ABSENT and (root / path).is_symlink())
@@ -214,6 +333,23 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     if links is not None:
         links.extend(sorted(path for path in skipped if eligible(Path(path))))
     return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
+
+
+def same_content(root: Path, path: str, oid: str) -> bool:
+    """Whether the work-tree file at ``path``, relative to ``root``, hashes to ``oid`` as Git would store it.
+
+    ``hash-object`` without ``-w`` writes nothing; ``--path`` applies the
+    path's attributes (line endings, filters), as the index would. A symlink
+    or a missing or unreadable file is never the same.
+    """
+    source = root / path
+    if source.is_symlink() or not source.is_file():
+        return False
+    try:
+        found = git_output(root, "hash-object", f"--path={path}", "--", path)
+    except ValueError:
+        return False
+    return (found or b"").decode("ascii").strip() == oid
 
 
 def eligible(path: Path) -> bool:

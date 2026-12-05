@@ -53,6 +53,24 @@ Pilcrow uses Python's ZIP reader and `defusedxml` for XML parsing. There is no W
 process, cloud service, AI connection, watcher, or background service. Extraction
 never writes to the DOCX.
 
+### Upgrading Pilcrow
+
+Upgrade with `npx otekin pilcrow --upgrade` (or `uv tool upgrade pilcrow-docx`),
+and move the pre-commit hook's `rev:` and the GitHub Action's `uses:` pin (see
+[Enforce freshness](#enforce-freshness)) to the new release.
+
+After an upgrade, `pilcrow check` may report `STALE/MISSING` for documents nobody
+edited. That is expected: a release can change what Pilcrow writes for some
+documents (a construct it now shows in prose, a key it now records in metadata), so
+their committed companions no longer match. Run `pilcrow export` with your usual scope
+(for example `pilcrow export --all`) and commit the refreshed companions; the DOCX
+files themselves don't change.
+
+[CHANGELOG.md](CHANGELOG.md) says, release by release, what changed and, under
+**Upgrading**, which documents' companions each release changes. If you skip
+several releases, every list between your old version and the new one applies;
+one export covers them all.
+
 ## Quickstart
 
 From a Word file already in Git to a readable review, then to a freshness gate.
@@ -300,7 +318,8 @@ inputs first shipped in v0.1.8.
   the path, its status (changed, no supported changes, added, removed, or could
   not be read; why a document could not be read goes only to a warning
   annotation) and the report sections that differ, each with its count of
-  described lines, such as `` `report.docx` — changed: Prose changed, Comments (2) ``.
+  described lines (of moved blocks for Moved prose), such as
+  `` `report.docx` — changed: Prose changed, Comments (2) ``.
 - `full` publishes each changed document's complete
   [`pilcrow review --format markdown`](#review-a-change-in-words) report, comparing
   the document at the merge base of `base` and `HEAD` with `HEAD`. **The report
@@ -366,9 +385,18 @@ More-specific nested attributes can override these rules; inspect with
 When branches conflict:
 
 1. Preserve copies of both versions of the DOCX outside the conflicted path.
-2. Choose the authoritative version or reconcile the documents manually in Word.
-   If using Git commands to select a side, make sure you understand that side in
-   the current merge/rebase. Pilcrow does not make this choice.
+2. See what each side changed: `pilcrow review --conflict report.docx` reads the
+   base and both sides from Git's index and lists the prose lines both sides
+   changed; when one side deleted the document it shows the kept side's
+   changes, and when both added it, it compares the two added versions (see
+   [Review a conflicted document](#review-a-conflicted-document)).
+   `pilcrow review --conflict --all` does this for every conflicted DOCX at once,
+   so you need not find them with `git status` first.
+   During a rebase, "ours" (stage 2) is the branch you are rebasing onto and
+   "theirs" (stage 3) is your commit being replayed. Then choose the
+   authoritative version or reconcile the documents manually in Word. If using
+   Git commands to select a side, make sure you understand that side in the
+   current merge/rebase. Pilcrow does not make this choice.
 3. Put the resolved DOCX at its repository path. Regenerate its companions, even
    if Git did not flag them as conflicted. Never independently accept a merged
    prose artifact as the Word document.
@@ -412,7 +440,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, VML images, WordArt text, dropdown
+comments, list formats, images in groups, shapes or OLE object previews, WordArt text, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -574,6 +602,57 @@ companion, `textconv` output, or Action job summary. The Action has its own
 opt-in input for the same marks in its `full` job summary: see
 [`word-diff`](#review-report-in-the-job-summary-optional).
 
+Moving a section or paragraph shows in the prose diff as a run of `-` lines in
+one place and the same lines as `+` in another. When that is unambiguous, the
+report adds a **Moved prose** section right after the prose diff, one line per
+moved block, with its line numbers on both sides as the diff counts them. A
+block that changed on the way lists only its changed lines, indented under it,
+so an edit inside a moved section is not lost among the moved lines (with
+`--word-diff`, a reworded line that pairs up is one marked `~` line):
+
+```text
+Moved prose:
+~ old lines 11–19 → new lines 21–29, unchanged: "# Methods" … "Methods paragraph 1 ends."
+~ old lines 40–47 → new lines 8–15, 1 line changed:
+  - It says thing number 4 at some length.
+  + It says point number 4 at some length.
+```
+
+A block is reported only when it is anchored by at least two non-blank lines that
+occur exactly once in each version, and those lines make up at least half of the
+block on each side. Changed lines right before or after it that pair up with
+each other as one edited line, such as a renamed heading, belong to the block. A single moved line, boilerplate that also occurs elsewhere,
+and a block mostly rewritten on the way stay plain removed and added lines. The
+prose diff itself, exit codes and companions are the same with or without the
+section. In Markdown it is a `### Moved prose` list, each changed block's lines
+in a fenced `diff` block under its item, and the Action's `outline` summary
+counts the blocks, as `Moved prose (N)`, without their text.
+
+Some edits change no visible character: a zero-width space or soft hyphen pasted
+into a word, a byte order mark at the start of a paragraph, or `é` stored as `e`
+plus a combining accent instead of one character. Their `-` and `+` lines look
+identical, so the report (first shipped in v0.1.14) adds an **Invisible changes**
+section after the prose diff, with one line per changed sentence that differs
+only that way, named by its line number in the new prose:
+
+```text
+Invisible changes:
+~ line 2: zero-width space (U+200B) added
+```
+
+It covers the soft hyphen (U+00AD), zero-width space (U+200B), word joiner
+(U+2060), byte order mark (U+FEFF), the direction marks (U+200E, U+200F, U+061C)
+and the bidirectional embedding, override and isolate controls (U+202A–U+202E,
+U+2066–U+2069), and differences in Unicode normalization (`Unicode normalization
+changed (the text is the same once composed)`). The zero-width non-joiner and
+joiner (U+200C, U+200D) are not on the list: they change how Persian, Indic and
+emoji text renders, so adding or removing one is an ordinary change. A sentence
+that also has a visible edit gets no entry, and the change still counts as one
+(exit code 1). With `--word-diff`, each of these characters inside a mark is
+written as its code point, so `~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.` shows
+where the zero-width space went. Lookalike characters, such as a non-breaking
+hyphen (U+2011) for `-` or a Cyrillic `а` for a Latin `a`, are not detected.
+
 The report shows only what Pilcrow's extraction supports: formatting, layout,
 and anything else outside the prose and `.meta.json` are not compared, so "No
 supported prose or review changes detected" is not a claim that the documents
@@ -612,6 +691,12 @@ work as above.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
+  During a merge, rebase or cherry-pick that stopped with conflicts, a document
+  Git left conflicted is not compared, because the working copy of a binary
+  conflict holds only one side: it gets one line, `Conflicted: docs/a.docx
+  (review it with pilcrow review --conflict --all)` (a list item in Markdown),
+  and the exit is at least 1. Two revisions and ranges never read the index, so
+  they are unaffected.
 - **Two `--rev`s** compare the two revisions; the working copy is not read.
 - **A range** (first shipped in v0.1.10) names both sides in
   one `--rev`, as in `git diff`: `A..B` is `--rev A --rev B`, and `A...B` is
@@ -629,11 +714,143 @@ work as above.
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
 reported. It exits 2 if any revision or document could not be read, 1 if any
-document changed, was added or was removed, and 0 otherwise. When no document
+document changed, was added, was removed or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).
+
+### Review a conflicted document
+
+When both branches edit one document, the `-merge` rule from `pilcrow setup`
+makes Git stop with a binary conflict. To see what each side changed from their
+common base (`--conflict` first shipped in v0.1.14):
+
+```sh
+git merge feature                      # CONFLICT (content): Merge conflict in report.docx
+pilcrow review --conflict report.docx
+pilcrow review --conflict --format markdown --word-diff report.docx
+pilcrow review --conflict --all        # every conflicted DOCX
+```
+
+It reads the three versions Git keeps in the index for a conflicted path: stage
+1 (the base), stage 2 (ours) and stage 3 (theirs), with the same read-only Git
+commands and size limit as `--rev`. The copy in your working folder is not read,
+so it works even when that file is missing or holds conflict junk. The report
+starts with the path, the stages, and the operation in progress, if any:
+
+```text
+Conflict: report.docx (stage 1: base, stage 2: ours, stage 3: theirs)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Both sides changed:
+~ base line 1:
+  base: The supplier shall deliver the goods within 30 days.
+  ours: The supplier shall deliver the goods within 60 days.
+  theirs: The supplier may deliver the goods within 30 days.
+
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours (base → stage 2): report.docx
+
+Prose:
+…
+```
+
+**Both sides changed** lists each range of base prose lines that both sides
+changed, with the base, ours and theirs lines; an insertion at the same base
+position, or right next to the other side's change, counts. A line follows
+naming the review metadata sections both sides changed, such as
+`Review metadata changed on both sides: Comments, Images`. When no prose line
+overlaps, it says `No prose line was changed on both sides.` This is not a claim
+that the rest merges cleanly: each side's own changes can still contradict the
+other's, and formatting and layout are not compared. Then come two ordinary
+reports, `Ours (base → stage 2)` and `Theirs (base → stage 3)`, the same as
+`pilcrow review` prints for those versions; `--format markdown` and
+`--word-diff` apply to both.
+
+Which side is "ours" depends on the operation, so the header names it:
+
+- **merge**: ours is `HEAD`, theirs is the branch being merged.
+- **rebase**: ours is the branch you are rebasing onto, and theirs is your
+  commit being replayed, the reverse of what the names suggest.
+- **cherry-pick**: the base is the picked commit's parent, not the merge base,
+  and theirs is the picked commit.
+- **revert**: the base is the commit being reverted, and theirs is its parent.
+
+When one side deleted the document and the other changed it (modify/delete),
+the index holds only the base and the side that kept it. The report names the
+side that deleted it, then prints that kept side's ordinary report against the
+base, so you can decide whether its edits are worth keeping before accepting the
+deletion:
+
+```text
+Conflict: report.docx (stage 1: base, stage 2: ours)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Theirs (stage 3) deleted the document; ours (stage 2) changed it.
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours (base → stage 2): report.docx
+
+Prose:
+…
+```
+
+During a rebase the roles invert as above: when the branch you are rebasing
+onto deleted the document, the report says `Ours (stage 2) deleted the
+document; theirs (stage 3) changed it.` and prints `Theirs (base → stage 3)`.
+
+When both branches added a document at the same path (add/add), there is no
+base (no stage 1), so the report compares the two added versions directly:
+
+```text
+Conflict: report.docx (stage 2: ours, stage 3: theirs)
+Operation: merge MERGE_HEAD 1a2b3c4; ours (stage 2) is HEAD, theirs (stage 3) is the branch being merged
+
+Both sides added the document and there is no common base (no stage 1), so ours is compared with theirs directly.
+Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison).
+
+Ours → theirs (stage 2 → stage 3): report.docx
+
+Prose:
+…
+```
+
+`--format markdown` and `--word-diff` apply to these reports too.
+
+It exits 1 when a report shows a change or one side deleted the document, 0
+when nothing changed (all three stages, or an add/add whose two versions have
+the same prose and review metadata), and 2 when the path is not conflicted, is
+not in a Git repository, only one stage is left (there is nothing to compare it
+with), a stage is not a regular file (a symlink or submodule), or a stage cannot
+be read (for example a Git LFS pointer); an exit of 2 prints no report. Rename
+conflicts are not paired: only the stages Git leaves at the path you name are
+read. `--conflict` takes one path and cannot be combined with `--rev`,
+`--merge-base` or `--root`. It writes nothing and does not resolve the conflict.
+
+To review every conflicted document at once, give `--all` instead of a path
+(`--conflict --all` also first shipped in v0.1.14):
+
+```sh
+pilcrow review --conflict --all
+pilcrow review --conflict --all --root docs --format markdown
+```
+
+It lists the DOCX files with unmerged entries in Git's index within `--root`
+(the default is the current directory), with the same read-only index query,
+and prints each one's report exactly as `--conflict PATH` does, in path order,
+named by its path in the repository and separated by a blank line. As in
+`review --all`, Word lock files (`~$*.docx`) and anything under `.pilcrow/`
+are skipped (conflicted companions stay a re-export after you resolve the
+DOCX), and a path whose stages are all symlinks gets a `note: skipped …` on
+stderr. A document that cannot be reviewed, such as one with only one stage
+left or a stage that cannot be read, is an error on stderr naming its path,
+and the others are still reported. When nothing in scope is conflicted, it
+prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
+document could not be reviewed, 1 if any report shows a change or a side
+deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with
+a path, `--rev` or `--merge-base`.
 
 ## Coverage and maintenance
 
@@ -666,9 +883,11 @@ hex digits of its media part's SHA-256, then its alt text (its description, else
 its title), or just `[Image 3fa2c1d0]` without alt text; a linked picture reads
 `[Image linked: …]` and one whose media part is missing `[Image missing: …]`. So
 swapping a picture or editing its alt text changes one prose line, and `review
---word-diff` marks just the hash or the changed words. Pixels, size, position, and
-cropping are not compared, and pictures in VML (`[Unsupported pict]`), groups,
-canvases, and shapes keep their placeholder. Every image is also recorded in
+--word-diff` marks just the hash or the changed words. Legacy VML pictures (as in
+picture watermarks and documents converted from `.doc`) read the same way, with
+their shape's alt text as the label. Pixels, size, position, and cropping are not
+compared, and pictures in groups, canvases, and shapes, and VML WordArt, groups,
+shapes with an image fill, and OLE object previews, keep their placeholder. Every image is also recorded in
 metadata by content hash, with its alt text, so swapping, adding, removing, or
 reordering one, or editing its alt text, makes companions stale. Embedded objects
 are not rendered. Legacy VML WordArt is not rendered either; its text is recorded
@@ -797,228 +1016,8 @@ resolving, reopening, or replying to a comment makes companions stale too; both
 are `null` when the document does not say. Dates, rich formatting, and the
 `commentsIds.xml` and `commentsExtensible.xml` parts are not compared. Formatting-only edits can
 leave both companions unchanged and still matter in Word.
-
-Upgrading from a version that left text box text out: documents with text boxes
-report stale companions once, because their prose now includes that text. Run
-`pilcrow export` and commit the refreshed companions.
-
-Upgrading from a version that did not record list formats: every document reports
-stale companions once, because `.meta.json` now always has `lists` and
-`list_runs` keys (empty for documents without lists). Run `pilcrow export` and
-commit the refreshed companions. A document whose numbering relationship points to
-a missing part is now an error, like a missing styles part.
-
-Upgrading from a version that did not record image hashes: every document reports
-stale companions once, because `.meta.json` now always has an `images` key
-(empty for documents without images). This ships with the list-format change
-above, so one `pilcrow export` and commit covers both.
-
-Upgrading from a version that did not record comment anchors: documents with
-comments report stale companions once, because each comment in `.meta.json` now
-has `anchor` and `anchor_part` keys. Run `pilcrow export` and commit the refreshed
-companions. Documents without comments are unaffected.
-
-Upgrading from a version that did not record comment threads: documents with
-comments report stale companions once, because each comment in `.meta.json` now
-has `resolved` and `reply_to` keys. Run `pilcrow export` and commit the refreshed
-companions. Documents without comments are unaffected. A document whose
-comments-extended relationship points to a missing part is now an error, like a
-missing styles part.
-
-Upgrading from a version that split sentences after forms such as `Art. 5`,
-`Jan. 2020`, `Cf. Smith`, or `Ph.D. in`: documents containing them report stale
-companions once, because those sentences now stay on one line (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Other documents are
-unaffected.
-
-Upgrading from a version that did not record equations and symbols: documents
-containing an equation or a Word symbol report stale companions once, because
-`.meta.json` now has an `objects` key for them. Run `pilcrow export` and commit
-the refreshed companions. Documents without equations or symbols are unaffected.
-
-Upgrading from a version that did not record charts, SmartArt diagrams, embedded
-objects, and imported chunks: documents containing one report stale companions
-once, because `.meta.json` now records them in `objects` (and no longer warns
-that their parts are not compared). Run `pilcrow export` and commit the refreshed
-companions. Documents without them are unaffected.
-
-Upgrading from a version that did not record legacy form field state: documents
-containing a checkbox or dropdown form field report stale companions once,
-because their field entries in `.meta.json` now have a `form` key (and documents
-with any legacy form field no longer warn about its `w:ffData`). Run `pilcrow
-export` and commit the refreshed companions. Documents without legacy form
-fields are unaffected.
-
-Upgrading from a version that did not show legacy form field state in prose:
-documents containing a checkbox or dropdown form field report stale companions
-once, because their prose now shows each checkbox as `☒` or `☐` and each
-dropdown's selected entry where the field sits, and their coverage warnings
-changed. Run `pilcrow export` and commit the refreshed companions. Field
-metadata is unchanged, and documents without a legacy checkbox or dropdown
-(including those with only text form fields) are unaffected.
-
-Upgrading from a version that did not record image alt text and WordArt text:
-documents containing an image with alt text, or legacy VML WordArt, report stale
-companions once, because their image entries in `.meta.json` now have an `alt`
-(or `alt_title`) key, and WordArt is recorded in `objects`. Run `pilcrow export`
-and commit the refreshed companions. Documents without them are unaffected.
-
-Upgrading from a version that showed equations as `[Unsupported oMath]`:
-documents containing an equation report stale companions once, because their
-prose now shows each equation as `[Math: …]` text and their coverage warnings
-changed. Run `pilcrow export` and commit the refreshed companions. Documents
-without equations are unaffected.
-
-Upgrading from a version that showed SmartArt diagrams as `[Unsupported drawing]`:
-documents containing a SmartArt diagram report stale companions once, because
-their prose now shows the diagram's text in a `[Diagram]` block and their coverage
-warnings changed. Run `pilcrow export` and commit the refreshed companions. The
-diagram's `objects` entry is unchanged, and documents without SmartArt are
-unaffected.
-
-Upgrading from a version that showed every chart as `[Unsupported drawing]`:
-documents containing a chart with a title, axis title, series name, or text
-category report stale companions once, because their prose now shows those
-labels in a `[Chart]` block and their coverage warnings changed. Run `pilcrow
-export` and commit the refreshed companions. The chart's `objects` entry is
-unchanged, and documents without such a chart are unaffected.
-
-Upgrading from a version that hashed chart parts byte for byte, or that warned
-about the drawing markup around pictures, charts and SmartArt diagrams and about
-the `annotationRef` mark in comments: documents containing a chart, a picture, a
-SmartArt diagram or a comment report stale companions once, because a chart's
-`objects` hash now ignores axis ID renumbering and those generic
-`Unsupported Word construct …` / `Unsupported XML construct …` warnings are gone
-(the specific chart, diagram, image and placeholder notes stay). Their prose is
-unchanged. Run `pilcrow export` and commit the refreshed companions. Documents
-without any of these are unaffected.
-
-Upgrading from a version that glued text around a positional tab (`w:ptab`, used
-by Word's built-in header and footer layouts) and showed ruby's phonetic guide
-before its base (`かんじ漢字`): documents containing a positional tab or ruby
-report stale companions once, because their prose now shows a space for the tab
-and `漢字(かんじ)` for the ruby, in comment anchors, comment text and
-tracked-change text too. Documents containing ruby, a positional tab, bidirectional runs (`w:dir`,
-`w:bdo`) or row property exceptions (`w:tblPrEx`) also report stale companions
-once because those `Unsupported Word construct …` warnings are gone. Run
-`pilcrow export` and commit the refreshed companions. Documents without any of
-these are unaffected.
-
-Upgrading from a version that showed the results of fields nested in another
-field's code (`{ IF { PAGE } < { NUMPAGES } … }` read as `13Continued on next
-page`): documents containing such a field report stale companions once, because
-their prose, and the anchors of comments around them, now leave those hidden
-results out. Run `pilcrow export` and commit the refreshed companions. Field
-metadata is unchanged, and documents without fields nested in another field's
-code are unaffected.
-
-Upgrading from a version that showed every Word symbol (`w:sym`) as
-`[Unsupported sym]`: documents containing a `w:sym` report stale companions once,
-because their prose now shows each Symbol-font character as its Unicode letter
-(`α`, `≤`, `→`), in comment anchors, comment text and tracked-change text too, and
-the generic `Unsupported Word construct sym` warning is gone. Run `pilcrow export`
-and commit the refreshed companions. The symbol's `objects` entry is unchanged,
-and documents without a `w:sym` are unaffected.
-
-Upgrading from a version that ignored tracked changes to paragraph marks:
-documents in which a reviewer joined two paragraphs with Track Changes on (a
-deleted paragraph mark) report stale companions once, because their prose now
-shows the joined paragraph as Word does when the change is accepted, with no space
-at the join and the last paragraph's heading or list rendering, and comment anchors
-across the join lose their space. Documents with tracked paragraph-mark changes
-also lose the `Tracked formatting or structure changes …` warning where the
-change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
-commit the refreshed companions. Documents without tracked paragraph-mark changes
-are unaffected.
-
-Upgrading from a version that showed a drop cap as a paragraph of its own:
-documents with a drop cap (`w:dropCap` of `drop` or `margin`) report stale
-companions once, because their prose now joins the dropped letter or word to the
-rest of its paragraph (`Once upon a time`, not `O` and `nce upon a time`), in
-comment anchors too. Run `pilcrow export` and commit the refreshed companions.
-Documents without a drop cap are unaffected.
-
-Upgrading from a version that showed the saved results of page-number, date,
-time and document-statistics fields: documents containing one (`PAGE`,
-`NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …) report stale companions
-once, because their prose, comment anchors and tracked-change text now show
-`[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
-so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
-unchanged, and documents without these fields are unaffected.
-
-Upgrading from a version that showed caption numbers: documents with `SEQ`
-fields (Word's captions, such as `Figure 1`) report stale companions once,
-because their prose, comment anchors and tracked-change text now show `[SEQ]` in
-place of the number, and a coverage warning says so. Run `pilcrow export` and
-commit the refreshed companions. Field metadata is unchanged, and documents
-without `SEQ` fields are unaffected.
-
-Upgrading from a version that showed chapter numbers in captions: documents
-with `STYLEREF` fields that show a heading's number (Word's captions with
-Include chapter number, such as `Figure 2-1`) report stale companions once,
-because their prose, comment anchors and tracked-change text now show
-`[STYLEREF]` in place of the chapter number, and a coverage warning says so. Run
-`pilcrow export` and commit the refreshed companions. Field metadata is
-unchanged, and other documents are unaffected.
-
-Upgrading from a version that showed automatic paragraph numbers: documents with
-unlocked `LISTNUM` (without a `\s` start-at switch), `AUTONUM`, `AUTONUMLGL` or
-`AUTONUMOUT` fields report stale companions once, because their prose, comment
-anchors and tracked-change text now show `[LISTNUM]`, `[AUTONUM]`, … in place of
-the number, and a coverage warning says so. Run `pilcrow export` and commit the
-refreshed companions. Field metadata is unchanged, and other documents are
-unaffected.
-
-Upgrading from a version that showed headers and footers by part name
-(`## Header (word/header1.xml)`) at the end of prose: documents with a header or
-footer report stale companions once, because their prose now shows each one in a
-`[Header]` or `[Footer]` block with the section that uses it, first-page and
-even-page ones Word does not show and unreferenced ones are left out, metadata
-records `header`, `footer`, … in place of the part name, and the coverage warning
-changed. Run `pilcrow export` and commit the refreshed companions. Documents
-without headers or footers are unaffected.
-
-Upgrading from a version that showed every list item with `-`: documents with
-numbered list items report stale companions once, because their prose now shows
-each item of a numbered list level with `1.` (continuation lines indented under
-its text). Run `pilcrow export` and commit the refreshed companions. Metadata is
-unchanged, and documents with only bulleted lists, or without lists, are
-unaffected.
-
-Upgrading from a version that recorded `HYPERLINK` fields only as field
-fingerprints: documents with a `HYPERLINK` field (Insert ▸ Field, pasted links,
-mail-merge templates, converted documents, and the entries of a table of contents
-with links) report stale companions once, because their metadata now lists each
-one under `hyperlinks` with its label and destination, as for other links, so
-`pilcrow review` shows where a changed field link now points. Run
-`pilcrow export` and commit the refreshed companions. Prose and field metadata
-are unchanged, and documents without `HYPERLINK` fields are unaffected.
-
-Upgrading from a version that kept Chinese and Japanese paragraphs on one line:
-documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale companions
-once, because Chinese and Japanese sentences, sentences ending in `…`, and French
-quotations ending in `»` now get their own lines (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
-and other documents are unaffected.
-
-Upgrading from a version that kept Hindi, Bengali, Arabic, Urdu, Armenian,
-Amharic, Burmese and Khmer paragraphs on one line: documents containing `।`, `॥`,
-`؟`, `۔`, `։`, `።`, `፧`, `။`, or `។` report stale companions once, because a
-sentence ending in one of these terminators before whitespace now gets its own
-line, so a one-word edit shows one changed sentence (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
-and other documents are unaffected.
-
-Upgrading from a version that showed every picture as `[Unsupported drawing]`:
-documents containing a DrawingML picture report stale companions once, because
-their prose now shows each picture as `[Image <hash>: <alt text>]` and the
-`Unsupported drawing` warning is gone for drawings that hold only pictures. Run
-`pilcrow export` and commit the refreshed companions. Image metadata is
-unchanged, and documents without pictures, or with only VML pictures, grouped
-pictures, or pictures in a canvas, are unaffected.
+A document whose styles, numbering, or comments-extended relationship points to a
+missing part is an error (`missing related part …`), not a partial export.
 
 Run the generated-fixture suite:
 
@@ -1055,6 +1054,12 @@ standard library; `--help` lists the size options. It is a manual tool, not a CI
 
 ## Releases
 
+Every change with a user-facing effect adds a line under `## Unreleased` in
+[CHANGELOG.md](CHANGELOG.md) (under **Added**, **Changed** or **Fixed**). A change
+that alters what Pilcrow writes for existing documents also adds a line under
+`### Upgrading` naming the documents affected and what changed in their prose or
+metadata. The release workflow dates that section with the new version.
+
 Every pull request runs `.github/workflows/ci.yml`: the test suite on Linux, macOS
 and Windows with Python 3.10 and 3.14 (plus 3.11–3.13 on Linux), a lint job that
 runs `ruff check .` and strict `mypy`, and a packaging check that builds the sdist
@@ -1067,10 +1072,15 @@ below still runs the suite again before publishing.
 Every push to `main` runs `.github/workflows/publish.yml`. Release runs are queued
 and each checks out the current `main`, including previous release version bumps.
 The workflow increments the patch version in `pyproject.toml` and
-`src/pilcrow/__init__.py`, builds and validates the distributions, runs the test
-suite, and verifies the installed CLI version. It then commits the version bump, pushes
-the commit and tag atomically, and creates a GitHub release with the wheel and
-source archive. Release commits use `chore(release): ... [skip ci]` to avoid loops.
+`src/pilcrow/__init__.py`, moves the README's hook and Action pins to it, and turns
+`## Unreleased` in `CHANGELOG.md` into `## vX.Y.Z — YYYY-MM-DD` (UTC) under a fresh,
+empty `## Unreleased` (an empty section reads `No user-facing changes.`). It refuses,
+writing nothing, when `CHANGELOG.md` or its `## Unreleased` heading is missing. It
+then builds and validates the distributions, runs the test suite, and verifies the
+installed CLI version. It commits the version bump, pushes the commit and tag
+atomically, and creates a GitHub release with the wheel and source archive, whose
+notes are the version's `CHANGELOG.md` section followed by GitHub's generated list
+of pull requests. Release commits use `chore(release): ... [skip ci]` to avoid loops.
 If `main` advances during a build, the push fails safely before publishing; the
 queued run checks out the newer `main`.
 

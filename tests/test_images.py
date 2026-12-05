@@ -25,20 +25,25 @@ try:
         MISSING_IMAGE_NOTE,
         PIC,
         PKG_R,
+        VML_O,
         WP,
         A,
         R,
+        V,
         W,
         anchored,
         drawing_text_box,
         image_rel,
         make_docx,
         modern_text_box,
+        ole_object,
         paragraph,
         quoted,
         run,
         short_hash,
         vml_picture,
+        vml_text_box,
+        vml_wordart,
     )
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
     from test_cli import (  # type: ignore[no-redef]
@@ -49,20 +54,25 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         MISSING_IMAGE_NOTE,
         PIC,
         PKG_R,
+        VML_O,
         WP,
         A,
         R,
+        V,
         W,
         anchored,
         drawing_text_box,
         image_rel,
         make_docx,
         modern_text_box,
+        ole_object,
         paragraph,
         quoted,
         run,
         short_hash,
         vml_picture,
+        vml_text_box,
+        vml_wordart,
     )
 
 
@@ -117,7 +127,9 @@ def table(*rows: str) -> str:
     return "<w:tbl>" + "".join(f"<w:tr>{row}</w:tr>" for row in rows) + "</w:tbl>"
 
 
-class PictureLineTests(unittest.TestCase):
+class PictureCase(unittest.TestCase):
+    """Builds a DOCX around a body (with image1.png as rId5 by default) and extracts it."""
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -138,6 +150,8 @@ class PictureLineTests(unittest.TestCase):
         make_docx(self.root / name, body, extra=parts, relationships=relationships)
         return extract(self.root / name)
 
+
+class PictureLineTests(PictureCase):
     # Rendering and position
 
     def test_inline_and_floating_pictures_show_their_hash_and_label(self) -> None:
@@ -348,7 +362,6 @@ class PictureLineTests(unittest.TestCase):
         group = (f'<wpg:wgp xmlns:wpg="{WPG}"><wpg:cNvGrpSpPr/><wpg:grpSpPr/>{pic()}{pic()}</wpg:wgp>')
         cases = {
             "group": (anchored("Group:", figure(content=group)), PINNED["group"]),
-            "vml": (anchored("Legacy:", vml_picture("rId5")), PINNED["vml"]),
             "boxed": (anchored("Boxed:", modern_text_box(paragraph("Grouped box."), picture=True)), PINNED["boxed"]),
             "mixed": (anchored("Mixed:", figure(content=pic() + shape)), PINNED["mixed"]),
             "shape": (anchored("Shape:", drawing_text_box("").replace("<wps:txbx><w:txbxContent></w:txbxContent></wps:txbx>", "")),
@@ -371,15 +384,265 @@ class PictureLineTests(unittest.TestCase):
         self.assertEqual({key: hashlib.sha256(value).hexdigest() for key, value in outputs.items()}, PINNED["plain"])
 
 
-# SHA-256 of each companion, produced by Pilcrow at 415642e, before picture lines.
+W10 = "urn:schemas-microsoft-com:office:word"
+# The picture shape type Word writes before a document's first VML picture (o:spt 75), with its
+# usual presentation children.
+PICTURE_TYPE = (f'<v:shapetype xmlns:v="{V}" xmlns:o="{VML_O}" id="_x0000_t75" coordsize="21600,21600" o:spt="75" '
+                'o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f"><v:stroke joinstyle="miter"/>'
+                '<v:formulas><v:f eqn="if lineDrawn pixelLineWidth 0"/><v:f eqn="sum @0 1 0"/></v:formulas>'
+                '<v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/><o:lock v:ext="edit" aspectratio="t"/>'
+                '</v:shapetype>')
+UNSUPPORTED_PICT = "Unsupported pict: content is not rendered in prose; inspect the DOCX in Word."
+
+
+def vml_shape(rid: str = "rId5", alt: str | None = None, *, content: str = "", imagedata: str = "",
+              relid: bool = False, tag: str = "shape") -> str:
+    """A VML shape as Word writes a picture: presentation ``content``, then its v:imagedata (by
+    r:id, or by o:relid), with extra imagedata attributes in ``imagedata``."""
+    alt_attr = "" if alt is None else f' alt="{quoted(alt)}"'
+    ref = f'o:relid="{rid}"' if relid else f'r:id="{rid}"'
+    return (f'<v:{tag} xmlns:v="{V}" xmlns:o="{VML_O}" id="Picture 1" type="#_x0000_t75"{alt_attr} '
+            f'style="width:72pt;height:72pt">{content}<v:imagedata {ref} o:title=""{imagedata}/></v:{tag}>')
+
+
+def vml(*shapes: str, shapetype: bool = True) -> str:
+    """A w:pict holding Word's picture shape type and ``shapes`` (one default picture if none)."""
+    return "<w:pict>" + (PICTURE_TYPE if shapetype else "") + "".join(shapes or (vml_shape(),)) + "</w:pict>"
+
+
+# The forms that keep their placeholder (or existing rendering) and warnings (#134).
+IMAGE_FILL = f'<v:fill xmlns:o="{VML_O}" r:id="rId5" o:title="" type="frame"/>'
+NOT_PICTURES: dict[str, str] = {
+    "wordart": anchored("WordArt:", vml_wordart("SALE")),
+    "text box": anchored("Boxed:", vml_text_box(paragraph("Legacy box."))),
+    "group": anchored("Group:", f'<w:pict><v:group xmlns:v="{V}" style="width:72pt;height:72pt" coordsize="21600,21600">'
+                                f'{vml_shape()}</v:group></w:pict>'),
+    "rect": anchored("Rect:", f'<w:pict><v:rect xmlns:v="{V}" style="width:72pt;height:72pt">{IMAGE_FILL}</v:rect></w:pict>'),
+    "oval": anchored("Oval:", vml(vml_shape(tag="oval"))),
+    "image fill": anchored("Filled:", vml(f'<v:shape xmlns:v="{V}" type="#_x0000_t75" style="width:72pt">{IMAGE_FILL}</v:shape>')),
+    "fill and imagedata": anchored("Both:", vml(vml_shape(content=IMAGE_FILL))),
+    "two imagedata": anchored("Twice:", vml(vml_shape(content='<v:imagedata r:id="rId5"/>'))),
+    "no reference": anchored("Bare:", vml(f'<v:shape xmlns:v="{V}" style="width:72pt"><v:imagedata o:title="x" '
+                                          f'xmlns:o="{VML_O}"/></v:shape>')),
+    "mixed with wordart": anchored("Mixed:", vml_wordart("SALE").replace("</w:pict>", vml_shape() + "</w:pict>")),
+    "mixed with a rect": anchored("Mixed:", vml(vml_shape(), f'<v:rect xmlns:v="{V}" style="width:72pt"/>')),
+    "mixed with a text box": anchored("Mixed:", vml_text_box(paragraph("Box.")).replace("</w:pict>", vml_shape() + "</w:pict>")),
+    "textbox child": anchored("Shape box:", vml(vml_shape(content='<v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox>'))),
+    "ole preview": anchored("Object:", ole_object("rId5").replace("/>", '><v:imagedata r:id="rId5"/></v:shape>', 1)),
+    "text in a picture run": (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="v">'
+                              f'<w:r><w:t>Caption</w:t>{vml()}</w:r></mc:Choice>'
+                              f'<mc:Fallback>{in_run(vml())}</mc:Fallback></mc:AlternateContent></w:p>'),
+}
+
+
+class VmlPictureLineTests(PictureCase):
+    """Legacy VML pictures (w:pict, v:shape, v:imagedata) as [Image …] lines (issue #134)."""
+
+    def assert_no_unsupported(self, meta: dict[str, Any]) -> None:
+        self.assertEqual([warning for warning in meta["warnings"] if "Unsupported" in warning], [])
+
+    def test_the_issue_reproductions_show_their_hash_and_label(self) -> None:
+        line = f"Figure 1:[Image {short_hash(PNG)}: A red fox]\n"
+        for shapetype in (False, True):
+            with self.subTest(shapetype=shapetype):
+                prose, meta = self.export(anchored("Figure 1:", vml(vml_shape(alt="A red fox"), shapetype=shapetype)))
+                self.assertEqual(prose, line)
+                self.assert_no_unsupported(meta)
+                self.assertIn(IMAGE_ALT_NOTE, meta["warnings"])
+                prose, meta = self.export(anchored("Figure 1:", vml(shapetype=shapetype)))
+                self.assertEqual(prose, f"Figure 1:[Image {short_hash(PNG)}]\n")
+                self.assert_no_unsupported(meta)
+                self.assertIn(IMAGE_NOTE, meta["warnings"])
+        # The shared test helper's shape, with no shape type and no o:title.
+        prose, meta = self.export(anchored("Legacy:", vml_picture("rId5")))
+        self.assertEqual(prose, f"Legacy:[Image {short_hash(PNG)}]\n")
+        self.assert_no_unsupported(meta)
+
+    def test_presentation_children_and_o_relid_are_pictures_too(self) -> None:
+        content = (f'<v:stroke joinstyle="miter"/><v:path o:extrusionok="f"/><v:formulas><v:f eqn="val #0"/></v:formulas>'
+                   f'<v:shadow on="t" color="gray"/><o:lock v:ext="edit" aspectratio="t"/>'
+                   f'<w10:wrap xmlns:w10="{W10}" type="square"/><w10:anchorlock xmlns:w10="{W10}"/><v:fill color="white"/>')
+        for relid in (False, True):
+            with self.subTest(relid=relid):
+                prose, meta = self.export(anchored("Styled:", vml(vml_shape(alt="Styled", content=content, relid=relid))))
+                self.assertEqual(prose, f"Styled:[Image {short_hash(PNG)}: Styled]\n")
+                self.assert_no_unsupported(meta)
+
+    def test_a_header_watermark_shows_its_picture(self) -> None:
+        watermark = vml(vml_shape("rId1", content=f'<w10:wrap xmlns:w10="{W10}" anchorx="margin" anchory="margin"/>',
+                                  imagedata=' gain="19661f" blacklevel="22938f"')
+                        .replace('id="Picture 1"', 'id="WordPictureWatermark1" o:spid="_x0000_s2049"')
+                        .replace("width:72pt;height:72pt", "position:absolute;margin-left:0;margin-top:0;width:451pt;"
+                                 "height:300pt;z-index:-251657216;mso-position-horizontal:center;"
+                                 "mso-position-horizontal-relative:margin;mso-position-vertical:center;"
+                                 "mso-position-vertical-relative:margin"))
+        header = (f'<w:hdr xmlns:w="{W}" xmlns:r="{R}"><w:sdt><w:sdtPr><w:id w:val="1"/><w:docPartObj>'
+                  '<w:docPartGallery w:val="Watermarks"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent>'
+                  f'<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr>{watermark}</w:r></w:p>'
+                  '</w:sdtContent></w:sdt></w:hdr>')
+        body = paragraph("Body.") + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>'
+        prose, meta = self.export(body, extra={
+            "word/header1.xml": header,
+            "word/_rels/header1.xml.rels": f'<Relationships xmlns="{PKG_R}">{image_rel("rId1", "media/image1.png")}</Relationships>',
+        }, relationships=f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>')
+        self.assertEqual(prose, f"[Header]\n\n[Image {short_hash(PNG)}]\n\n[/Header]\n\nBody.\n")
+        self.assert_no_unsupported(meta)
+        self.assertEqual(meta["images"], [{"part": "header", "sha256": hashlib.sha256(PNG.encode()).hexdigest(),
+                                           "bytes": len(PNG)}])
+
+    def test_pictures_in_cells_footnotes_and_text_boxes(self) -> None:
+        line = f"[Image {short_hash(PNG)}: Logo]"
+        footnotes = (f'<w:footnotes xmlns:w="{W}" xmlns:r="{R}"><w:footnote w:id="1">'
+                     f'{anchored("Note ", vml(vml_shape(alt="Logo")))}</w:footnote></w:footnotes>')
+        body = (table(cell(paragraph("Region")) + cell(anchored("", vml(vml_shape(alt="Logo")))))
+                + anchored("Boxed:", modern_text_box(anchored("In box ", vml(vml_shape(alt="Logo")))))
+                + anchored("Legacy boxed:", vml_text_box(anchored("In legacy box ", vml(vml_shape(alt="Logo")))))
+                + '<w:p><w:r><w:t>Noted.</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>')
+        rels = image_rel("rId5", "media/image1.png")
+        prose, meta = self.export(body, extra={
+            "word/footnotes.xml": footnotes,
+            "word/_rels/footnotes.xml.rels": f'<Relationships xmlns="{PKG_R}">{rels}</Relationships>',
+        }, relationships=rels + FOOTNOTES_REL)
+        self.assertIn(f"[Table]\n\n| Region | {line} |\n\n[/Table]", prose)
+        self.assertIn(f"[Text box]\n\nIn box {line}\n\n[/Text box]", prose)
+        self.assertIn(f"[Text box]\n\nIn legacy box {line}\n\n[/Text box]", prose)
+        self.assertIn(f"[Footnote]\n\nNote {line}\n\n[/Footnote]", prose)
+        self.assertNotIn("Unsupported", prose)
+        self.assertNotIn(UNSUPPORTED_PICT, meta["warnings"])
+        self.assertEqual(len(meta["images"]), 4)
+
+    def test_linked_and_missing_pictures(self) -> None:
+        body = (anchored("Linked: ", vml(vml_shape("linked", "Remote")))
+                + anchored("Linked bare: ", vml(vml_shape("linked")))
+                + anchored("No relationship: ", vml(vml_shape("nowhere", "Lost")))
+                + anchored("No part: ", vml(vml_shape("lost"))))
+        relationships = (image_rel("linked", "https://example.invalid/figure.png", external=True)
+                         + image_rel("lost", "media/lost.png"))
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=AssertionError("fetched")):
+            prose, meta = self.export(body, media={}, relationships=relationships)
+        self.assertEqual(prose, "Linked: [Image linked: Remote]\n\nLinked bare: [Image linked]\n\n"
+                                "No relationship: [Image missing: Lost]\n\nNo part: [Image missing]\n")
+        self.assertIn(MISSING_IMAGE_NOTE, meta["warnings"])
+        self.assert_no_unsupported(meta)
+
+    def test_several_pictures_in_one_pict_join_with_a_space_in_document_order(self) -> None:
+        body = anchored("Pair: ", vml(vml_shape("rId6", "Two"), PICTURE_TYPE, vml_shape(alt="One")))
+        prose, meta = self.export(body, media={"image1.png": PNG, "image2.jpg": JPEG},
+                                  relationships=image_rel("rId5", "media/image1.png") + image_rel("rId6", "media/image2.jpg"))
+        self.assertEqual(prose, f"Pair: [Image {short_hash(JPEG)}: Two] [Image {short_hash(PNG)}: One]\n")
+        self.assert_no_unsupported(meta)
+        self.assertEqual([image["alt"] for image in meta["images"]], ["Two", "One"])
+
+    def test_alternate_content_with_vml_pictures(self) -> None:
+        # Only a fallback copy (no mc:Choice): it is the chosen copy.
+        fallback_only = (f'<w:p>{run("Before ")}<mc:AlternateContent xmlns:mc="{MC}"><mc:Fallback>'
+                         f'<w:r><w:rPr><w:noProof/></w:rPr>{vml(vml_shape(alt="Old"))}</w:r>'
+                         f'</mc:Fallback></mc:AlternateContent>{run(" after.")}</w:p>')
+        prose, meta = self.export(fallback_only)
+        self.assertEqual(prose, f"Before [Image {short_hash(PNG)}: Old] after.\n")
+        self.assert_no_unsupported(meta)
+        # A chosen copy holding a w:pict directly, and one mixing VML and DrawingML picture runs.
+        direct = (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="v">{vml(vml_shape(alt="Direct"))}'
+                  f'</mc:Choice><mc:Fallback>{figure(descr="Unused")}</mc:Fallback></mc:AlternateContent></w:p>')
+        prose, meta = self.export(direct)
+        self.assertEqual(prose, f"[Image {short_hash(PNG)}: Direct]\n")
+        self.assert_no_unsupported(meta)
+        both = (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">{in_run(figure(descr="One"))}'
+                f'{in_run(vml(vml_shape("rId6", "Two")))}</mc:Choice><mc:Fallback>{in_run(vml())}</mc:Fallback>'
+                '</mc:AlternateContent></w:p>')
+        prose, meta = self.export(both, media={"image1.png": PNG, "image2.jpg": JPEG},
+                                  relationships=image_rel("rId5", "media/image1.png") + image_rel("rId6", "media/image2.jpg"))
+        self.assertEqual(prose, f"[Image {short_hash(PNG)}: One] [Image {short_hash(JPEG)}: Two]\n")
+        self.assert_no_unsupported(meta)
+
+    def test_an_unselected_copy_still_shows_its_vml_picture_but_records_it_once(self) -> None:
+        body = (paragraph("Before.") + f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
+                f'{anchored("Choice: ", figure(descr="Chosen"))}</mc:Choice><mc:Fallback>'
+                f'{anchored("Fallback: ", vml(vml_shape("rId6", "Other")))}</mc:Fallback></mc:AlternateContent>')
+        prose, meta = self.export(body, media={"image1.png": PNG, "image2.jpg": JPEG},
+                                  relationships=image_rel("rId5", "media/image1.png") + image_rel("rId6", "media/image2.jpg"))
+        self.assertEqual(prose, f"Before.\n\nChoice: [Image {short_hash(PNG)}: Chosen]\n\n"
+                                f"Fallback: [Image {short_hash(JPEG)}: Other]\n")
+        self.assertEqual([image.get("alt") for image in meta["images"]], ["Chosen"])
+
+    def test_hidden_and_deleted_pictures_show_nothing(self) -> None:
+        picture = in_run(vml(vml_shape(alt="Gone")))
+        deleted = f'<w:p>{run("Kept.")}<w:del w:id="1" w:author="A">{picture}</w:del></w:p>'
+        nested = (f'<w:p>{run("Field ")}<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                  '<w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                  '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> QUOTE x </w:instrText></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{picture}'
+                  '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+                  '<w:r><w:instrText xml:space="preserve"> = 1 "a" "b" </w:instrText></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("result")}'
+                  '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        simple = (f'<w:p>{run("Simple ")}<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                  '<w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                  f'<w:fldSimple w:instr=" QUOTE x ">{picture}</w:fldSimple>'
+                  '<w:r><w:instrText xml:space="preserve"> = 1 "a" "b" </w:instrText></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("shown")}'
+                  '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        prose, _ = self.export(deleted + nested + simple)
+        self.assertEqual(prose, "Kept.\n\nField result\n\nSimple shown\n")
+
+    def test_a_swapped_picture_changes_one_line_and_word_diff_marks_only_the_hash(self) -> None:
+        body = paragraph("Intro.") + anchored("Figure 1: ", vml(vml_shape(alt="Costs over time."))) + paragraph("Outro.")
+        old = self.extraction(body, name="old.docx").prose
+        new = self.extraction(body, media={"image1.png": "a different picture"}, name="new.docx").prose
+        self.assertEqual(sum(a != b for a, b in zip(old.splitlines(), new.splitlines(), strict=True)), 1)
+        marked = [line for line in prose_diff(old, new, marks=True) if "[-" in line or "{+" in line]
+        self.assertEqual(marked, [f"~ Figure 1: [Image [-{short_hash(PNG)}-]{{+{short_hash('a different picture')}+}}: "
+                                  "Costs over time.]"])
+
+    def test_an_alt_text_edit_changes_one_line_and_word_diff_marks_only_the_words(self) -> None:
+        old = self.extraction(anchored("Figure 2: ", vml(vml_shape(alt="Costs over time."))), name="old.docx").prose
+        new = self.extraction(anchored("Figure 2: ", vml(vml_shape(alt="Costs by year."))), name="new.docx").prose
+        self.assertEqual(sum(a != b for a, b in zip(old.splitlines(), new.splitlines(), strict=True)), 1)
+        marked = [line for line in prose_diff(old, new, marks=True) if "[-" in line or "{+" in line]
+        self.assertEqual(marked, [f"~ Figure 2: [Image {short_hash(PNG)}: Costs [-over time-]{{+by year+}}.]"])
+
+    def test_the_pinned_vml_picture_now_shows_its_line(self) -> None:
+        """The ``vml`` companions PictureLineTests pinned before picture lines, re-pinned on purpose:
+        only its placeholder became a picture line and its VML warnings left the metadata."""
+        outputs = self.extraction(anchored("Legacy:", vml_picture("rId5")), name="vml.docx").outputs()
+        self.assertEqual(outputs[".prose.md"], f"Legacy:[Image {short_hash(PNG)}]\n".encode())
+        self.assertEqual({key: hashlib.sha256(value).hexdigest() for key, value in outputs.items()}, PINNED["vml"])
+
+    def test_image_metadata_is_unchanged(self) -> None:
+        """``images`` is byte-identical to 7dbc9d4 (before VML picture lines) for VML pictures."""
+        body = (anchored("Plain:", vml(vml_shape(alt="A red fox"), shapetype=False))
+                + anchored("Word:", vml(vml_shape("rId6", "Second", relid=True)))
+                + anchored("Pair:", vml(vml_shape(alt="One"), vml_shape("rId6")))
+                + anchored("Linked:", vml(vml_shape("linked", "Remote")))
+                + anchored("Missing:", vml(vml_shape("nowhere"))))
+        _, meta = self.export(body, media={"image1.png": PNG, "image2.jpg": JPEG},
+                              relationships=image_rel("rId5", "media/image1.png") + image_rel("rId6", "media/image2.jpg")
+                              + image_rel("linked", "https://example.invalid/figure.png", external=True))
+        self.assertEqual(hashlib.sha256(json.dumps(meta["images"], sort_keys=True).encode()).hexdigest(),
+                         PINNED_VML_IMAGES, meta["images"])
+
+    def test_other_vml_keeps_its_placeholders_and_warnings(self) -> None:
+        """Pinned from 7dbc9d4, before VML picture lines: these companions must not change."""
+        for name, body in NOT_PICTURES.items():
+            with self.subTest(name):
+                outputs = self.extraction(body, name="other.docx").outputs()
+                prose = outputs[".prose.md"].decode("utf-8")
+                warnings = json.loads(outputs[".meta.json"])["warnings"]
+                self.assertEqual({key: hashlib.sha256(value).hexdigest() for key, value in outputs.items()},
+                                 PINNED_NOT_PICTURES[name], prose + "\n".join(warnings))
+                self.assertNotIn("[Image ", prose)
+
+
+# SHA-256 of each companion, produced by Pilcrow at 415642e, before picture lines; ``vml`` re-pinned
+# when VML pictures got picture lines (#134).
 PINNED: dict[str, dict[str, str]] = {
     "group": {
         ".prose.md": "a7f65c5ea062ea95600d65c10774431d3c72d072141ae3d6d21c1807568a0662",
         ".meta.json": "c5f2fc0538e05501dc8368727c27bf83efec7f9470891c8d4985cc83ec9267dd",
     },
     "vml": {
-        ".prose.md": "87547cca65d7a784dd0660ff59d9e163226c9c9a9acc25033fd67e36b7bfead2",
-        ".meta.json": "bb1b0043ab343f747e363f1fcedf3df62513d2a485de2cf5b8eace34e58a8185",
+        ".prose.md": "813e95be2b57a19310412fd8cdbd1226239b29ac347655a22b9ca9c53d5ca40a",
+        ".meta.json": "f47c8b51087389af8fb4bfdd2a2b007f0798ad1aa32218905c12d1cd6ebdd311",
     },
     "boxed": {
         ".prose.md": "709ec5ee8778065d998984c87ea2d18c0e94174025e174c4e22de9a3ab6befd6",
@@ -398,6 +661,74 @@ PINNED: dict[str, dict[str, str]] = {
         ".meta.json": "93e098328b45fe3b9283a1927268018e18ec39b0b4bc14ad381672ec1dd7fc4d",
     },
 }
+
+
+# SHA-256 of each companion of NOT_PICTURES, produced by Pilcrow at 7dbc9d4 (v0.1.13), before VML
+# picture lines (#134).
+PINNED_NOT_PICTURES: dict[str, dict[str, str]] = {
+    "wordart": {
+        ".prose.md": "ef693dbfe39da8cf25776fe854dd2e7d0c1aa6ae6943cd1175b53ba8820ce601",
+        ".meta.json": "c7a40af10eb93c5d75e5b4e74668b0f991896e25f262ed3cdfc0dbcd02009fad",
+    },
+    "text box": {
+        ".prose.md": "e72637cda54360f9c0e83cb660a0ac0751017275743a63783e875d51ba682e60",
+        ".meta.json": "d2b53f40d8c268ea35d30fa6bf70dfb21e977d9fd5015873dce3d77534f0bd11",
+    },
+    "group": {
+        ".prose.md": "61b639c8e8ad443e9c9932f94090c8f589153335851a832353ac8bd5cdbf3034",
+        ".meta.json": "d3c41393bc442c0041f6511cafb5197f73df39160a94de429ab665170df5d499",
+    },
+    "rect": {
+        ".prose.md": "11fc3271b018a07f5268e77f1286135bef8bd6486dfcfbb9f294c39d9524fedb",
+        ".meta.json": "05c722e208bcdaa8e532906d5c60b793cc9477ca326bd57db8a672d25c9b559a",
+    },
+    "oval": {
+        ".prose.md": "7e3d2153c525a866ac2fb9d72b9e860801d4463cd4cd140c9067dd9ae73b8452",
+        ".meta.json": "adeb64e1e0e4cab0633a297b740f7bf6abf5add42e1afad098ad45c2e278fd6f",
+    },
+    "image fill": {
+        ".prose.md": "9528a00d692de8a16298cae1c0e6fd8feef6acf7abec009f8bcef970a3f24a03",
+        ".meta.json": "3149ec3ffd09811487dd6b21a16d7426967c774d1cd1fbc871f85335eab2bd8a",
+    },
+    "fill and imagedata": {
+        ".prose.md": "6c6d7b0264f09c2c47ec561c7120f5dd636c43906fe30e6af8126f06f1fb62e1",
+        ".meta.json": "7c997365da31ab9ccf0e43c5002b2f9a8ea99e46f1a8168c3d4afb1572870d50",
+    },
+    "two imagedata": {
+        ".prose.md": "296eae1686762c5ae795b68929f13c57cfe061508817466a7b8493c83cb3a87c",
+        ".meta.json": "e1c7900eec83ac148e4d4bb529bfa504b68ab66a92c6843f64dd964382575400",
+    },
+    "no reference": {
+        ".prose.md": "1c563fe7d0ac91e0fe20f859cbcbd03f3654de97b83ebca07c3aaa8def528007",
+        ".meta.json": "64690adb1c18aec4d16f7d7f1ca160ee5ffd238975134cc56dd318c2cba78876",
+    },
+    "mixed with wordart": {
+        ".prose.md": "64e56c2010ac167fe709c061632546deae51b956460e23662cd89ea42d61859d",
+        ".meta.json": "37d3c81ba9216d9db73c54b7ba31b6ae3e399967d32cd6340274d18146bd19a2",
+    },
+    "mixed with a rect": {
+        ".prose.md": "64e56c2010ac167fe709c061632546deae51b956460e23662cd89ea42d61859d",
+        ".meta.json": "a5d029d71cd226271a25617f2a46a03734ad7a8e1b42fa29e5052a5394f1dfe5",
+    },
+    "mixed with a text box": {
+        ".prose.md": "a396fe634377f93c8c4a4a7009bb6606332d6a4ab084c9c25ce226ca6a838e5e",
+        ".meta.json": "95d925abd2f9f359e333e5acac5d7d960c265ebf611639e4c014d0eb66152e81",
+    },
+    "textbox child": {
+        ".prose.md": "31671b7245f5334d563dcb723ac55947f631dca0a09a7b2f8990bd7cb80f0f05",
+        ".meta.json": "95d925abd2f9f359e333e5acac5d7d960c265ebf611639e4c014d0eb66152e81",
+    },
+    "ole preview": {
+        ".prose.md": "64d982f99f29de44b1c4acadb8b08e3de262ba5075baa232d80540fbd2c3e3cc",
+        ".meta.json": "854dd401d26ccc3a976cc9cbd1c668a1d07a706b7133f46fb1605a0037f8ad8d",
+    },
+    "text in a picture run": {
+        ".prose.md": "286108c755c5c12dd547be415d48c8b38585771e8ebf1661a4bdd2b0bd84b84f",
+        ".meta.json": "6d82c8a204297ceed0f4828cef35fe493b4c51c924e8dd86db70b3b0a2085af4",
+    },
+}
+# SHA-256 of the images metadata (as sorted JSON) of test_image_metadata_is_unchanged at 7dbc9d4.
+PINNED_VML_IMAGES = "52e1781ce512d343b494ef52d377c56d18908b71ec08d1f4f2be134337fb8aba"
 
 
 if __name__ == "__main__":

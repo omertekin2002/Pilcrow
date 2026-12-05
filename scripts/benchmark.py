@@ -1,5 +1,6 @@
-"""Time extraction of a generated large document and of one very long paragraph, and the review
-of 20 scattered one-word edits to the large document.
+"""Time extraction of a generated large document and of one very long paragraph, the review
+of 20 scattered one-word edits to the large document, and the whole review of a document
+of as many pages against a copy with its pages in reverse order.
 
 Usage (Pilcrow must be importable by this Python, e.g. after ``pip install .``)::
 
@@ -20,7 +21,7 @@ from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from pilcrow.extract import extract
-from pilcrow.review import prose_diff
+from pilcrow.review import MOVED, build, prose_diff
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -134,6 +135,30 @@ def timed_review(pages: int) -> None:
               f"({removed} removed, {added} added, {marked} marked lines){omitted}")
 
 
+def unique_page(number: int) -> str:
+    """Thirteen two-sentence paragraphs whose sentences occur nowhere else in the document."""
+    return "".join(paragraph(run(f"Page {number} paragraph {k} says something. It has a second sentence {number}-{k}."))
+                   for k in range(PARAGRAPHS_PER_PAGE))
+
+
+def timed_reversal(pages: int) -> None:
+    """The whole review (prose diff and every section) of a document of unique paragraphs against a
+    copy with its pages in reverse order, so every page but one is a moved block."""
+    with tempfile.TemporaryDirectory() as temporary:
+        before, after = Path(temporary, "old.docx"), Path(temporary, "new.docx")
+        write_docx(before, "".join(unique_page(number) for number in range(pages)))
+        write_docx(after, "".join(unique_page(number) for number in reversed(range(pages))))
+        old, new = extract(before), extract(after)
+    for marks in (False, True):
+        started = time.perf_counter()
+        report = build(old, new, marks)
+        elapsed = time.perf_counter() - started
+        moved = next((s.size for s in report.sections if s.title == MOVED), 0)
+        label = "review --word-diff" if marks else "review"
+        print(f"{label} of a {pages}-page document with its pages reversed: {elapsed:.2f} s "
+              f"({moved} moved blocks)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pages", type=int, default=500, help="pages in the large document (default 500)")
@@ -154,6 +179,7 @@ def main() -> None:
         timed(f"{args.pages}-page document ({args.pages * PARAGRAPHS_PER_PAGE} body blocks)", large)
         timed(f"one paragraph of about {args.sentences} sentences ({len(text)} characters)", long)
     timed_review(args.pages)
+    timed_reversal(args.pages)
 
 
 if __name__ == "__main__":
