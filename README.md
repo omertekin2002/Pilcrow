@@ -438,8 +438,16 @@ replaced, are not reported as the pull request's own. When `base` is an ancestor
 of `HEAD`, as for the merge commit or an ordinary push, the merge base is `base`
 itself; otherwise the line under the summary's title names the merge base. Only
 DOCX files within `root` are listed, with the same lock-file and excluded-folder
-rules as `pilcrow check --all`. A renamed document is listed as removed and
-added, and an added or removed one has no report.
+rules as `pilcrow check --all`. A removed and an added document are paired as
+`pilcrow review --rev … --all` pairs them (see **Renamed documents** under
+[Review a whole branch](#review-a-whole-branch)) and shown as one entry at the
+new path: the same file as
+`` `b.docx` — renamed from `a.docx` (identical file) `` with no report, and a
+likely rename with the evidence, as
+`` `a v2.docx` — removed and added; compared as a likely rename of `a.docx` (41 of 43 distinct body lines shared): Prose changed ``
+in `outline`, or as the review of the two under that heading in `full`. A
+document that cannot be read for pairing stays added or removed, with a warning
+annotation. Any other added or removed document has no report.
 
 The summary step is read-only and never fails the job (only a `summary` value
 other than `none`, `outline` or `full`, or a `word-diff` value other than `true`
