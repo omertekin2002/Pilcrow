@@ -1,6 +1,7 @@
 """Sentence lines in exported prose for Chinese and Japanese, ellipses and French quotes (issue #122),
 and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128),
-and whole-word --word-diff marks for words with vowel signs (issue #130).
+and whole-word --word-diff marks for words with vowel signs (issue #130),
+and footnote and endnote references after a sentence's full stop (issue #147).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -23,9 +24,12 @@ try:
         level,
         list_item,
         make_docx,
+        note_ref,
+        noted_docx,
         num,
         numbering,
         paragraph,
+        run,
     )
     from .test_tables import cell, prose_of, row, table
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
@@ -36,14 +40,23 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         level,
         list_item,
         make_docx,
+        note_ref,
+        noted_docx,
         num,
         numbering,
         paragraph,
+        run,
     )
     from test_tables import cell, prose_of, row, table  # type: ignore[no-redef]
 
 OLD_JAPANESE = "日本語の最初の文です。真ん中の文は短いです。最後の文もあります。"
 NEW_JAPANESE = "日本語の最初の文です。真ん中の文は長いです。最後の文もあります。"
+# Issue #147: note references after the full stop, as most academic and legal writing places them.
+FOOTNOTED = ("Smith argued that markets clear.", " Jones disagreed.", " The debate continued for a decade.",
+             ' "Nothing was settled."', " Later work (Lee 2001) reopened it.", " We follow Lee.")
+FOOTNOTED_LINES = ("Smith argued that markets clear.[^{kind}]\nJones disagreed.[^{kind}]\n"
+                   "The debate continued for a decade.[^{kind}]\n\"Nothing was settled.\"[^{kind}]\n"
+                   "Later work (Lee 2001) reopened it.[^{kind}]\nWe follow Lee.\n")
 OLD_HINDI = "यह पहला वाक्य है। बीच का वाक्य छोटा है। यह अंतिम वाक्य है।"
 NEW_HINDI = "यह पहला वाक्य है। बीच का वाक्य लंबा है। यह अंतिम वाक्य है।"
 
@@ -53,7 +66,9 @@ def changed_lines(diff: str) -> list[str]:
     return [line for line in diff.splitlines() if line[:1] in "-+" and not line.startswith(("---", "+++"))]
 
 
-class ReviewTests(unittest.TestCase):
+class CommandTests(unittest.TestCase):
+    """Runs pilcrow and git in a temporary directory."""
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-sentences-")
         self.addCleanup(self.temp.cleanup)
@@ -69,6 +84,8 @@ class ReviewTests(unittest.TestCase):
     def pilcrow(self, *args: str, code: int = 0) -> str:
         return self.run_tool(sys.executable, "-m", "pilcrow", *args, code=code)
 
+
+class ReviewTests(CommandTests):
     def test_one_character_edit_is_one_changed_sentence(self) -> None:
         make_docx(self.root / "old.docx", paragraph(OLD_JAPANESE))
         make_docx(self.root / "new.docx", paragraph(NEW_JAPANESE))
@@ -127,6 +144,42 @@ class ReviewTests(unittest.TestCase):
                          "यह पहला वाक्य है।\nबीच का वाक्य छोटा है।\nयह अंतिम वाक्य है।\n")
         diff = self.run_tool("git", "diff", "--no-index", "--no-color", "--", str(old), str(new), code=1)
         self.assertEqual(changed_lines(diff), ["-बीच का वाक्य छोटा है।", "+बीच का वाक्य लंबा है।"])
+
+
+class NoteReferenceTests(CommandTests):
+    """Issue #147: a paragraph with a note reference after each full stop has one line per sentence."""
+
+    def footnoted(self, name: str, kind: str, middle: str = "Jones disagreed.") -> None:
+        texts = [text.replace("Jones disagreed.", middle) for text in FOOTNOTED]
+        runs = "".join(run(text) + (note_ref(str(n + 1), kind) if n < 5 else "") for n, text in enumerate(texts))
+        notes = [(str(n), f"Source {n}.") for n in range(1, 6)]
+        if kind == "footnote":
+            noted_docx(self.root / name, f"<w:p>{runs}</w:p>", notes)
+        else:
+            noted_docx(self.root / name, f"<w:p>{runs}</w:p>", [], notes)
+
+    def test_each_footnoted_sentence_is_a_line(self) -> None:
+        for kind in ("footnote", "endnote"):
+            with self.subTest(kind=kind):
+                self.footnoted(f"{kind}.docx", kind)
+                prose = self.pilcrow("textconv", f"{kind}.docx")
+                label = kind.capitalize()
+                notes = "".join(f"[{label}]\n\nSource {n}.\n\n[/{label}]\n\n" for n in range(1, 6))
+                self.assertEqual(prose, FOOTNOTED_LINES.format(kind=kind) + "\n" + notes.rstrip("\n") + "\n")
+
+    def test_a_one_word_edit_is_one_changed_sentence(self) -> None:
+        for kind in ("footnote", "endnote"):
+            with self.subTest(kind=kind):
+                self.footnoted(f"old-{kind}.docx", kind)
+                self.footnoted(f"new-{kind}.docx", kind, "Jones strongly disagreed.")
+                report = self.pilcrow("review", "--word-diff", f"old-{kind}.docx", f"new-{kind}.docx", code=1)
+                prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+                changed = [line for line in prose.splitlines()[3:] if line[:1] in "-+~"]
+                self.assertEqual(changed, [f"~ Jones {{+strongly +}}disagreed.[^{kind}]"])
+                report = self.pilcrow("review", f"old-{kind}.docx", f"new-{kind}.docx", code=1)
+                prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+                self.assertEqual(changed_lines(prose), [f"-Jones disagreed.[^{kind}]",
+                                                        f"+Jones strongly disagreed.[^{kind}]"])
 
 
 class TableTests(unittest.TestCase):

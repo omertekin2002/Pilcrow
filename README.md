@@ -1231,6 +1231,15 @@ Image metadata is unchanged, and documents without VML pictures, or with only
 VML WordArt, text boxes, groups, other VML shapes, or OLE object previews, are
 unaffected.
 
+Upgrading from a version that kept a paragraph on one line when a footnote or
+endnote reference followed its full stops (`markets clear.[^footnote] Jones
+disagreed.[^footnote]`): documents with such a reference report stale companions
+once, because each footnoted sentence now gets its own line, so a one-word edit
+shows one changed sentence (see
+[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
+Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
+and documents without a reference right after a full stop are unaffected.
+
 Run the generated-fixture suite:
 
 ```sh

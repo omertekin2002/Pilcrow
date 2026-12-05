@@ -26,6 +26,8 @@ NEW_IN_122 = frozenset("。！？．…»›")
 # Issue #128: Indic dandas, the Arabic question mark, the Urdu full stop, and the Armenian, Ethiopic,
 # Myanmar and Khmer terminators. They end a sentence only where whitespace follows, like ".".
 NEW_IN_128 = frozenset("\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4")
+# Issue #147: the footnote and endnote references extract.py writes. After a full stop, they stay with its sentence.
+NOTE_MARKS = ("[^footnote]", "[^endnote]")
 
 
 def legacy_sentences(text: str) -> list[str]:
@@ -67,8 +69,13 @@ def roman(number: int) -> str:
 ROMAN_LABELS = frozenset(roman(n) for n in range(1, 400)) | frozenset(roman(n).lower() for n in range(1, 400))
 
 
-def is_paragraph_number(prefix: str) -> bool:
-    """Whether ``prefix``, a line's text up to a boundary's whitespace, is only a typed paragraph number."""
+def is_paragraph_number(prefix: str, *, issue_147: bool = False) -> bool:
+    """Whether ``prefix``, a line's text up to a boundary's whitespace, is only a typed paragraph number.
+
+    With ``issue_147``, note references after its full stop belong to it ("1.[^footnote]").
+    """
+    while issue_147 and prefix.endswith(NOTE_MARKS):
+        prefix = prefix[:prefix.rindex("[^")]
     if prefix[:1] in {"(", "["}:
         prefix = prefix[1:]
     if not prefix.endswith("."):
@@ -104,11 +111,23 @@ def skip_space(line: str, index: int) -> int:
     return index
 
 
-def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS) -> list[tuple[int, int, bool]]:
+# Issue #147: a note reference right after a terminator or closer, the only place its rule applies.
+REFERENCE_AFTER_STOP = re.compile(rf"[{re.escape(LATIN_STOPS + LATIN_CLOSERS + FULL_WIDTH_CLOSERS)}。！？．]\[\^")
+
+
+def note_mark_at(line: str, index: int) -> int:
+    """The length of the note reference starting at ``line[index]``, or 0."""
+    return next((len(mark) for mark in NOTE_MARKS if line.startswith(mark, index)), 0)
+
+
+def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS,
+                     issue_147: bool = True) -> list[tuple[int, int, bool]]:
     """Issue #122's boundaries as (start, end, latin), found one character at a time.
 
     A run of terminators with any Chinese or Japanese one in it follows their rule as a whole.
     ``latin_stops`` end a sentence only where whitespace follows; issue #128 added to them.
+    With ``issue_147``, note references after a run count as closers; right after a Chinese or
+    Japanese run, with no closer among them, they end the sentence even without whitespace.
     """
     def any_stop(index: int) -> bool:
         return line[index] in latin_stops or full_width_stop(line, index)
@@ -127,6 +146,9 @@ def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS) -> list[tuple[in
                 if after < len(line) and line[after] in LATIN_CLOSERS:
                     after += 1
                     continue
+                if issue_147 and note_mark_at(line, after):
+                    after += note_mark_at(line, after)
+                    continue
                 spaced = skip_space(line, after)
                 if spaced > after and closing_guillemet(line, spaced):
                     after = spaced + 1
@@ -135,11 +157,18 @@ def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS) -> list[tuple[in
             end = skip_space(line, after)
             if end > after:
                 found.append((index, end, True))
-        elif after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
-            while after < len(line) and line[after] in FULL_WIDTH_CLOSERS:
-                after += 1
+        elif after < len(line) and (line[after] in FULL_WIDTH_CLOSERS or (issue_147 and note_mark_at(line, after))):
+            closed = False
+            while after < len(line):
+                if line[after] in FULL_WIDTH_CLOSERS:
+                    closed = True
+                    after += 1
+                elif issue_147 and note_mark_at(line, after):
+                    after += note_mark_at(line, after)
+                else:
+                    break
             end = skip_space(line, after)
-            if end > after:
+            if end > after or not closed:
                 found.append((index, end, False))
         else:
             end = skip_space(line, after)
@@ -149,27 +178,28 @@ def naive_boundaries(line: str, latin_stops: str = LATIN_STOPS) -> list[tuple[in
 
 
 def reference_sentences(text: str, *, paragraph_numbers: bool = True, issue_122: bool = True,
-                        issue_128: bool = True) -> list[str]:
+                        issue_128: bool = True, issue_147: bool = True) -> list[str]:
     """``legacy_sentences`` plus the rules of issues #54, #107, #122 and #128, written naively as an oracle.
 
     Each rule is a regex over the whole line before or after the boundary, or a scan one
     character at a time, not the regex ``sentences`` uses, so the two implementations stay
     independent. Without ``paragraph_numbers`` it is the algorithm before issue #107; without
     ``issue_122`` it splits only where ``LEGACY_BOUNDARY`` does, as before issue #122; without
-    ``issue_128`` the terminators in ``NEW_IN_128`` do not end a sentence, as before issue #128.
+    ``issue_128`` the terminators in ``NEW_IN_128`` do not end a sentence, as before issue #128;
+    without ``issue_147`` a note reference after a terminator keeps the sentence going, as before issue #147.
     """
     result = []
     for line in text.split("\n"):
         line = normalize(line)
         start = 0
-        boundaries = (naive_boundaries(line, LATIN_STOPS if issue_128 else LATIN_STOPS_122) if issue_122
+        boundaries = (naive_boundaries(line, LATIN_STOPS if issue_128 else LATIN_STOPS_122, issue_147) if issue_122
                       else [(match.start(), match.end(), True) for match in LEGACY_BOUNDARY.finditer(line)])
         for begin, end, latin in boundaries:
             prefix = line[:begin + 1]
             suffix = line[end:]
             token = re.search(r"([\w.]+)\.$", prefix)
             # Issue #107: a typed paragraph number at the start of the line keeps its text.
-            if paragraph_numbers and is_paragraph_number(line[:end].rstrip()):
+            if paragraph_numbers and is_paragraph_number(line[:end].rstrip(), issue_147=issue_147):
                 continue
             # Rule 1: the next word starts lowercase. Issue #122: not after a full-width terminator.
             if latin and re.match(r"\S", suffix) and suffix[0].islower():
@@ -282,6 +312,32 @@ CHANGED_BY_128 = {
     "(देखें।) आगे।": ["(देखें।)", "आगे।"],
 }
 
+# Issue #147: a footnote or endnote reference after a sentence's full stop stays with that sentence,
+# which then ends. Each of these was split differently before (see test_changed_by_147_was_split_differently_before).
+CHANGED_BY_147 = {
+    "demand.[^endnote] Next one.": ["demand.[^endnote]", "Next one."],
+    'He said "stop."[^footnote] Then left.': ['He said "stop."[^footnote]', "Then left."],
+    'He said "stop.[^footnote]" Then left.': ['He said "stop.[^footnote]"', "Then left."],
+    "A claim.[^footnote][^footnote] Two refs.": ["A claim.[^footnote][^footnote]", "Two refs."],
+    "A claim.[^footnote]”[^endnote]) Two refs.": ["A claim.[^footnote]”[^endnote])", "Two refs."],
+    "Is it?[^footnote] Yes.": ["Is it?[^footnote]", "Yes."],
+    "It ends…[^endnote] Next.": ["It ends…[^endnote]", "Next."],
+    "Il a dit « Oui. »[^footnote] Puis rien.": ["Il a dit « Oui. »[^footnote]", "Puis rien."],
+    "Il a dit « Oui.[^footnote] » Puis rien.": ["Il a dit « Oui.[^footnote] »", "Puis rien."],
+    "यह है।[^footnote] अगला।": ["यह है।[^footnote]", "अगला।"],
+    "本当。[^footnote]次に。": ["本当。[^footnote]", "次に。"],
+    "本当。[^footnote] 次に。": ["本当。[^footnote]", "次に。"],
+    "本当。[^footnote][^endnote]次に。": ["本当。[^footnote][^endnote]", "次に。"],
+    "「本当？」[^footnote] 次。": ["「本当？」[^footnote]", "次。"],
+    "「本当？[^footnote]」 次。": ["「本当？[^footnote]」", "次。"],
+    ("Smith argued that markets clear.[^footnote] Jones disagreed.[^footnote] The debate continued "
+     'for a decade.[^footnote] "Nothing was settled."[^footnote] Later work (Lee 2001) reopened '
+     "it.[^footnote] We follow Lee."): [
+        "Smith argued that markets clear.[^footnote]", "Jones disagreed.[^footnote]",
+        "The debate continued for a decade.[^footnote]", '"Nothing was settled."[^footnote]',
+        "Later work (Lee 2001) reopened it.[^footnote]", "We follow Lee."],
+}
+
 # Exact output, including the splits issue #54 keeps.
 EXPECTED = {
     "Acme Inc. She left.": ["Acme Inc.", "She left."],
@@ -344,6 +400,28 @@ EXPECTED = {
     "I. Scope": ["I. Scope"],
     **CHANGED_BY_122,
     **CHANGED_BY_128,
+    **CHANGED_BY_147,
+    # Issue #147: the rules that keep a sentence going still look at the full stop itself, so these
+    # stay one line as they do without the reference: an abbreviation ("no.", "et al."), an initial,
+    # a number abbreviation before a digit, a lowercase next word, and a typed paragraph number.
+    'He said "no."[^footnote] Then left.': ['He said "no."[^footnote] Then left.'],
+    "Smith et al.[^footnote] The rest.": ["Smith et al.[^footnote] The rest."],
+    "J.[^footnote] R. Tolkien wrote it.": ["J.[^footnote] R. Tolkien wrote it."],
+    "See Art.[^footnote] 5 here.": ["See Art.[^footnote] 5 here."],
+    "See Art.[^footnote] [LISTNUM] here.": ["See Art.[^footnote] [LISTNUM] here."],
+    "Claim.[^footnote] lowercase goes on.": ["Claim.[^footnote] lowercase goes on."],
+    "1.[^footnote] Scope of work. Next.": ["1.[^footnote] Scope of work.", "Next."],
+    "IV.[^endnote] Results": ["IV.[^endnote] Results"],
+    # Issue #147: unchanged, though they hold a reference. A reference before the stop or mid-sentence,
+    # a reference after a closer with no whitespace after it, and no whitespace after a Latin stop.
+    "demand[^footnote] and more. Next.": ["demand[^footnote] and more.", "Next."],
+    "clear[^footnote]. Next": ["clear[^footnote].", "Next"],
+    "「本当？」[^footnote]と言った。": ["「本当？」[^footnote]と言った。"],
+    "本当。[^footnote]」と言った。": ["本当。[^footnote]」と言った。"],
+    "End.[^footnote]Next.": ["End.[^footnote]Next."],
+    "Done.[^footnote]": ["Done.[^footnote]"],
+    "本当。 [^footnote]次。": ["本当。", "[^footnote]次。"],
+    "[^footnote] Starts a line. Next.": ["[^footnote] Starts a line.", "Next."],
     # Issue #128: unchanged, though they hold its characters. No whitespace after the terminator,
     # or the next word starts lowercase (Armenian has case), so the sentence goes on.
     "है।यह": ["है।यह"],
@@ -457,10 +535,20 @@ FRAGMENTS_128 = [*FRAGMENTS_122, "हिंदी", "বাংলা", "عربي
                  "डॉ", "१२"]
 PUNCTUATION_128 = [*PUNCTUATION_122, "।", "॥", "؟", "۔", "։", "።", "፧", "။", "។", "।।", "?।", "؟!",
                    "؟.", ".।", "।”", "।)", "।。", "。।", "။”", "…።", "। »"]
+# Issue #147: footnote and endnote references, alone and after terminators and closers in any order.
+FRAGMENTS_147 = [*FRAGMENTS_128, "[^footnote]", "[^endnote]", "x[^footnote]", "[^endnote]y"]
+PUNCTUATION_147 = [*PUNCTUATION_128, "[^footnote]", "[^endnote]", ".[^footnote]", ".[^endnote]",
+                   ".[^footnote][^endnote]", '."[^footnote]', '.[^footnote]"', ".”[^footnote])",
+                   "?[^endnote]", "!”[^footnote]", "…[^footnote]", ". »[^footnote]", ".[^footnote] »",
+                   "[^footnote].", "。[^footnote]", "。[^footnote][^endnote]", "。」[^footnote]",
+                   "。[^footnote]」", "？）[^endnote]」", "．[^footnote]", "।[^footnote]", "।”[^endnote]",
+                   "?。[^footnote]", ".[^footnote]."]
 
 
-def random_text(rng: random.Random, *, issue_122: bool = False, issue_128: bool = False) -> str:
-    fragments, punctuation, whitespace = ((FRAGMENTS_128, PUNCTUATION_128, WHITESPACE_122) if issue_128
+def random_text(rng: random.Random, *, issue_122: bool = False, issue_128: bool = False,
+                issue_147: bool = False) -> str:
+    fragments, punctuation, whitespace = ((FRAGMENTS_147, PUNCTUATION_147, WHITESPACE_122) if issue_147
+                                          else (FRAGMENTS_128, PUNCTUATION_128, WHITESPACE_122) if issue_128
                                           else (FRAGMENTS_122, PUNCTUATION_122, WHITESPACE_122) if issue_122
                                           else (FRAGMENTS, PUNCTUATION, WHITESPACE))
     pieces = []
@@ -494,7 +582,7 @@ class SentenceTests(unittest.TestCase):
         rng = random.Random(20261202)
         texts = [*CORPUS, *(random_text(rng) for _ in range(5000))]
         unaffected = [text for text in texts
-                      if not any(is_paragraph_number(first) for first in
+                      if not any(is_paragraph_number(first, issue_147=True) for first in
                                  (normalize(line).split(" ")[0] for line in text.split("\n")))]
         self.assertGreater(len(unaffected), 4000)
         for text in unaffected:
@@ -545,7 +633,8 @@ class SentenceTests(unittest.TestCase):
         removed = dict.fromkeys(map(ord, NEW_IN_122))
         texts = [*CORPUS, *(random_text(rng) for _ in range(2000)),
                  *(random_text(rng, issue_122=True).translate(removed) for _ in range(5000))]
-        unaffected = [text for text in texts if not (NEW_IN_122 | NEW_IN_128).intersection(text)]
+        unaffected = [text for text in texts if not (NEW_IN_122 | NEW_IN_128).intersection(text)
+                      and not REFERENCE_AFTER_STOP.search(text)]
         self.assertGreater(len(unaffected), 7000)
         for text in unaffected:
             with self.subTest(text=text):
@@ -576,6 +665,33 @@ class SentenceTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(sentences(text), reference_sentences(text, issue_128=False))
 
+    def test_matches_reference_on_seeded_random_text_with_147_references(self) -> None:
+        rng = random.Random(20261207)
+        for case in range(5000):
+            text = random_text(rng, issue_147=True)
+            with self.subTest(case=case, text=text):
+                self.assertEqual(sentences(text), reference_sentences(text))
+
+    def test_changed_by_147_was_split_differently_before(self) -> None:
+        for text, expected in CHANGED_BY_147.items():
+            with self.subTest(text=text):
+                self.assertNotEqual(reference_sentences(text, issue_147=False), expected)
+
+    def test_text_without_a_reference_after_a_stop_is_unchanged_by_147(self) -> None:
+        # Companions of documents without a note reference right after a terminator or closer stay byte-identical.
+        rng = random.Random(20261208)
+        # The extended alphabet, with a space put before each reference that follows a terminator or
+        # closer, still has references mid-sentence, after whitespace and before a full stop.
+        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(5000)),
+                 *(REFERENCE_AFTER_STOP.sub(lambda match: match[0][0] + " [^", random_text(rng, issue_147=True))
+                   for _ in range(5000))]
+        unaffected = [text for text in texts if not REFERENCE_AFTER_STOP.search(text)]
+        self.assertGreater(len(unaffected), 5000)
+        self.assertGreater(sum("[^" in text for text in unaffected), 4000)
+        for text in unaffected:
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), reference_sentences(text, issue_147=False))
+
     def test_matches_reference_on_abbreviation_list(self) -> None:
         for abbreviation in sorted(ABBREVIATIONS):
             for variant in (abbreviation, abbreviation.upper(), abbreviation.capitalize()):
@@ -591,6 +707,12 @@ class SentenceTests(unittest.TestCase):
                     self.assertEqual(sentences(text), [f"See {variant}. 12 here.", f"Then {variant}.",
                                                        "Next.", f"Or {variant}.", "(3) too."])
                     self.assertEqual(sentences(text), reference_sentences(text))
+                    # Issue #147: a note reference after the full stop changes none of this.
+                    noted = text.replace(". ", ".[^footnote] ")
+                    self.assertEqual(sentences(noted), [f"See {variant}.[^footnote] 12 here.[^footnote]",
+                                                        f"Then {variant}.[^footnote]", "Next.[^footnote]",
+                                                        f"Or {variant}.[^footnote]", "(3) too."])
+                    self.assertEqual(sentences(noted), reference_sentences(noted))
 
     def test_long_paragraph_splits_in_linear_time(self) -> None:
         # The quadratic algorithm needs well over ten minutes for this line; the
@@ -615,7 +737,10 @@ class SentenceTests(unittest.TestCase):
         text = "".join(f"这是第{n}句话，引用「好。」结束。" for n in range(count))
         runs = ["。" * 200_000 + "」x", "." * 200_000 + "x", "！" * 200_000 + "）x", "…" * 200_000 + "»x",
                 # Issue #128: a long run of dandas, and of mixed Arabic and Latin terminators.
-                "।" * 200_000 + "x", "؟." * 100_000 + "x", "।" * 200_000 + "”x"]
+                "।" * 200_000 + "x", "؟." * 100_000 + "x", "।" * 200_000 + "”x",
+                # Issue #147: long runs of note references after a terminator, with no split at their end.
+                "。" + "[^footnote]" * 50_000 + "」x", "." + "[^endnote]" * 50_000 + "x",
+                "。」" + "[^footnote]" * 50_000 + "x", ".[^footnote]" * 50_000 + "x"]
         started = time.perf_counter()
         result = sentences(text)
         for run in runs:
