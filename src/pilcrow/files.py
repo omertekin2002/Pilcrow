@@ -335,6 +335,77 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
 
 
+def staged(root: Path, links: list[str] | None = None) -> list[tuple[str, str]]:
+    """(path relative to ``root``, staged object ID) of each eligible DOCX staged within ``root``, by path.
+
+    A DOCX is staged when the index adds or modifies it relative to ``HEAD``, or
+    to nothing in a repository with no commits yet. There is no rename
+    detection, so a renamed document is listed under its new path, and a
+    deletion is not listed. Intent-to-add entries (``git add -N``) hold no
+    content yet and are not listed. A path staged as a symlink is never a
+    document: it is left out and appended, sorted, to ``links`` if given.
+    Read-only plumbing only: the index and work tree are never read or
+    refreshed. Raises ValueError outside a Git work tree or if Git is missing.
+    """
+    probe = git(root, "rev-parse", "--is-inside-work-tree")
+    if probe is None:
+        raise ValueError("Git is not installed or not on PATH")
+    if probe.returncode or probe.stdout.strip() != b"true":
+        raise ValueError(f"--staged reads the Git index, but {root} is not inside a Git work tree")
+    # Without a commit, `diff --cached` compares the index with HEAD, or with nothing on an unborn branch.
+    # --relative limits the listing to the root and prints paths relative to it, as in changed().
+    output = git_output(root, "--no-optional-locks", "diff", "--cached", "--no-ext-diff", "--raw", "--no-abbrev",
+                        "--no-renames", "--ita-invisible-in-index", "--relative", "-z", "--", ".")
+    fields = [os.fsdecode(f) for f in (output or b"").split(b"\0") if f]
+    found: list[tuple[str, str]] = []
+    skipped: list[str] = []
+    # Each record is ":OLDMODE NEWMODE OLDID NEWID STATUS" and then the path.
+    for record, path in zip(fields[::2], fields[1::2], strict=True):
+        _, new_mode, _, new_id, status = record.removeprefix(":").split(" ")
+        if status[:1] not in ("A", "M", "T") or not eligible(Path(path)):
+            continue  # deleted (D), unmerged (U), or not a document
+        if new_mode == LINK:
+            skipped.append(path)
+        elif new_mode in REGULAR:
+            found.append((path, new_id))
+    if links is not None:
+        links.extend(sorted(skipped))
+    return sorted(found)
+
+
+def index_files(root: Path, folder: str) -> dict[str, str]:
+    """The object ID of each regular file the index holds under ``folder``, by its path relative to ``root``.
+
+    Only fully merged entries (stage 0) count. Read-only: ``--no-optional-locks``
+    so the index is never refreshed or rewritten, and a literal pathspec.
+    """
+    listing = git_output(root, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--stage", "-z",
+                         "--", folder)
+    found: dict[str, str] = {}
+    # Each record is "MODE OBJECT STAGE\tPATH", the path relative to the directory Git ran in.
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record:
+            continue
+        mode, oid, stage = info.decode("ascii").split(" ")
+        if stage == "0" and mode in REGULAR:
+            found[os.fsdecode(listed)] = oid
+    return found
+
+
+def holds(root: Path, oid: str | None, content: bytes) -> bool:
+    """Whether the blob ``oid`` in the repository holding ``root`` is exactly ``content``; None never is.
+
+    The size is compared first, so a blob of another size is never read.
+    """
+    if oid is None:
+        return False
+    size = int(git_output(root, "cat-file", "-s", oid) or b"-1")
+    if size != len(content):
+        return False
+    return (git_output(root, "cat-file", "blob", oid) or b"") == content
+
+
 def same_content(root: Path, path: str, oid: str) -> bool:
     """Whether the work-tree file at ``path``, relative to ``root``, hashes to ``oid`` as Git would store it.
 

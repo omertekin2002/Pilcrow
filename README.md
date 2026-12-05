@@ -223,7 +223,7 @@ save timestamps, and other ignored Word metadata. It does not use a DOCX-byte ha
 | Exit | Meaning |
 | --- | --- |
 | 0 | Successful export, or companions match the supported normalized view |
-| 1 | Missing/stale companions in `check`, or orphan companions in either command |
+| 1 | Missing/stale companions in `check`, orphan companions in either command, or companions not yet staged in `export --staged` |
 | 2 | Invalid selection, unreadable/malformed input, unsafe path, or write failure |
 
 Errors identify the file; remaining selected documents are processed after a
@@ -246,7 +246,8 @@ Pilcrow ships a [pre-commit](https://pre-commit.com) hook and a GitHub Action, s
 document repository can refuse stale companions locally and in CI. Both only run
 `pilcrow check --all`: they never export, stage, or rewrite files. When either
 fails, run `pilcrow export` yourself and commit the DOCX and its companions
-together.
+together. A second, opt-in hook writes the companions for you at commit time; see
+[Refresh on commit](#refresh-on-commit-opt-in).
 
 Pin both to a Pilcrow release tag (see the repository's Releases). The hook and
 action first shipped in v0.1.3. The snippets in this README name the latest
@@ -294,6 +295,54 @@ jobs:
 The action installs Pilcrow from the tagged source into a private virtual
 environment and fails with Pilcrow's exit code: 1 for missing, stale or orphan
 companions, 2 for errors.
+
+### Refresh on commit (opt-in)
+
+The `pilcrow-export` hook exports for you when you commit, so you don't have to
+remember `pilcrow export`. Add it next to, or instead of, `pilcrow-check`:
+
+```yaml
+repos:
+  - repo: https://github.com/omertekin2002/Pilcrow
+    rev: v0.1.14
+    hooks:
+      - id: pilcrow-export
+```
+
+It runs `pilcrow export --staged --root .` (added after v0.1.14;
+[CHANGELOG.md](CHANGELOG.md) names the release). For each DOCX the commit adds or changes, it reads the **staged**
+version, not your working copy, writes its companions under `.pilcrow/`, and
+stops the commit until the index holds exactly those companions. It never stages
+anything itself. The loop:
+
+1. `git commit`: the hook writes the companions and stops the commit with
+   `STAGE report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json; git add them and commit again`.
+2. Review the companions if you like, then stage them: `git add .pilcrow`.
+3. Commit again. The hook prints `FRESH` and lets the commit through.
+
+Committing again without step 2 is refused again, even though the companions on
+disk are now fresh: what counts is what you commit.
+
+What it does not do:
+
+- It has been tested with `git commit` and pre-commit, **not with GitHub
+  Desktop**.
+- It only looks at DOCX files the commit adds or changes. Companions left behind
+  by a deleted or renamed DOCX are still caught by `pilcrow-check` (which runs
+  `--all`) and by the Action, not by this hook.
+- `pilcrow-check` stays the read-only default, and CI should keep the Action: a
+  commit made without hooks (`git commit --no-verify`, another computer, a web
+  edit) is checked only there.
+- If a companion already has unstaged edits of its own, pre-commit may roll back
+  the hook's rewrite ("Stashed changes conflicted with hook auto-fixes"). The
+  commit is still refused; stage or discard those edits and commit again.
+
+`pilcrow export --staged` works the same without pre-commit. It exits 0 when every
+staged DOCX has its companions staged, 1 when any companion was written or still
+needs staging, and 2 on an error (an unreadable staged DOCX, or no Git
+repository), after processing the other documents. `--root` limits it to staged
+documents under that folder and writes under its `.pilcrow/`. It cannot be
+combined with paths or `--all`.
 
 ### Review report in the job summary (optional)
 
@@ -1069,7 +1118,9 @@ runs `ruff check .` and strict `mypy`, and a packaging check that builds the sdi
 and wheel, runs `twine check`, and runs the installed wheel. An `enforce` job
 builds a fixture document repository with `scripts/make_fixture_repo.py` and checks
 that the action (`uses: ./`) and the pre-commit hook (`pre-commit try-repo`) pass
-with fresh companions and fail after the DOCX changes without re-export. The release workflow
+with fresh companions and fail after the DOCX changes without re-export. It also
+installs the `pilcrow-export` hook from the checkout and checks that real `git
+commit`s of a new DOCX are refused until the companions the hook wrote are staged. The release workflow
 below still runs the suite again before publishing.
 
 Every push to `main` runs `.github/workflows/publish.yml`. Release runs are queued

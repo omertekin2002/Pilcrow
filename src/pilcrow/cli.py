@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__
 from .extract import MAX_PACKAGE_BYTES, DocumentError, extract
 from .files import (
+    OUTPUT,
     TEXTCONV_CONFIG,
     blob_location,
     changed,
@@ -17,7 +18,9 @@ from .files import (
     conflict_stages,
     conflicted,
     git_output,
+    holds,
     in_progress,
+    index_files,
     merge_base,
     no_symlinks,
     orphaned,
@@ -29,6 +32,7 @@ from .files import (
     setup,
     split_range,
     stage_name,
+    staged,
     unmerged_problem,
     write_if_changed,
 )
@@ -56,6 +60,12 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("paths", nargs="*", help="DOCX paths, relative to current directory")
         command.add_argument("--root", type=Path, default=Path.cwd(), help="scope and output root (default: current directory)")
         command.add_argument("--all", action="store_true", help="discover DOCX files recursively within --root")
+        if name == "export":
+            command.add_argument("--staged", action="store_true",
+                                 help="export each DOCX staged (added or modified) within --root from its staged "
+                                      "version, as a pre-commit hook; exit 1 until its companions are staged too. "
+                                      "Never stages anything")
+            command.set_defaults(usage_error=command.error)
     command = commands.add_parser("setup", help="opt in to LF text and conservative merge rules in .gitattributes")
     command.add_argument("--root", type=Path, default=Path.cwd())
     command.add_argument("--textconv", action="store_true",
@@ -410,6 +420,52 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     return status
 
 
+def export_staged(root: Path) -> int:
+    """Refresh the companions of every DOCX staged within ``root`` from its staged version; never touch Git.
+
+    Each DOCX the index adds or modifies relative to ``HEAD`` is read from the
+    index, not the work tree, so its companions match what is being committed.
+    They are written to the work tree as ``export`` writes them, then compared
+    with the companions the index holds. Exit codes: 2 if Git, the index or any
+    document failed, else 1 if any companion was written or is not staged with
+    the expected bytes (``git add`` them and commit again), else 0. Nothing is
+    staged, and the DOCX and everything under ``.git`` are never written.
+    """
+    try:
+        links: list[str] = []
+        listing = staged(root, links)
+        index = index_files(root, OUTPUT) if listing else {}
+    except ValueError as exc:  # Git missing, not a repository, or an unreadable index
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for path in links:
+        skipped(path)
+    if not listing:
+        print("No staged DOCX documents within this scope.")
+        return 0
+    status = 0
+    for path, oid in listing:
+        try:
+            result = extract(read_object(root, oid, MAX_PACKAGE_BYTES, "the index"))
+            unstaged: list[str] = []
+            for companion, content in zip(companions(root, root / path), result.outputs().values(), strict=True):
+                name = companion.relative_to(root).as_posix()
+                written = write_if_changed(companion, content, root)
+                if written or not holds(root, index.get(name), content):
+                    unstaged.append(name)
+            if unstaged:
+                print(f"STAGE {path}: {', '.join(unstaged)}; git add them and commit again")
+                status = max(status, 1)
+            else:
+                print(f"FRESH {path}: no normalized prose/review changes detected (not a complete document comparison)")
+            for warning in result.metadata["warnings"]:
+                print(f"warning: {path}: {warning}", file=sys.stderr)
+        except (OSError, ValueError, DocumentError) as exc:
+            print(f"error: {path}: {exc}", file=sys.stderr)
+            status = 2
+    return status
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # A piped stdout on Windows uses the ANSI code page; escape file names it
     # cannot encode, as stderr already does, instead of failing the document.
@@ -466,6 +522,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not root.is_dir():
         print(f"error: --root is not an existing directory: {root}", file=sys.stderr)
         return 2
+    if args.command == "export" and args.staged:
+        if args.paths or args.all:
+            args.usage_error("--staged selects the staged DOCX files itself; give no PATH or --all")
+        return export_staged(root)
     try:
         if args.command == "setup":
             updated, diff_driver = setup(root, args.textconv)
