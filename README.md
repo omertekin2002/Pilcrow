@@ -53,6 +53,24 @@ Pilcrow uses Python's ZIP reader and `defusedxml` for XML parsing. There is no W
 process, cloud service, AI connection, watcher, or background service. Extraction
 never writes to the DOCX.
 
+### Upgrading Pilcrow
+
+Upgrade with `npx otekin pilcrow --upgrade` (or `uv tool upgrade pilcrow-docx`),
+and move the pre-commit hook's `rev:` and the GitHub Action's `uses:` pin (see
+[Enforce freshness](#enforce-freshness)) to the new release.
+
+After an upgrade, `pilcrow check` may report `STALE/MISSING` for documents nobody
+edited. That is expected: a release can change what Pilcrow writes for some
+documents (a construct it now shows in prose, a key it now records in metadata), so
+their committed companions no longer match. Run `pilcrow export` with your usual scope
+(for example `pilcrow export --all`) and commit the refreshed companions; the DOCX
+files themselves don't change.
+
+[CHANGELOG.md](CHANGELOG.md) says, release by release, what changed and, under
+**Upgrading**, which documents' companions each release changes. If you skip
+several releases, every list between your old version and the new one applies;
+one export covers them all.
+
 ## Quickstart
 
 From a Word file already in Git to a readable review, then to a freshness gate.
@@ -998,247 +1016,8 @@ resolving, reopening, or replying to a comment makes companions stale too; both
 are `null` when the document does not say. Dates, rich formatting, and the
 `commentsIds.xml` and `commentsExtensible.xml` parts are not compared. Formatting-only edits can
 leave both companions unchanged and still matter in Word.
-
-Upgrading from a version that left text box text out: documents with text boxes
-report stale companions once, because their prose now includes that text. Run
-`pilcrow export` and commit the refreshed companions.
-
-Upgrading from a version that did not record list formats: every document reports
-stale companions once, because `.meta.json` now always has `lists` and
-`list_runs` keys (empty for documents without lists). Run `pilcrow export` and
-commit the refreshed companions. A document whose numbering relationship points to
-a missing part is now an error, like a missing styles part.
-
-Upgrading from a version that did not record image hashes: every document reports
-stale companions once, because `.meta.json` now always has an `images` key
-(empty for documents without images). This ships with the list-format change
-above, so one `pilcrow export` and commit covers both.
-
-Upgrading from a version that did not record comment anchors: documents with
-comments report stale companions once, because each comment in `.meta.json` now
-has `anchor` and `anchor_part` keys. Run `pilcrow export` and commit the refreshed
-companions. Documents without comments are unaffected.
-
-Upgrading from a version that did not record comment threads: documents with
-comments report stale companions once, because each comment in `.meta.json` now
-has `resolved` and `reply_to` keys. Run `pilcrow export` and commit the refreshed
-companions. Documents without comments are unaffected. A document whose
-comments-extended relationship points to a missing part is now an error, like a
-missing styles part.
-
-Upgrading from a version that split sentences after forms such as `Art. 5`,
-`Jan. 2020`, `Cf. Smith`, or `Ph.D. in`: documents containing them report stale
-companions once, because those sentences now stay on one line (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Other documents are
-unaffected.
-
-Upgrading from a version that did not record equations and symbols: documents
-containing an equation or a Word symbol report stale companions once, because
-`.meta.json` now has an `objects` key for them. Run `pilcrow export` and commit
-the refreshed companions. Documents without equations or symbols are unaffected.
-
-Upgrading from a version that did not record charts, SmartArt diagrams, embedded
-objects, and imported chunks: documents containing one report stale companions
-once, because `.meta.json` now records them in `objects` (and no longer warns
-that their parts are not compared). Run `pilcrow export` and commit the refreshed
-companions. Documents without them are unaffected.
-
-Upgrading from a version that did not record legacy form field state: documents
-containing a checkbox or dropdown form field report stale companions once,
-because their field entries in `.meta.json` now have a `form` key (and documents
-with any legacy form field no longer warn about its `w:ffData`). Run `pilcrow
-export` and commit the refreshed companions. Documents without legacy form
-fields are unaffected.
-
-Upgrading from a version that did not show legacy form field state in prose:
-documents containing a checkbox or dropdown form field report stale companions
-once, because their prose now shows each checkbox as `☒` or `☐` and each
-dropdown's selected entry where the field sits, and their coverage warnings
-changed. Run `pilcrow export` and commit the refreshed companions. Field
-metadata is unchanged, and documents without a legacy checkbox or dropdown
-(including those with only text form fields) are unaffected.
-
-Upgrading from a version that did not record image alt text and WordArt text:
-documents containing an image with alt text, or legacy VML WordArt, report stale
-companions once, because their image entries in `.meta.json` now have an `alt`
-(or `alt_title`) key, and WordArt is recorded in `objects`. Run `pilcrow export`
-and commit the refreshed companions. Documents without them are unaffected.
-
-Upgrading from a version that showed equations as `[Unsupported oMath]`:
-documents containing an equation report stale companions once, because their
-prose now shows each equation as `[Math: …]` text and their coverage warnings
-changed. Run `pilcrow export` and commit the refreshed companions. Documents
-without equations are unaffected.
-
-Upgrading from a version that showed SmartArt diagrams as `[Unsupported drawing]`:
-documents containing a SmartArt diagram report stale companions once, because
-their prose now shows the diagram's text in a `[Diagram]` block and their coverage
-warnings changed. Run `pilcrow export` and commit the refreshed companions. The
-diagram's `objects` entry is unchanged, and documents without SmartArt are
-unaffected.
-
-Upgrading from a version that showed every chart as `[Unsupported drawing]`:
-documents containing a chart with a title, axis title, series name, or text
-category report stale companions once, because their prose now shows those
-labels in a `[Chart]` block and their coverage warnings changed. Run `pilcrow
-export` and commit the refreshed companions. The chart's `objects` entry is
-unchanged, and documents without such a chart are unaffected.
-
-Upgrading from a version that hashed chart parts byte for byte, or that warned
-about the drawing markup around pictures, charts and SmartArt diagrams and about
-the `annotationRef` mark in comments: documents containing a chart, a picture, a
-SmartArt diagram or a comment report stale companions once, because a chart's
-`objects` hash now ignores axis ID renumbering and those generic
-`Unsupported Word construct …` / `Unsupported XML construct …` warnings are gone
-(the specific chart, diagram, image and placeholder notes stay). Their prose is
-unchanged. Run `pilcrow export` and commit the refreshed companions. Documents
-without any of these are unaffected.
-
-Upgrading from a version that glued text around a positional tab (`w:ptab`, used
-by Word's built-in header and footer layouts) and showed ruby's phonetic guide
-before its base (`かんじ漢字`): documents containing a positional tab or ruby
-report stale companions once, because their prose now shows a space for the tab
-and `漢字(かんじ)` for the ruby, in comment anchors, comment text and
-tracked-change text too. Documents containing ruby, a positional tab, bidirectional runs (`w:dir`,
-`w:bdo`) or row property exceptions (`w:tblPrEx`) also report stale companions
-once because those `Unsupported Word construct …` warnings are gone. Run
-`pilcrow export` and commit the refreshed companions. Documents without any of
-these are unaffected.
-
-Upgrading from a version that showed the results of fields nested in another
-field's code (`{ IF { PAGE } < { NUMPAGES } … }` read as `13Continued on next
-page`): documents containing such a field report stale companions once, because
-their prose, and the anchors of comments around them, now leave those hidden
-results out. Run `pilcrow export` and commit the refreshed companions. Field
-metadata is unchanged, and documents without fields nested in another field's
-code are unaffected.
-
-Upgrading from a version that showed every Word symbol (`w:sym`) as
-`[Unsupported sym]`: documents containing a `w:sym` report stale companions once,
-because their prose now shows each Symbol-font character as its Unicode letter
-(`α`, `≤`, `→`), in comment anchors, comment text and tracked-change text too, and
-the generic `Unsupported Word construct sym` warning is gone. Run `pilcrow export`
-and commit the refreshed companions. The symbol's `objects` entry is unchanged,
-and documents without a `w:sym` are unaffected.
-
-Upgrading from a version that ignored tracked changes to paragraph marks:
-documents in which a reviewer joined two paragraphs with Track Changes on (a
-deleted paragraph mark) report stale companions once, because their prose now
-shows the joined paragraph as Word does when the change is accepted, with no space
-at the join and the last paragraph's heading or list rendering, and comment anchors
-across the join lose their space. Documents with tracked paragraph-mark changes
-also lose the `Tracked formatting or structure changes …` warning where the
-change is now shown, such as a tracked new paragraph. Run `pilcrow export` and
-commit the refreshed companions. Documents without tracked paragraph-mark changes
-are unaffected.
-
-Upgrading from a version that showed a drop cap as a paragraph of its own:
-documents with a drop cap (`w:dropCap` of `drop` or `margin`) report stale
-companions once, because their prose now joins the dropped letter or word to the
-rest of its paragraph (`Once upon a time`, not `O` and `nce upon a time`), in
-comment anchors too. Run `pilcrow export` and commit the refreshed companions.
-Documents without a drop cap are unaffected.
-
-Upgrading from a version that showed the saved results of page-number, date,
-time and document-statistics fields: documents containing one (`PAGE`,
-`NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …) report stale companions
-once, because their prose, comment anchors and tracked-change text now show
-`[PAGE]`, `[DATE]` and so on in place of the result, and a coverage warning says
-so. Run `pilcrow export` and commit the refreshed companions. Field metadata is
-unchanged, and documents without these fields are unaffected.
-
-Upgrading from a version that showed caption numbers: documents with `SEQ`
-fields (Word's captions, such as `Figure 1`) report stale companions once,
-because their prose, comment anchors and tracked-change text now show `[SEQ]` in
-place of the number, and a coverage warning says so. Run `pilcrow export` and
-commit the refreshed companions. Field metadata is unchanged, and documents
-without `SEQ` fields are unaffected.
-
-Upgrading from a version that showed chapter numbers in captions: documents
-with `STYLEREF` fields that show a heading's number (Word's captions with
-Include chapter number, such as `Figure 2-1`) report stale companions once,
-because their prose, comment anchors and tracked-change text now show
-`[STYLEREF]` in place of the chapter number, and a coverage warning says so. Run
-`pilcrow export` and commit the refreshed companions. Field metadata is
-unchanged, and other documents are unaffected.
-
-Upgrading from a version that showed automatic paragraph numbers: documents with
-unlocked `LISTNUM` (without a `\s` start-at switch), `AUTONUM`, `AUTONUMLGL` or
-`AUTONUMOUT` fields report stale companions once, because their prose, comment
-anchors and tracked-change text now show `[LISTNUM]`, `[AUTONUM]`, … in place of
-the number, and a coverage warning says so. Run `pilcrow export` and commit the
-refreshed companions. Field metadata is unchanged, and other documents are
-unaffected.
-
-Upgrading from a version that showed headers and footers by part name
-(`## Header (word/header1.xml)`) at the end of prose: documents with a header or
-footer report stale companions once, because their prose now shows each one in a
-`[Header]` or `[Footer]` block with the section that uses it, first-page and
-even-page ones Word does not show and unreferenced ones are left out, metadata
-records `header`, `footer`, … in place of the part name, and the coverage warning
-changed. Run `pilcrow export` and commit the refreshed companions. Documents
-without headers or footers are unaffected.
-
-Upgrading from a version that showed every list item with `-`: documents with
-numbered list items report stale companions once, because their prose now shows
-each item of a numbered list level with `1.` (continuation lines indented under
-its text). Run `pilcrow export` and commit the refreshed companions. Metadata is
-unchanged, and documents with only bulleted lists, or without lists, are
-unaffected.
-
-Upgrading from a version that recorded `HYPERLINK` fields only as field
-fingerprints: documents with a `HYPERLINK` field (Insert ▸ Field, pasted links,
-mail-merge templates, converted documents, and the entries of a table of contents
-with links) report stale companions once, because their metadata now lists each
-one under `hyperlinks` with its label and destination, as for other links, so
-`pilcrow review` shows where a changed field link now points. Run
-`pilcrow export` and commit the refreshed companions. Prose and field metadata
-are unchanged, and documents without `HYPERLINK` fields are unaffected.
-
-Upgrading from a version that kept Chinese and Japanese paragraphs on one line:
-documents containing `。`, `！`, `？`, `．`, `…`, `»`, or `›` report stale companions
-once, because Chinese and Japanese sentences, sentences ending in `…`, and French
-quotations ending in `»` now get their own lines (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
-and other documents are unaffected.
-
-Upgrading from a version that kept Hindi, Bengali, Arabic, Urdu, Armenian,
-Amharic, Burmese and Khmer paragraphs on one line: documents containing `।`, `॥`,
-`؟`, `۔`, `։`, `።`, `፧`, `။`, or `។` report stale companions once, because a
-sentence ending in one of these terminators before whitespace now gets its own
-line, so a one-word edit shows one changed sentence (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
-and other documents are unaffected.
-
-Upgrading from a version that showed every picture as `[Unsupported drawing]`:
-documents containing a DrawingML picture report stale companions once, because
-their prose now shows each picture as `[Image <hash>: <alt text>]` and the
-`Unsupported drawing` warning is gone for drawings that hold only pictures. Run
-`pilcrow export` and commit the refreshed companions. Image metadata is
-unchanged, and documents without pictures, or with only VML pictures, grouped
-pictures, or pictures in a canvas, are unaffected.
-
-Upgrading from a version that showed VML pictures as `[Unsupported pict]`:
-documents containing a legacy VML picture (a `w:pict` holding only pictures, as
-Word writes picture watermarks and pictures in documents converted from `.doc`)
-report stale companions once, because their prose now shows each one as
-`[Image <hash>: <alt text>]` and the `Unsupported pict` and VML markup warnings
-are gone for them. Run `pilcrow export` and commit the refreshed companions.
-Image metadata is unchanged, and documents without VML pictures, or with only
-VML WordArt, text boxes, groups, other VML shapes, or OLE object previews, are
-unaffected.
-
-Upgrading from a version that kept a paragraph on one line when a footnote or
-endnote reference followed its full stops (`markets clear.[^footnote] Jones
-disagreed.[^footnote]`): documents with such a reference report stale companions
-once, because each footnoted sentence now gets its own line, so a one-word edit
-shows one changed sentence (see
-[Normalization and sentence lines](docs/limitations.md#normalization-and-sentence-lines)).
-Run `pilcrow export` and commit the refreshed companions. Metadata is unchanged,
-and documents without a reference right after a full stop are unaffected.
+A document whose styles, numbering, or comments-extended relationship points to a
+missing part is an error (`missing related part …`), not a partial export.
 
 Run the generated-fixture suite:
 
@@ -1275,6 +1054,12 @@ standard library; `--help` lists the size options. It is a manual tool, not a CI
 
 ## Releases
 
+Every change with a user-facing effect adds a line under `## Unreleased` in
+[CHANGELOG.md](CHANGELOG.md) (under **Added**, **Changed** or **Fixed**). A change
+that alters what Pilcrow writes for existing documents also adds a line under
+`### Upgrading` naming the documents affected and what changed in their prose or
+metadata. The release workflow dates that section with the new version.
+
 Every pull request runs `.github/workflows/ci.yml`: the test suite on Linux, macOS
 and Windows with Python 3.10 and 3.14 (plus 3.11–3.13 on Linux), a lint job that
 runs `ruff check .` and strict `mypy`, and a packaging check that builds the sdist
@@ -1287,10 +1072,15 @@ below still runs the suite again before publishing.
 Every push to `main` runs `.github/workflows/publish.yml`. Release runs are queued
 and each checks out the current `main`, including previous release version bumps.
 The workflow increments the patch version in `pyproject.toml` and
-`src/pilcrow/__init__.py`, builds and validates the distributions, runs the test
-suite, and verifies the installed CLI version. It then commits the version bump, pushes
-the commit and tag atomically, and creates a GitHub release with the wheel and
-source archive. Release commits use `chore(release): ... [skip ci]` to avoid loops.
+`src/pilcrow/__init__.py`, moves the README's hook and Action pins to it, and turns
+`## Unreleased` in `CHANGELOG.md` into `## vX.Y.Z — YYYY-MM-DD` (UTC) under a fresh,
+empty `## Unreleased` (an empty section reads `No user-facing changes.`). It refuses,
+writing nothing, when `CHANGELOG.md` or its `## Unreleased` heading is missing. It
+then builds and validates the distributions, runs the test suite, and verifies the
+installed CLI version. It commits the version bump, pushes the commit and tag
+atomically, and creates a GitHub release with the wheel and source archive, whose
+notes are the version's `CHANGELOG.md` section followed by GitHub's generated list
+of pull requests. Release commits use `chore(release): ... [skip ci]` to avoid loops.
 If `main` advances during a build, the push fails safely before publishing; the
 queued run checks out the newer `main`.
 

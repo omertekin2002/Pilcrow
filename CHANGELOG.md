@@ -1,0 +1,440 @@
+# Changelog
+
+What changed in each Pilcrow release, newest first. Each release is published to
+PyPI as `pilcrow-docx` and tagged `vX.Y.Z` on GitHub.
+
+A release can change what Pilcrow writes for a document you have not touched. Its
+**Upgrading** list names the documents whose companions it changes. After upgrading,
+`pilcrow check` reports those documents as STALE once, with no edit to the DOCX. The
+fix is the same every time: run `pilcrow export --all` (or export with your usual
+scope), then commit the refreshed companions. If you skip several releases, every
+Upgrading list between your old version and the new one applies, and one export
+covers them all.
+
+## Unreleased
+
+### Added
+
+- `pilcrow review --conflict PATH` reviews a DOCX that Git left conflicted. It shows
+  what each side changed from the merge base and which lines both sides changed
+  ([#140](https://github.com/omertekin2002/Pilcrow/pull/140)). It also reports
+  add/add and modify/delete conflicts instead of exiting 2
+  ([#142](https://github.com/omertekin2002/Pilcrow/pull/142)), and
+  `pilcrow review --conflict --all` reviews every conflicted DOCX at once
+  ([#144](https://github.com/omertekin2002/Pilcrow/pull/144)).
+- `pilcrow review` reports prose moved between places, with any edits inside the moved
+  block marked ([#146](https://github.com/omertekin2002/Pilcrow/pull/146)).
+- `pilcrow review` says when a changed prose line differs only by invisible characters
+  or Unicode normalization ([#138](https://github.com/omertekin2002/Pilcrow/pull/138)).
+
+### Changed
+
+- Legacy VML pictures (`v:imagedata`, as in picture watermarks and documents converted
+  from `.doc`) show in prose as `[Image <hash>: <alt text>]` lines, like other
+  pictures ([#135](https://github.com/omertekin2002/Pilcrow/pull/135)).
+
+### Fixed
+
+- A footnote or endnote reference right after a sentence's full stop now ends that
+  sentence, so each footnoted sentence gets its own prose line
+  ([#148](https://github.com/omertekin2002/Pilcrow/pull/148)).
+- `pilcrow review --rev HEAD --all` no longer says nothing changed in the middle of a
+  merge conflict ([#144](https://github.com/omertekin2002/Pilcrow/pull/144)).
+
+### Upgrading
+
+- Documents with a legacy VML picture (a `w:pict` holding only pictures): prose shows
+  each one as `[Image <hash>: <alt text>]` instead of `[Unsupported pict]`, and the
+  `Unsupported pict` and VML markup warnings are gone for them. Image metadata is
+  unchanged. Documents with only VML WordArt, text boxes, groups, other VML shapes or
+  OLE object previews are unaffected.
+- Documents with a footnote or endnote reference right after a full stop
+  (`markets clear.[^footnote] Jones disagreed.[^footnote]`): each footnoted sentence
+  now gets its own prose line. Metadata is unchanged.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.13 — 2026-12-04
+
+### Added
+
+- Each DrawingML picture shows in prose as `[Image <hash>: <alt text>]` where it sits,
+  instead of `[Unsupported drawing]`
+  ([#133](https://github.com/omertekin2002/Pilcrow/pull/133)).
+- Chinese and Japanese sentences, sentences ending in `…`, and French quotations
+  ending in `»` get their own prose lines
+  ([#123](https://github.com/omertekin2002/Pilcrow/pull/123)).
+- Sentences end at the Hindi danda, the Urdu and Arabic marks, and the Armenian,
+  Ethiopic, Myanmar and Khmer full stops
+  ([#129](https://github.com/omertekin2002/Pilcrow/pull/129)).
+- `pilcrow review --word-diff` marks the changed characters of a Chinese or Japanese
+  sentence ([#127](https://github.com/omertekin2002/Pilcrow/pull/127)).
+
+### Fixed
+
+- A Word drop cap reads as part of its paragraph
+  ([#118](https://github.com/omertekin2002/Pilcrow/pull/118)).
+- A `HYPERLINK` field's label and destination are recorded in metadata, as for other
+  links ([#121](https://github.com/omertekin2002/Pilcrow/pull/121)).
+- Read errors name encrypted DOCX files, legacy `.doc` files, Git LFS pointers and
+  empty files instead of advising to finish saving
+  ([#125](https://github.com/omertekin2002/Pilcrow/pull/125)).
+- `pilcrow review --word-diff` keeps vowel signs, diacritics and joiners inside their
+  word ([#131](https://github.com/omertekin2002/Pilcrow/pull/131)).
+
+### Upgrading
+
+- Documents with a drop cap (`w:dropCap` of `drop` or `margin`): prose and comment
+  anchors join the dropped letter or word to the rest of its paragraph.
+- Documents with a `HYPERLINK` field (Insert ▸ Field, pasted links, mail-merge
+  templates, converted documents, linked table of contents entries): metadata lists
+  each one under `hyperlinks` with its label and destination. Prose and field
+  metadata are unchanged.
+- Documents containing `。`, `！`, `？`, `．`, `…`, `»` or `›`: Chinese and Japanese
+  sentences, sentences ending in `…`, and French quotations ending in `»` get their
+  own prose lines. Metadata is unchanged.
+- Documents containing `।`, `॥`, `؟`, `۔`, `։`, `።`, `፧`, `။` or `។`: a sentence ending
+  in one of these before whitespace gets its own prose line. Metadata is unchanged.
+- Documents with a DrawingML picture: prose shows each picture as
+  `[Image <hash>: <alt text>]`, and the `Unsupported drawing` warning is gone for
+  drawings that hold only pictures. Image metadata is unchanged. Documents with only
+  VML pictures, grouped pictures or pictures in a canvas are unaffected.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.12 — 2026-12-03
+
+### Added
+
+- Numbered list items read `1. ` and other list items `- ` in prose
+  ([#114](https://github.com/omertekin2002/Pilcrow/pull/114)).
+- A table row whose cells are each one line shows as one prose line,
+  `| Item D | 10 | 103 |`, so a cell edit shows its row and an inserted row reads as
+  one added line ([#112](https://github.com/omertekin2002/Pilcrow/pull/112)).
+
+### Fixed
+
+- Caption numbers from `SEQ` fields show as `[SEQ]`, so inserting one early figure no
+  longer changes every later caption
+  ([#101](https://github.com/omertekin2002/Pilcrow/pull/101)).
+- Chapter numbers from `STYLEREF` fields show as `[STYLEREF]`
+  ([#104](https://github.com/omertekin2002/Pilcrow/pull/104)).
+- Automatic clause numbers from `LISTNUM` and `AUTONUM` fields show as `[LISTNUM]`,
+  `[AUTONUM]`, … ([#110](https://github.com/omertekin2002/Pilcrow/pull/110)).
+- A typed paragraph number such as `12.` or `IV.` stays on the line with its text
+  ([#108](https://github.com/omertekin2002/Pilcrow/pull/108)).
+- `pilcrow review` aligns its prose diff on lines unique to both sides, so a few
+  edits in a long document no longer read as thousands of changed lines
+  ([#116](https://github.com/omertekin2002/Pilcrow/pull/116)).
+- The README's pre-commit hook and Action snippets pin the current release and are
+  bumped on every release ([#106](https://github.com/omertekin2002/Pilcrow/pull/106)).
+
+### Upgrading
+
+- Documents with `SEQ` fields (Word's captions, such as `Figure 1`): prose, comment
+  anchors and tracked-change text show `[SEQ]` in place of the number, with a coverage
+  warning. Field metadata is unchanged.
+- Documents with `STYLEREF` fields that show a heading's number (captions with
+  Include chapter number, such as `Figure 2-1`): prose, comment anchors and
+  tracked-change text show `[STYLEREF]` in place of the chapter number, with a
+  coverage warning. Field metadata is unchanged.
+- Documents with unlocked `LISTNUM` (without a `\s` start-at switch), `AUTONUM`,
+  `AUTONUMLGL` or `AUTONUMOUT` fields: prose, comment anchors and tracked-change text
+  show `[LISTNUM]`, `[AUTONUM]`, … in place of the number, with a coverage warning.
+  Field metadata is unchanged.
+- Documents with numbered list items: prose shows each item of a numbered list level
+  with `1.`, continuation lines indented under its text. Metadata is unchanged;
+  documents with only bulleted lists are unaffected.
+- Documents with tables: rows whose cells are each one line show as one `| … |` line.
+- Documents with a typed paragraph number or an `AUTONUM` result at the start of a
+  line: the number stays on the line with its text.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.11 — 2026-12-02
+
+### Fixed
+
+- `--all` skips `*.docx` symlinks with a note, so one link no longer aborts export,
+  check, the pre-commit gate and review
+  ([#84](https://github.com/omertekin2002/Pilcrow/pull/84)).
+- A field nested in another field's code (`{ IF { PAGE } … }`) shows nothing in prose,
+  as in Word ([#87](https://github.com/omertekin2002/Pilcrow/pull/87)).
+- Symbol-font characters (`w:sym`) show as their Unicode letter in prose
+  ([#89](https://github.com/omertekin2002/Pilcrow/pull/89)).
+- Paragraphs whose paragraph mark is a tracked deletion are joined in prose, as Word
+  shows them once accepted ([#91](https://github.com/omertekin2002/Pilcrow/pull/91)).
+- Each footnote and endnote shows after its reference, without its raw ID, so Word's
+  renumbering on save no longer changes every footnoted sentence
+  ([#93](https://github.com/omertekin2002/Pilcrow/pull/93)).
+- The tracked changes inside a tracked table-row deletion are recorded in metadata,
+  and tracked row insertions and field deletions no longer warn
+  ([#95](https://github.com/omertekin2002/Pilcrow/pull/95)).
+- Dates, page numbers and document statistics from fields show as `[DATE]`, `[PAGE]`,
+  … in prose, so a save without edits no longer reports a prose change
+  ([#97](https://github.com/omertekin2002/Pilcrow/pull/97)).
+- Each header and footer shows with the section that uses it instead of by part file
+  name, so a LibreOffice save or one new section no longer rewrites every header
+  ([#99](https://github.com/omertekin2002/Pilcrow/pull/99)).
+
+### Upgrading
+
+- Documents with a field nested in another field's code: prose, and the anchors of
+  comments around them, leave the nested field's hidden result out. Field metadata is
+  unchanged.
+- Documents with a `w:sym`: prose, comment anchors, comment text and tracked-change
+  text show each Symbol-font character as its Unicode letter (`α`, `≤`, `→`), and the
+  generic `Unsupported Word construct sym` warning is gone. The symbol's `objects`
+  entry is unchanged.
+- Documents in which a reviewer joined two paragraphs with Track Changes on (a deleted
+  paragraph mark): prose shows the joined paragraph as Word does once the change is
+  accepted, comment anchors across the join lose their space, and the
+  `Tracked formatting or structure changes …` warning is gone where the change is
+  now shown, such as a tracked new paragraph.
+- Documents with footnotes or endnotes: each reference reads `[^footnote]` or
+  `[^endnote]` and the note's text follows the paragraph holding it.
+- Documents with a tracked table-row insertion or deletion, or a tracked deletion of
+  a field code: metadata records the tracked changes inside a deleted row, and the
+  coverage warnings change.
+- Documents with page-number, date, time or document-statistics fields (`PAGE`,
+  `NUMPAGES`, `PAGEREF` in a table of contents, `DATE`, …): prose, comment anchors and
+  tracked-change text show `[PAGE]`, `[DATE]` and so on in place of the result, with a
+  coverage warning. Field metadata is unchanged.
+- Documents with a header or footer: prose shows each one in a `[Header]` or
+  `[Footer]` block with the section that uses it (leaving out first-page and even-page
+  ones Word does not show, and unreferenced ones), metadata records `header`,
+  `footer`, … in place of the part name, and the coverage warning changed.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.10 — 2026-12-01
+
+### Added
+
+- SmartArt diagram text shows in prose as a `[Diagram]` outline
+  ([#67](https://github.com/omertekin2002/Pilcrow/pull/67)).
+- Chart titles, axis titles, series and category names show in prose as a `[Chart]`
+  block ([#70](https://github.com/omertekin2002/Pilcrow/pull/70)).
+- Legacy checkbox state (`☒`/`☐`) and the selected dropdown entry show in prose
+  ([#72](https://github.com/omertekin2002/Pilcrow/pull/72)).
+- An opt-in `word-diff` input for the GitHub Action
+  ([#74](https://github.com/omertekin2002/Pilcrow/pull/74)).
+- `pilcrow review --rev REV --all` reviews every DOCX a branch or revision range
+  changed ([#76](https://github.com/omertekin2002/Pilcrow/pull/76)).
+- `pilcrow review --rev` accepts Git's `A..B` and `A...B` range spelling
+  ([#82](https://github.com/omertekin2002/Pilcrow/pull/82)).
+
+### Fixed
+
+- A chart's fingerprint stays the same across LibreOffice saves, and comment marks and
+  recognised drawings no longer warn
+  ([#78](https://github.com/omertekin2002/Pilcrow/pull/78)).
+- Positional tabs read as a space and ruby's guide text follows its base, and row
+  property exceptions and bidirectional runs no longer warn
+  ([#80](https://github.com/omertekin2002/Pilcrow/pull/80)).
+
+### Upgrading
+
+- Documents with a legacy checkbox or dropdown form field: prose shows each checkbox
+  as `☒` or `☐` and each dropdown's selected entry where the field sits, and the
+  coverage warnings changed. Field metadata is unchanged; documents with only text
+  form fields are unaffected.
+- Documents with a SmartArt diagram: prose shows the diagram's text in a `[Diagram]`
+  block and the coverage warnings changed. The diagram's `objects` entry is unchanged.
+- Documents with a chart that has a title, axis title, series name or text category:
+  prose shows those labels in a `[Chart]` block and the coverage warnings changed. The
+  chart's `objects` entry is unchanged.
+- Documents with a chart, a picture, a SmartArt diagram or a comment: a chart's
+  `objects` hash ignores axis ID renumbering, and the generic
+  `Unsupported Word construct …` / `Unsupported XML construct …` warnings about their
+  markup and the `annotationRef` mark are gone. Prose is unchanged.
+- Documents with a positional tab (`w:ptab`) or ruby: prose, comment anchors, comment
+  text and tracked-change text show a space for the tab and `漢字(かんじ)` for the
+  ruby.
+- Documents with ruby, a positional tab, bidirectional runs (`w:dir`, `w:bdo`) or row
+  property exceptions (`w:tblPrEx`): those `Unsupported Word construct …` warnings
+  are gone.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.9 — 2026-11-26
+
+### Added
+
+- Equations and Word symbols are fingerprinted in metadata, so editing one makes
+  companions stale ([#57](https://github.com/omertekin2002/Pilcrow/pull/57)).
+- Charts, SmartArt diagrams, embedded objects and imported chunks are fingerprinted in
+  metadata ([#59](https://github.com/omertekin2002/Pilcrow/pull/59)).
+- Equations show in prose as linear `[Math: …]` text
+  ([#65](https://github.com/omertekin2002/Pilcrow/pull/65)).
+
+### Fixed
+
+- `pilcrow review` matches a comment thread's replies through their parent's pairing
+  ([#50](https://github.com/omertekin2002/Pilcrow/pull/50)).
+- Markdown reports escape a `www.` that follows an underscore
+  ([#53](https://github.com/omertekin2002/Pilcrow/pull/53)).
+- Sentences no longer split after common legal and academic abbreviations such as
+  `Art. 5`, `Sec. 3.2`, `Jan. 2020`, `Cf. Smith` and `Ph.D. in`
+  ([#55](https://github.com/omertekin2002/Pilcrow/pull/55)).
+- Legacy form checkbox and dropdown state is recorded in metadata
+  ([#61](https://github.com/omertekin2002/Pilcrow/pull/61)).
+- Image alt text and legacy VML WordArt text are recorded in metadata
+  ([#63](https://github.com/omertekin2002/Pilcrow/pull/63)).
+
+### Upgrading
+
+- Documents with forms such as `Art. 5`, `Jan. 2020`, `Cf. Smith` or `Ph.D. in`:
+  those sentences stay on one prose line.
+- Documents with an equation or a Word symbol: `.meta.json` has an `objects` key for
+  them.
+- Documents with a chart, SmartArt diagram, embedded object or imported chunk:
+  `.meta.json` records them in `objects`, and the warning that their parts are not
+  compared is gone.
+- Documents with a checkbox or dropdown form field: their field entries in
+  `.meta.json` have a `form` key, and documents with any legacy form field no longer
+  warn about its `w:ffData`.
+- Documents with an image that has alt text, or legacy VML WordArt: image entries have
+  an `alt` (or `alt_title`) key, and WordArt is recorded in `objects`.
+- Documents with an equation: prose shows each equation as `[Math: …]` instead of
+  `[Unsupported oMath]`, and the coverage warnings changed.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.8 — 2026-11-21
+
+### Added
+
+- `pilcrow review --rev` compares a document against its version at a Git revision,
+  reading the committed DOCX without writing anything
+  ([#33](https://github.com/omertekin2002/Pilcrow/pull/33)).
+- `pilcrow review --format markdown` writes a Markdown report
+  ([#36](https://github.com/omertekin2002/Pilcrow/pull/36)).
+- An opt-in `summary` input for the GitHub Action writes the review report for
+  changed documents to the job summary
+  ([#38](https://github.com/omertekin2002/Pilcrow/pull/38)).
+- A tested README quickstart from a Word file in Git to a first review and a
+  freshness gate ([#42](https://github.com/omertekin2002/Pilcrow/pull/42)).
+- `pilcrow review --word-diff` marks the changed words in a sentence
+  ([#44](https://github.com/omertekin2002/Pilcrow/pull/44)).
+
+### Fixed
+
+- `pilcrow review --rev` reads the committed file when a folder on its path is now a
+  symlink to the repository root or outside the repository
+  ([#40](https://github.com/omertekin2002/Pilcrow/pull/40)).
+- The Action's job summary compares from the merge base
+  ([#48](https://github.com/omertekin2002/Pilcrow/pull/48)).
+
+## v0.1.7 — 2026-11-20
+
+### Added
+
+- `pilcrow review`, a read-only command that describes the prose and metadata changes
+  between two DOCX files in words
+  ([#30](https://github.com/omertekin2002/Pilcrow/pull/30)).
+
+## v0.1.6 — 2026-11-20
+
+### Changed
+
+- A long paragraph splits into sentences in linear time; output is identical
+  ([#27](https://github.com/omertekin2002/Pilcrow/pull/27)).
+
+## v0.1.5 — 2026-11-19
+
+### Added
+
+- Each comment's anchored text is recorded in metadata
+  ([#18](https://github.com/omertekin2002/Pilcrow/pull/18)).
+- Comment reply threads and resolved state are recorded in metadata
+  ([#21](https://github.com/omertekin2002/Pilcrow/pull/21)).
+- `pilcrow textconv` and an opt-in `pilcrow setup --textconv`, so `git diff` shows a
+  DOCX's prose ([#23](https://github.com/omertekin2002/Pilcrow/pull/23)).
+
+### Fixed
+
+- Image-heavy documents export instead of being rejected: image hashes are streamed,
+  and size limits apply only to the XML Pilcrow parses
+  ([#25](https://github.com/omertekin2002/Pilcrow/pull/25)).
+- Text box text stays out of the anchors of comments around the box
+  ([#19](https://github.com/omertekin2002/Pilcrow/pull/19)).
+
+### Changed
+
+- A document whose comments-extended relationship points to a missing part is an
+  error, like a missing styles part
+  ([#21](https://github.com/omertekin2002/Pilcrow/pull/21)).
+
+### Upgrading
+
+- Documents with comments: each comment in `.meta.json` has `anchor` and
+  `anchor_part` keys, and `resolved` and `reply_to` keys.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.4 — 2026-11-16
+
+### Added
+
+- List numbering formats are recorded in metadata, so bullet ↔ number changes make
+  companions stale ([#13](https://github.com/omertekin2002/Pilcrow/pull/13)).
+- Image content hashes are recorded in metadata, so image swaps make companions stale
+  ([#16](https://github.com/omertekin2002/Pilcrow/pull/16)).
+
+### Fixed
+
+- List levels are resolved through paragraph styles and level overrides, and signed
+  or zero-padded numbering values read as the numbers they are
+  ([#14](https://github.com/omertekin2002/Pilcrow/pull/14)).
+
+### Changed
+
+- A document whose numbering relationship points to a missing part is an error, like
+  a missing styles part ([#13](https://github.com/omertekin2002/Pilcrow/pull/13)).
+
+### Upgrading
+
+- Every document: `.meta.json` always has `lists`, `list_runs` and `images` keys
+  (empty for documents without lists or images).
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.3 — 2026-11-14
+
+### Added
+
+- Text box text shows in prose between `[Text box]` and `[/Text box]` markers, so
+  text box edits no longer pass `check` unnoticed
+  ([#11](https://github.com/omertekin2002/Pilcrow/pull/11)).
+- A pre-commit hook and a GitHub Action that run `pilcrow check`
+  ([#9](https://github.com/omertekin2002/Pilcrow/pull/9)).
+
+### Changed
+
+- Pull requests run the tests on Linux, macOS and Windows with Python 3.10–3.14, plus
+  `ruff` and strict `mypy` ([#4](https://github.com/omertekin2002/Pilcrow/pull/4),
+  [#7](https://github.com/omertekin2002/Pilcrow/pull/7)).
+
+### Upgrading
+
+- Documents with text boxes: prose includes their text.
+- Fix: run `pilcrow export --all` (with your usual scope), then commit the refreshed
+  companions.
+
+## v0.1.2 — 2026-11-05
+
+### Changed
+
+- The README documents installing Pilcrow with `npx otekin pilcrow` (and
+  `--upgrade`) or `uv tool install pilcrow-docx`.
+
+## v0.1.1 — 2026-11-05
+
+### Added
+
+- First release on PyPI as `pilcrow-docx`: `pilcrow export` writes a DOCX's prose and
+  metadata companions, `pilcrow check` reports missing or stale companions, and
+  `pilcrow setup` opts a repository in to LF text and conservative merge rules in
+  `.gitattributes`.
+- Every push to `main` releases a new patch version and publishes it to PyPI.
