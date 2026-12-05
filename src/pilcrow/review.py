@@ -14,7 +14,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -584,25 +584,63 @@ def may_hide(prose: str) -> bool:
     return INVISIBLE_CHAR.search(prose) is not None or not unicodedata.is_normalized("NFC", prose)
 
 
-def invisible_lines(old: str, new: str, marks: bool = False, matcher: ProseLines | None = None) -> list[str]:
+def same_reading(line: str) -> str:
+    """``line`` as it reads: NFC-normalised, without its invisible characters (INVISIBLE)."""
+    return unicodedata.normalize("NFC", line).translate(WITHOUT_INVISIBLE)
+
+
+def invisible_pairs(olds: Sequence[str], news: Sequence[str]) -> Iterator[tuple[int, int, str]]:
+    """(old index, new index, what changed) for each pair of a replaced block whose lines
+    differ only invisibly (see ``invisible_change``).
+
+    With as many new lines as old ones, lines pair by position. Otherwise an old line pairs
+    with a new line only when the two read the same and that reading is non-blank and occurs
+    exactly once among ``olds`` and exactly once among ``news``: no other pairing is guessed.
+    """
+    if len(olds) == len(news):
+        for k, (old, new) in enumerate(zip(olds, news, strict=True)):
+            change = invisible_change(old, new)
+            if change is not None:
+                yield k, k, change
+        return
+    readings_a, readings_b = [same_reading(line) for line in olds], [same_reading(line) for line in news]
+    count_a, count_b = Counter(readings_a), Counter(readings_b)
+    position_a = {reading: i for i, reading in enumerate(readings_a) if count_a[reading] == 1}
+    for j, reading in enumerate(readings_b):
+        if count_b[reading] == 1 and reading.strip() and reading in position_a:
+            i = position_a[reading]
+            change = invisible_change(olds[i], news[j])
+            if change is not None:
+                yield i, j, change
+
+
+def invisible_lines(old: str, new: str, marks: bool = False, matcher: ProseLines | None = None,
+                    found: Sequence[tuple[int, int, int, int]] | None = None) -> list[str]:
     """One "~ line N: …" per changed prose line that differs from its old line only invisibly.
 
-    Lines pair as in ``prose_diff``: by position inside a replaced block with as many new
-    lines as old ones, on the alignment ``marks`` selects (``matcher``, if already made).
-    N is the new line's number. Cut at MAX_DIFF_LINES with a note.
+    Lines pair inside each replaced block of the alignment ``marks`` selects (``matcher``, if
+    already made), and inside each block ``moves`` finds (``found``, if already found), on the
+    alignment ``moved_lines`` shows it with; see ``invisible_pairs``. N is the new line's number,
+    entries are in new-line order, one per line. Cut at MAX_DIFF_LINES with a note.
     """
     if old == new or not (may_hide(old) or may_hide(new)):
         return []
     a, b = old.splitlines(), new.splitlines()
     matcher = matcher or alignment(a, b, marks)
-    lines = []
+    changes: dict[int, str] = {}  # new line -> what changed
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "replace" or i2 - i1 != j2 - j1:
-            continue
-        for offset in range(i2 - i1):
-            change = invisible_change(a[i1 + offset], b[j1 + offset])
-            if change is not None:
-                lines.append(f"~ line {j1 + offset + 1}: {change}")
+        if tag == "replace":
+            for _, j, change in invisible_pairs(a[i1:i2], b[j1:j2]):
+                changes.setdefault(j1 + j, change)
+    if found is None:
+        found = moves(a, b, matcher.get_opcodes())
+    for i1, i2, j1, j2 in found:
+        olds, news = a[i1:i2], b[j1:j2]
+        for tag, o1, o2, n1, n2 in alignment(olds, news, marks).get_opcodes():
+            if tag == "replace":
+                for _, j, change in invisible_pairs(olds[o1:o2], news[n1:n2]):
+                    changes.setdefault(j1 + n1 + j, change)
+    lines = [f"~ line {j + 1}: {changes[j]}" for j in sorted(changes)]
     shown = lines[:MAX_DIFF_LINES]
     if len(lines) > MAX_DIFF_LINES:
         shown.append(f"… {len(lines) - MAX_DIFF_LINES} more invisible changes omitted")
@@ -688,15 +726,18 @@ def moves(a: Sequence[str], b: Sequence[str], opcodes: Iterable[Opcode]) -> list
     return [(i1, i2, j1, j2) for i1, i2, j1, j2 in spans]
 
 
-def moved_lines(a: list[str], b: list[str], matcher: ProseLines, marks: bool = False) -> tuple[list[str], int]:
+def moved_lines(a: list[str], b: list[str], matcher: ProseLines, marks: bool = False,
+                found: Sequence[tuple[int, int, int, int]] | None = None) -> tuple[list[str], int]:
     """The "Moved prose" lines of an alignment of ``a`` and ``b``, and the number of moved blocks.
 
-    One "~ old lines … → new lines …" line per block of ``moves``, followed, when the block
-    changed on the way, by its removed and added lines indented two spaces; with ``marks``,
-    replaced lines that pair up are one marked line, as in the prose diff. Line numbers count
-    from 1, as the diff's do. Cut at MAX_DIFF_LINES with a note.
+    One "~ old lines … → new lines …" line per block of ``moves`` (``found``, if already
+    found), followed, when the block changed on the way, by its removed and added lines
+    indented two spaces; with ``marks``, replaced lines that pair up are one marked line, as
+    in the prose diff. Line numbers count from 1, as the diff's do. Cut at MAX_DIFF_LINES
+    with a note.
     """
-    found = moves(a, b, matcher.get_opcodes())
+    if found is None:
+        found = moves(a, b, matcher.get_opcodes())
     lines: list[str] = []
     for i1, i2, j1, j2 in found:
         where_ = f"~ old lines {i1 + 1}–{i2} → new lines {j1 + 1}–{j2}"
@@ -1239,8 +1280,9 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
     old_lines, new_lines = old.prose.splitlines(), new.prose.splitlines()
     # One alignment for the diff and the sections that cite its line numbers.
     matcher = alignment(old_lines, new_lines, marks) if old.prose != new.prose else None
-    moved, blocks = moved_lines(old_lines, new_lines, matcher, marks) if matcher is not None else ([], 0)
-    invisible = invisible_lines(old.prose, new.prose, marks, matcher)
+    spans = moves(old_lines, new_lines, matcher.get_opcodes()) if matcher is not None else []
+    moved, blocks = moved_lines(old_lines, new_lines, matcher, marks, spans) if matcher is not None else ([], 0)
+    invisible = invisible_lines(old.prose, new.prose, marks, matcher, spans)
     found = [
         Section(MOVED, moved, nested=True, count=blocks) if moved else None,
         Section("Invisible changes", invisible) if invisible else None,

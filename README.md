@@ -647,6 +647,9 @@ U+2066–U+2069), and differences in Unicode normalization (`Unicode normalizati
 changed (the text is the same once composed)`). The zero-width non-joiner and
 joiner (U+200C, U+200D) are not on the list: they change how Persian, Indic and
 emoji text renders, so adding or removing one is an ordinary change. A sentence
+is explained also when a paragraph was added or removed next to it, and inside
+**Moved prose**; there it is matched only to the one old sentence that reads the
+same, never when two sentences on either side read alike. A sentence
 that also has a visible edit gets no entry, and the change still counts as one
 (exit code 1). With `--word-diff`, each of these characters inside a mark is
 written as its code point, so `~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.` shows

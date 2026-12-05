@@ -13,6 +13,13 @@ covers them all.
 
 ## Unreleased
 
+### Changed
+
+- `pilcrow review`'s **Invisible changes** section also explains a line next to an
+  added or removed paragraph, and a line inside **Moved prose**, pairing it with the
+  one old line that reads the same
+  ([#151](https://github.com/omertekin2002/Pilcrow/issues/151)).
+
 ## v0.1.14 — 2026-12-05
 
 ### Added
