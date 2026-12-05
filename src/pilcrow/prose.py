@@ -32,29 +32,40 @@ LATIN_STOPS = ".!?…\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
 FULL_WIDTH_STOP = r"(?:[。！？]|(?!(?<=\d)．\d)．)"
 ANY_STOP = rf"(?:[{LATIN_STOPS}。！？]|(?!(?<=\d)．\d)．)"
 FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
+# A footnote or endnote reference, as extract.py writes it. Placed after a sentence's full stop
+# (``clear.[^footnote] Next``), it belongs to that sentence, like a closing quote.
+NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
-# reference brackets and closing guillemets with the sentence. Decimal points have no following space.
-# Chinese and Japanese terminators need no whitespace after them; when closers follow, the
-# sentence ends after the closers, and only where whitespace follows them. A run that mixes
+# reference brackets, closing guillemets and note references, in any order, with the sentence.
+# Decimal points have no following space.
+# Chinese and Japanese terminators need no whitespace after them, and neither do note references
+# right after them ("本当。[^footnote]次"); when closers follow, the sentence ends after the
+# closers (and any note references), and only where whitespace follows them. A run that mixes
 # the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
 # starts only at the first terminator of a run, so a long run is scanned once, not once per character.
 BOUNDARY = re.compile(
-    rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+(?:[”’"')\]»›]|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+'''
+    rf'''(?:[”’"')\]»›]|{NOTE_MARK}|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
     rf"|(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]*{FULL_WIDTH_STOP}{ANY_STOP}*"
-    rf"(?:{FULL_WIDTH_CLOSERS}+\s+|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP})\s*)")
+    rf"(?:(?:{NOTE_MARK})+(?!{FULL_WIDTH_CLOSERS}|{NOTE_MARK})\s*"
+    rf"|(?:{FULL_WIDTH_CLOSERS}|{NOTE_MARK})+\s+"
+    rf"|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP}|{NOTE_MARK})\s*)")
 # One character of the token a full stop ends; a boundary ends in whitespace or a
-# full-width terminator or closer, so a token never reaches back past the previous boundary.
+# full-width terminator, closer or note reference, so a token never reaches back past the
+# previous boundary.
 TOKEN_CHAR = re.compile(r"[\w.]")
 INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
 # A paragraph number typed at the start of a line, with the whitespace after its full stop:
 # "12.", "2.3.", "IV." or "xii.", optionally after one "(" or "[". Each Arabic group has
 # 1-3 digits, so a year such as "2020." still ends a sentence. A Roman numeral is a valid
 # one from I to CCCXCIX, all upper or all lower case; D and M are left out, so words such as
-# "MD." or "CD." are not read as numbers. Single letters already join as initials.
+# "MD." or "CD." are not read as numbers. Single letters already join as initials. Note
+# references after the full stop stay with it ("1.[^footnote] Scope" is one line, as "1. Scope" is).
 PARAGRAPH_NUMBER = re.compile(
     r"[(\[]?(?:(?:[0-9]{1,3}\.)+"
     r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
-    r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)\s+")
+    r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)"
+    rf"(?:{NOTE_MARK})*\s+")
 
 
 def normalize(text: str) -> str:
