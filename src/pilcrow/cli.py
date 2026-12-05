@@ -8,10 +8,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from . import __version__
-from .extract import MAX_PACKAGE_BYTES, DocumentError, extract
+from .extract import MAX_PACKAGE_BYTES, DocumentError, Extraction, extract
 from .files import (
     OUTPUT,
     TEXTCONV_CONFIG,
+    blob_id,
     blob_location,
     changed,
     companions,
@@ -42,6 +43,7 @@ from .files import (
     unmerged_problem,
     write_if_changed,
 )
+from .renames import Candidate, Pair, Pairing, pair
 from .review import (
     FORMATS,
     build,
@@ -83,7 +85,7 @@ def parser() -> argparse.ArgumentParser:
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
         usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--root ROOT] "
+              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
@@ -104,12 +106,17 @@ def parser() -> argparse.ArgumentParser:
                               "where an empty side means HEAD, so A.. is A..HEAD")
     command.add_argument("--all", action="store_true",
                          help="with --rev and no PATH: review every DOCX within --root that differs, in path order, "
-                              "listing added and removed documents in one line each (renames show as both); against "
+                              "listing added and removed documents in one line each; a removed and an added document "
+                              "with the same content are one Renamed line, and a pair whose body prose is clearly "
+                              "the most alike is compared as a likely rename (see --no-renames); against "
                               "the work tree, a document Git left conflicted is one line, not compared. "
                               "With --conflict: review every conflicted DOCX within --root")
     command.add_argument("--merge-base", action="store_true",
                          help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
+    command.add_argument("--no-renames", action="store_true",
+                         help="with --rev ... --all: never pair a removed document with an added one; list both "
+                              "as removed and added")
     command.add_argument("--root", type=Path, default=None,
                          help="with --all or --conflict --all: the scope to review (default: current directory)")
     command.add_argument("--conflict", action="store_true",
@@ -345,10 +352,40 @@ def skipped(name: str) -> None:
 
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
+IDENTICAL = "identical file"
+LIKELY = "removed and added; compared as a likely rename: {} of {} distinct body lines shared"
+
+
+def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], base: str,
+                   head: str | None) -> Pairing | None:
+    """Pair the removed and added documents of a ``review --all`` listing (see ``renames.pair``), or None.
+
+    Removed documents are read from ``base``; added ones from ``head``, or from
+    the work tree, where a file is hashed for its blob ID. Without both a
+    removed and an added document nothing is read and the result is None.
+    """
+    removed = [path for letter, path in listing if letter == "D"]
+    added = [path for letter, path in listing if letter == "A"]
+    if not (removed and added):
+        return None
+
+    def committed(commit: str, path: str) -> Extraction:
+        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
+
+    def worktree(path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    return pair([Candidate(path, ids.get(path), functools.partial(committed, base, path)) for path in removed],
+                [Candidate(path, ids.get(path), functools.partial(committed, head, path)) if head is not None
+                 else Candidate(path, None if linked(root / path, root) else blob_id(root, path),
+                                functools.partial(worktree, path))
+                 for path in added])
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
-               fork: bool = False, spelling: str | None = None) -> int:
+               fork: bool = False, spelling: str | None = None, renames: bool = True) -> int:
     """Review every eligible DOCX within ``root`` that differs between two sides; never write files.
 
     The old side is the first revision, or with ``fork`` its merge base with the
@@ -359,8 +396,12 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     error on stderr and the others are still reported. Against the work tree, a
     document with unmerged index entries is one line naming it conflicted, not
     compared, since the work-tree copy of a binary conflict is only one side.
+    With ``renames``, a removed and an added document that ``renames.pair``
+    pairs print as one entry at the added path: a Renamed line for an identical
+    file, or a review of the two compared as a likely rename. A document that
+    cannot be read for pairing stays added or removed, with a note on stderr.
     Exit codes: 2 if any revision or document could not be read, else 1 if any
-    document changed, was added, was removed or is conflicted, else 0.
+    document changed, was added, was removed, was paired or is conflicted, else 0.
     ``spelling`` is the Git range the revisions came from, if any, quoted in
     errors about a side.
     """
@@ -370,7 +411,8 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         commits, names = sides_of(root, revisions, fork, spelling)
         head = commits[1] if len(commits) == 2 else None
         links: list[str] = []
-        listing = changed(root, commits[0], head, links)
+        ids: dict[str, str] = {}
+        listing = changed(root, commits[0], head, links, ids)
         if head is None:  # the work tree: a conflicted document is listed as such, never compared
             linked_conflicts: list[str] = []  # stages all symlinks: no document on any side
             conflicts = {path for path, _ in conflicted(root, linked_conflicts)}
@@ -388,13 +430,38 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     if not listing:
         write("No DOCX documents changed.\n")
         return 0
+    pairs: dict[str, Pair] = {}
+    pairing = likely_renames(root, listing, ids, commits[0], head) if renames else None
+    if pairing is not None:
+        pairs = {found.added.path: found for found in pairing.pairs}
+        for candidate, problem in pairing.unreadable:
+            label = (f"{names[0]}:{prefix}{candidate.path}" if ("D", candidate.path) in listing
+                     else prefix + candidate.path if head is None else f"{names[1]}:{prefix}{candidate.path}")
+            print(f"note: {label}: not compared as a likely rename: {str(problem) or type(problem).__name__}",
+                  file=sys.stderr)
+    moved = {found.removed.path for found in pairs.values()}
     status = 0
     first = True
     for letter, path in listing:
         name = prefix + path
         old_label = f"{names[0]}:{name}"
         new_label = name if head is None else f"{names[1]}:{name}"
-        if letter == "C":
+        if letter == "D" and path in moved:
+            continue  # printed with the added document it pairs with
+        if letter == "A" and path in pairs:
+            found = pairs[path]
+            old_label = f"{names[0]}:{prefix}{found.removed.path}"
+            if found.identical:
+                printed = (f"## Renamed: {code(old_label)} → {code(new_label)} ({IDENTICAL})\n" if output == "markdown"
+                           else f"Renamed: {old_label} → {new_label} ({IDENTICAL})\n")
+            else:
+                report = build(found.removed.read(), found.added.read(), marks)
+                likely = LIKELY.format(found.shared, found.total)
+                printed = (markdown(report, old_label, new_label,
+                                    f"Review: {code(old_label)} → {code(new_label)} ({likely})")
+                           if output == "markdown" else f"Review: {old_label} → {new_label} ({likely})\n\n{text(report)}")
+            status = max(status, 1)
+        elif letter == "C":
             printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
                        else f"Conflicted: {name} (review it with {CONFLICT_HINT})\n")
             status = max(status, 1)
@@ -552,6 +619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "review":
         if args.conflict:
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
+                                             ("--no-renames", args.no_renames),
                                              ("--root", args.root is not None and not args.all)) if used]
             if given:
                 args.usage_error(f"--conflict reads both sides from the index; drop {', '.join(given)}")
@@ -584,7 +652,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.rev:
                 args.usage_error("--all needs --rev REV, as in git diff")
             root = Path.cwd() if args.root is None else args.root
-            return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling)
+            return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling,
+                              not args.no_renames)
+        if args.no_renames:
+            args.usage_error("--no-renames needs --rev REV --all")
         if args.merge_base:
             args.usage_error("--merge-base needs --all")
         if args.root is not None:

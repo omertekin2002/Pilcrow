@@ -773,8 +773,8 @@ It lists the changed documents with Git and prints one report per document, in
 path order, each headed by its path in the repository, such as
 `Review: main:docs/a.docx → docs/a.docx`. A document that was added or removed
 gets a single line, `Added: docs/c.docx` or `Removed: main:docs/d.docx` (a
-heading in Markdown). Renames are not detected, so a renamed document shows as
-removed and added. A symlink named `*.docx` is not a document: a side where
+heading in Markdown), unless the two are paired as a rename (see **Renamed
+documents** below). A symlink named `*.docx` is not a document: a side where
 the path is a link counts as having none, so a link on both sides is not listed,
 a document replaced by a link is removed and the reverse is added, and each such
 path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
@@ -805,8 +805,38 @@ work as above.
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
 reported. It exits 2 if any revision or document could not be read, 1 if any
-document changed, was added, was removed or is conflicted, and 0 otherwise. When no document
+document changed, was added, was removed, was paired or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
+
+**Renamed documents.** Git lists a renamed document as removed and added, and
+its own rename detection can't be trusted for DOCX: it compares whole packages,
+where the styles and theme of a shared template outweigh the text, so it pairs
+unrelated documents built from one template. Pilcrow pairs a removed and an
+added document itself, and prints the pair once, at the new path's place in the
+listing:
+
+- **The same file** (the same Git blob, and no other removed or added document
+  with it) prints one line and no report, with exit 1:
+  `Renamed: main:docs/a.docx → docs/b.docx (identical file)`.
+- **Otherwise, a likely rename** is an inference from the body prose: the
+  distinct non-blank lines of each document's body, leaving out header and
+  footer blocks and lines that only open or close a block. The pair needs at
+  least 2 lines in common; a character-weighted similarity (the characters of
+  the shared lines over those of all lines) of at least 0.6; each document must
+  be the other's single best match, ahead of the runner-up for either one by at
+  least 0.15. It is then reviewed like a changed document, under a header that
+  states the evidence and never calls it a rename:
+  `Review: main:docs/a.docx → docs/a v2.docx (removed and added; compared as a likely rename: 41 of 43 distinct body lines shared)`.
+  The exit is at least 1, since the path changed.
+- **Nothing else is paired:** a copy (two added documents for one removed),
+  near-equal candidates, documents that share only a title line or their
+  headers and footers, or any comparison when more than 50 removed or more than
+  50 added documents are left after matching identical files. A document that
+  cannot be read stays added or removed, with a `note: …` on stderr; it does not
+  make the exit 2.
+- **`--no-renames`** turns pairing off and lists both documents as removed and
+  added, as v0.1.14 and earlier do. It needs `--rev … --all` (added after
+  v0.1.14).
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).

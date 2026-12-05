@@ -27,6 +27,13 @@ covers them all.
   or one that is untracked or a symlink, is kept and named. The `pilcrow-export`
   hook now runs on every commit, so a commit that only deletes a DOCX is checked too
   ([#156](https://github.com/omertekin2002/Pilcrow/issues/156)).
+- `pilcrow review --rev … --all` pairs a removed and an added document: the same
+  file prints one `Renamed: OLD → NEW (identical file)` line, and a document
+  renamed and edited in one change is reviewed against its old self under a header
+  that says it was removed and added and compared as a likely rename, with how
+  many distinct body lines the two share. The bar is strict and documented in the
+  README; anything that misses it stays `Removed:`/`Added:`. `--no-renames` gives
+  the previous output ([#158](https://github.com/omertekin2002/Pilcrow/issues/158)).
 
 ### Changed
 
