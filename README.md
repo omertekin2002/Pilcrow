@@ -370,7 +370,10 @@ What it does not do:
   edit) is checked only there.
 - If a companion already has unstaged edits of its own, pre-commit may roll back
   the hook's rewrite ("Stashed changes conflicted with hook auto-fixes"). The
-  commit is still refused; stage or discard those edits and commit again.
+  commit is still refused; stage or discard those edits and commit again. The
+  same warning appears when you commit again before staging a `REMOVE`: pre-commit
+  puts the removed companions back while the hook runs, then removes them again.
+  Nothing is lost; `git add .pilcrow` and commit again.
 
 `pilcrow export --staged` works the same without pre-commit. It exits 0 when every
 staged DOCX has its companions staged and no deleted DOCX has companions left in
