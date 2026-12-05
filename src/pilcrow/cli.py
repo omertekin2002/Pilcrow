@@ -17,15 +17,21 @@ from .files import (
     companions,
     conflict_stages,
     conflicted,
+    eligible,
+    fold,
     git_output,
+    head_files,
     holds,
     in_progress,
+    index_entries,
     index_files,
+    linked,
     merge_base,
     no_symlinks,
     orphaned,
     read_blob,
     read_object,
+    remove_if_held,
     resolve,
     revision_blob,
     select,
@@ -63,8 +69,9 @@ def parser() -> argparse.ArgumentParser:
         if name == "export":
             command.add_argument("--staged", action="store_true",
                                  help="export each DOCX staged (added or modified) within --root from its staged "
-                                      "version, as a pre-commit hook; exit 1 until its companions are staged too. "
-                                      "Never stages anything")
+                                      "version, as a pre-commit hook, and remove the companions of each DOCX the "
+                                      "commit deletes or renames when Git holds their exact bytes; exit 1 until "
+                                      "the index holds exactly the companions the commit needs. Never stages anything")
             command.set_defaults(usage_error=command.error)
     command = commands.add_parser("setup", help="opt in to LF text and conservative merge rules in .gitattributes")
     command.add_argument("--root", type=Path, default=Path.cwd())
@@ -420,32 +427,100 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     return status
 
 
+def companion_names(root: Path, path: str) -> list[str]:
+    """The ``/``-separated paths, relative to ``root``, of the companions of the DOCX ``path``."""
+    return [companion.relative_to(root).as_posix() for companion in companions(root, root / path)]
+
+
+def staged_deletion(root: Path, path: str, entries: set[str], head: dict[str, str], index: dict[str, str],
+                    protected: set[str]) -> int:
+    """Remove the companions of ``path``, a DOCX the index deletes, from the work tree where that is safe.
+
+    A companion is removed only when the DOCX is gone from the work tree, the
+    companion is a regular file and both ``HEAD`` and the index hold its exact
+    bytes. One whose path, compared as a case-insensitive file system would,
+    is a companion of a DOCX the index holds is skipped: a case-only rename
+    must not lose the new companions. Returns 1 while the index still holds a
+    companion, or one is kept on disk, else 0. Git itself is never changed.
+    """
+    names = [name for name in companion_names(root, path) if fold(name) not in protected]
+    if os.path.lexists(root / path):
+        # Unstaged with `git rm --cached`: the DOCX stays, and so do its companions.
+        held = [name for name in names if name in entries]
+        if held:
+            print(f"KEEP {path}: {', '.join(held)} still staged, but {path} stays on disk; "
+                  f"git rm --cached them, or git add {path}, then commit again")
+            return 1
+        return 0
+    removed: list[str] = []
+    kept: list[tuple[str, str]] = []
+    for name in names:
+        companion = root / name
+        if not os.path.lexists(companion):
+            if name in entries:  # already removed, but its deletion is not staged yet
+                removed.append(name)
+            continue
+        reason = ("is a symlink" if linked(companion, root) else "is not a regular file" if not companion.is_file()
+                  else "is untracked" if name not in entries
+                  else remove_if_held(root, name, (head.get(name), index.get(name))))
+        if reason is None:
+            removed.append(name)
+        else:
+            kept.append((name, reason))
+    if removed:
+        print(f"REMOVE {path}: {', '.join(removed)}; git add them and commit again")
+    for name, reason in kept:
+        print(f"KEEP {path}: {name} {reason}; delete or restore it, then commit again")
+    if removed or kept:
+        return 1
+    if names:
+        print(f"DELETED {path}: no companions left to remove")
+    return 0
+
+
 def export_staged(root: Path) -> int:
     """Refresh the companions of every DOCX staged within ``root`` from its staged version; never touch Git.
 
     Each DOCX the index adds or modifies relative to ``HEAD`` is read from the
     index, not the work tree, so its companions match what is being committed.
     They are written to the work tree as ``export`` writes them, then compared
-    with the companions the index holds. Exit codes: 2 if Git, the index or any
-    document failed, else 1 if any companion was written or is not staged with
-    the expected bytes (``git add`` them and commit again), else 0. Nothing is
-    staged, and the DOCX and everything under ``.git`` are never written.
+    with the companions the index holds. For each DOCX the index deletes, the
+    old side of a rename included, its companions are removed from the work
+    tree where Git holds their exact bytes (``staged_deletion``). Exit codes: 2
+    if Git, the index or any document failed, else 1 if any companion was
+    written, removed or kept, or the index does not hold exactly the expected
+    companions (``git add`` them and commit again), else 0. Nothing is staged,
+    and the DOCX and everything under ``.git`` are never written.
     """
     try:
         links: list[str] = []
-        listing = staged(root, links)
-        index = index_files(root, OUTPUT) if listing else {}
+        deleted: list[str] = []
+        listing = staged(root, links, deleted)
+        index = index_files(root, OUTPUT) if listing or deleted else {}
+        entries: set[str] = set()
+        head: dict[str, str] = {}
+        protected: set[str] = set()
+        if deleted:
+            listed = index_entries(root, ".")
+            entries = {name for name, *_ in listed if name.startswith(f"{OUTPUT}/")}
+            head = head_files(root, OUTPUT)
+            protected = {fold(name) for document, *_ in listed if eligible(Path(document))
+                         for name in companion_names(root, document)}
     except ValueError as exc:  # Git missing, not a repository, or an unreadable index
         print(f"error: {exc}", file=sys.stderr)
         return 2
     for path in links:
         skipped(path)
-    if not listing:
+    if not listing and not deleted:
         print("No staged DOCX documents within this scope.")
         return 0
     status = 0
-    for path, oid in listing:
+    work: list[tuple[str, str | None]] = sorted([*listing, *((path, None) for path in deleted)])
+    for path, oid in work:
         try:
+            if oid is None:
+                status = max(status, staged_deletion(root, path, entries, head, index, protected))
+                continue
             result = extract(read_object(root, oid, MAX_PACKAGE_BYTES, "the index"))
             unstaged: list[str] = []
             for companion, content in zip(companions(root, root / path), result.outputs().values(), strict=True):

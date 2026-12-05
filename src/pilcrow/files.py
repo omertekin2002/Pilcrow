@@ -3,6 +3,7 @@
 import os
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -335,15 +336,17 @@ def changed(root: Path, base: str, head: str | None, links: list[str] | None = N
     return sorted(((status, path) for path, status in statuses.items() if eligible(Path(path))), key=lambda p: p[1])
 
 
-def staged(root: Path, links: list[str] | None = None) -> list[tuple[str, str]]:
+def staged(root: Path, links: list[str] | None = None, deleted: list[str] | None = None) -> list[tuple[str, str]]:
     """(path relative to ``root``, staged object ID) of each eligible DOCX staged within ``root``, by path.
 
     A DOCX is staged when the index adds or modifies it relative to ``HEAD``, or
     to nothing in a repository with no commits yet. There is no rename
-    detection, so a renamed document is listed under its new path, and a
-    deletion is not listed. Intent-to-add entries (``git add -N``) hold no
-    content yet and are not listed. A path staged as a symlink is never a
-    document: it is left out and appended, sorted, to ``links`` if given.
+    detection, so a renamed document is listed under its new path, and its old
+    path is a deletion. Each DOCX the index deletes, which was a regular file in
+    ``HEAD``, is not listed but appended, sorted, to ``deleted`` if given.
+    Intent-to-add entries (``git add -N``) hold no content yet and are not
+    listed. A path staged as a symlink is never a document: it is left out and
+    appended, sorted, to ``links`` if given.
     Read-only plumbing only: the index and work tree are never read or
     refreshed. Raises ValueError outside a Git work tree or if Git is missing.
     """
@@ -359,36 +362,73 @@ def staged(root: Path, links: list[str] | None = None) -> list[tuple[str, str]]:
     fields = [os.fsdecode(f) for f in (output or b"").split(b"\0") if f]
     found: list[tuple[str, str]] = []
     skipped: list[str] = []
+    gone: list[str] = []
     # Each record is ":OLDMODE NEWMODE OLDID NEWID STATUS" and then the path.
     for record, path in zip(fields[::2], fields[1::2], strict=True):
-        _, new_mode, _, new_id, status = record.removeprefix(":").split(" ")
-        if status[:1] not in ("A", "M", "T") or not eligible(Path(path)):
-            continue  # deleted (D), unmerged (U), or not a document
+        old_mode, new_mode, _, new_id, status = record.removeprefix(":").split(" ")
+        if not eligible(Path(path)):
+            continue
+        if status[:1] == "D":
+            if old_mode in REGULAR:  # a deleted symlink was never a document
+                gone.append(path)
+            continue
+        if status[:1] not in ("A", "M", "T"):
+            continue  # unmerged (U)
         if new_mode == LINK:
             skipped.append(path)
         elif new_mode in REGULAR:
             found.append((path, new_id))
     if links is not None:
         links.extend(sorted(skipped))
+    if deleted is not None:
+        deleted.extend(sorted(gone))
     return sorted(found)
 
 
-def index_files(root: Path, folder: str) -> dict[str, str]:
-    """The object ID of each regular file the index holds under ``folder``, by its path relative to ``root``.
+def index_entries(root: Path, folder: str) -> list[tuple[str, str, str, str]]:
+    """(path relative to ``root``, mode, object ID, stage) of each entry the index holds under ``folder``.
 
-    Only fully merged entries (stage 0) count. Read-only: ``--no-optional-locks``
+    Every entry counts, of any mode or stage. Read-only: ``--no-optional-locks``
     so the index is never refreshed or rewritten, and a literal pathspec.
     """
     listing = git_output(root, "--literal-pathspecs", "--no-optional-locks", "ls-files", "--stage", "-z",
                          "--", folder)
-    found: dict[str, str] = {}
+    found: list[tuple[str, str, str, str]] = []
     # Each record is "MODE OBJECT STAGE\tPATH", the path relative to the directory Git ran in.
     for record in (listing or b"").split(b"\0"):
         info, _, listed = record.partition(b"\t")
         if not record:
             continue
         mode, oid, stage = info.decode("ascii").split(" ")
-        if stage == "0" and mode in REGULAR:
+        found.append((os.fsdecode(listed), mode, oid, stage))
+    return found
+
+
+def index_files(root: Path, folder: str) -> dict[str, str]:
+    """The object ID of each regular file the index holds under ``folder``, by its path relative to ``root``.
+
+    Only fully merged entries (stage 0) count. Read-only, as ``index_entries``.
+    """
+    return {path: oid for path, mode, oid, stage in index_entries(root, folder) if stage == "0" and mode in REGULAR}
+
+
+def head_files(root: Path, folder: str) -> dict[str, str]:
+    """The object ID of each regular file ``HEAD`` holds under ``folder``, by its path relative to ``root``.
+
+    Empty on an unborn branch. Read-only plumbing; ``ls-tree`` takes ``folder``
+    as a literal path prefix relative to ``root``, and prints paths relative to it.
+    """
+    if git_output(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}") is None:
+        return {}
+    listing = git_output(root, "ls-tree", "-r", "-z", "HEAD", "--", folder)
+    found: dict[str, str] = {}
+    # Each record is "MODE TYPE OBJECT\tPATH".
+    for record in (listing or b"").split(b"\0"):
+        info, _, listed = record.partition(b"\t")
+        if not record:
+            continue
+        mode, _, oid = info.decode("ascii").split(" ")
+        if mode in REGULAR:
             found[os.fsdecode(listed)] = oid
     return found
 
@@ -404,6 +444,40 @@ def holds(root: Path, oid: str | None, content: bytes) -> bool:
     if size != len(content):
         return False
     return (git_output(root, "cat-file", "blob", oid) or b"") == content
+
+
+def fold(name: str) -> str:
+    """``name`` as a case-insensitive file system compares it: NFC-normalized and casefolded."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def remove_if_held(root: Path, name: str, oids: Iterable[str | None]) -> str | None:
+    """Delete the work-tree file ``name``, relative to ``root``, only if every blob in ``oids`` is exactly its bytes.
+
+    Git then still has the content, so ``git checkout`` restores it. Returns
+    None once removed, else why the file was kept. A symlink, on the path or
+    the file itself, or anything but a regular file, is never removed. Folders
+    the removal empties are removed too, up to but not including the ``.pilcrow``
+    folder holding the file.
+    """
+    path = root / name
+    if linked(path, root):
+        return "is a symlink"
+    if not path.is_file():
+        return "is not a regular file"
+    data = path.read_bytes()
+    if not all(holds(root, oid, data) for oid in dict.fromkeys(oids)):
+        return "has local edits"
+    path.unlink()
+    top = root / OUTPUT
+    for parent in path.parents:
+        if parent == top or top not in parent.parents:
+            break
+        try:
+            parent.rmdir()
+        except OSError:  # not empty
+            break
+    return None
 
 
 def same_content(root: Path, path: str, oid: str) -> bool:

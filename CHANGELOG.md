@@ -20,6 +20,13 @@ covers them all.
   `pilcrow-export` pre-commit hook runs it, so a commit writes the companions and
   stops until you `git add .pilcrow` and commit again; it never stages anything
   itself ([#154](https://github.com/omertekin2002/Pilcrow/issues/154)).
+- `pilcrow export --staged` also handles a DOCX the commit deletes or renames: it
+  removes the old companions from disk when Git holds their exact bytes, and exits 1
+  until their removal is staged, so a renamed document's companions commit as a
+  rename and `pilcrow check --all` passes afterwards. A companion with local edits,
+  or one that is untracked or a symlink, is kept and named. The `pilcrow-export`
+  hook now runs on every commit, so a commit that only deletes a DOCX is checked too
+  ([#156](https://github.com/omertekin2002/Pilcrow/issues/156)).
 
 ### Changed
 

@@ -35,6 +35,19 @@ def stage_line(path: str, *names: str, prefix: str = ".pilcrow/") -> str:
     return f"STAGE {path}: {companions}; git add them and commit again\n"
 
 
+def remove_line(path: str, *names: str) -> str:
+    companions = ", ".join(f".pilcrow/{path}{name}" for name in names)
+    return f"REMOVE {path}: {companions}; git add them and commit again\n"
+
+
+def keep_line(path: str, name: str, reason: str) -> str:
+    return f"KEEP {path}: .pilcrow/{path}{name} {reason}; delete or restore it, then commit again\n"
+
+
+def deleted_line(path: str) -> str:
+    return f"DELETED {path}: no companions left to remove\n"
+
+
 class ExportStagedTests(unittest.TestCase):
     def setUp(self) -> None:
         if shutil.which("git") is None:
@@ -74,11 +87,21 @@ class ExportStagedTests(unittest.TestCase):
         return result
 
     def staged(self, *args: str | Path, code: int, cwd: Path | None = None) -> str:
-        """Run ``export --staged``, check it left the index alone, and return its stdout."""
-        before = self.index()
+        """Run ``export --staged``, check it left the index, .git and the DOCX alone, and return its stdout."""
+        before, git, documents = self.index(), self.tree(self.repo / ".git"), self.documents()
         result = self.pilcrow("export", "--staged", *args, code=code, cwd=cwd)
         self.assertEqual(self.index(), before, "export --staged changed the index")
+        self.assertEqual(self.tree(self.repo / ".git"), git, "export --staged changed .git")
+        self.assertEqual(self.documents(), documents, "export --staged changed a DOCX")
         return lines(result.stdout)
+
+    def tree(self, top: Path) -> dict[str, bytes]:
+        """Every file under ``top``, with its bytes, by its path relative to ``top``."""
+        return {p.relative_to(top).as_posix(): p.read_bytes() for p in top.rglob("*") if p.is_file()}
+
+    def documents(self) -> dict[str, bytes]:
+        return {name: data for name, data in self.tree(self.repo).items()
+                if name.lower().endswith(".docx") and not name.startswith(".git/")}
 
     def index(self) -> tuple[str, bytes]:
         """What the index lists, and its bytes, read without refreshing it."""
@@ -159,17 +182,49 @@ class ExportStagedTests(unittest.TestCase):
         self.assert_companions("report.docx", content)
         self.assertEqual(self.staged(code=0), "FRESH report.docx" + FRESH)
 
-    def test_a_staged_rename_exports_the_new_path(self) -> None:
+    def test_a_staged_rename_exports_the_new_path_and_removes_the_old_companions(self) -> None:
         content = self.doc("old.docx", "Renamed text.")
         self.commit_with_companions("old.docx")
-        old = {suffix: self.companion("old.docx", suffix).read_bytes() for suffix in (PROSE, META)}
         self.git("mv", "old.docx", "new.docx")
-        self.assertEqual(self.staged(code=1), stage_line("new.docx", PROSE, META))
+        self.assertEqual(self.staged(code=1),
+                         stage_line("new.docx", PROSE, META) + remove_line("old.docx", PROSE, META))
         self.assert_companions("new.docx", content)
-        # The old companions are orphans for pilcrow check --all, not for this hook.
-        self.assertEqual({suffix: self.companion("old.docx", suffix).read_bytes() for suffix in old}, old)
+        self.assertFalse(self.companion("old.docx", PROSE).exists())
+        self.assertFalse(self.companion("old.docx", META).exists())
+        # Still refused until the removals are staged too.
+        self.assertEqual(self.staged(code=1),
+                         stage_line("new.docx", PROSE, META) + remove_line("old.docx", PROSE, META))
         self.git("add", ".pilcrow")
-        self.assertEqual(self.staged(code=0), "FRESH new.docx" + FRESH)
+        self.assertEqual(self.staged(code=0), "FRESH new.docx" + FRESH + deleted_line("old.docx"))
+        self.git("commit", "-q", "-m", "rename")
+        self.pilcrow("check", "--all", code=0)
+
+    def test_a_renamed_and_edited_document_commits_as_a_rename_of_its_companions(self) -> None:
+        kept = ("The first sentence stays.", "The supplier shall deliver the goods by the first of May.",
+                "Payment is due within thirty days of the invoice date.", "Either party may end this agreement in writing.")
+        self.doc("b c.docx", *kept, "The second sentence will change.")
+        self.commit_with_companions("b c.docx")
+        self.git("mv", "b c.docx", "b c v2.docx")
+        content = self.doc("b c v2.docx", *kept, "The second sentence has changed.")
+        self.git("add", "b c v2.docx")
+        self.assertEqual(self.staged(code=1),
+                         stage_line("b c v2.docx", PROSE, META) + remove_line("b c.docx", PROSE, META))
+        self.assertEqual(self.staged(code=1),
+                         stage_line("b c v2.docx", PROSE, META) + remove_line("b c.docx", PROSE, META))
+        self.assert_companions("b c v2.docx", content)
+        self.git("add", ".pilcrow")
+        self.assertEqual(self.staged(code=0), "FRESH b c v2.docx" + FRESH + deleted_line("b c.docx"))
+        self.git("commit", "-q", "-m", "rename and edit")
+        renames = self.git("diff", "-M", "--name-status", "HEAD~1", "HEAD", "--", ".pilcrow")
+        self.assertRegex(renames, r"(?m)^R\d+\t\.pilcrow/b c\.docx\.prose\.md\t\.pilcrow/b c v2\.docx\.prose\.md$")
+        diff = self.git("diff", "-M", "HEAD~1", "HEAD", "--", ".pilcrow")
+        self.assertIn("-The second sentence will change.", diff)
+        self.assertIn("+The second sentence has changed.", diff)
+        self.assertNotIn("-The first sentence stays.", diff)
+        clone = Path(self.temp.name) / "clone"
+        # As in the test repository: a Windows runner's global core.autocrlf would check the companions out as CRLF.
+        self.git("clone", "-q", "-c", "core.autocrlf=false", str(self.repo), str(clone))
+        self.pilcrow("check", "--all", code=0, cwd=clone)
 
     def test_unstaged_and_untracked_documents_are_ignored(self) -> None:
         self.doc("tracked.docx", "Committed.")
@@ -187,16 +242,146 @@ class ExportStagedTests(unittest.TestCase):
         self.assertEqual({suffix: self.companion("tracked.docx", suffix).read_bytes() for suffix in committed},
                          committed)
 
-    def test_nothing_staged_and_a_staged_deletion_write_nothing(self) -> None:
+    def test_nothing_staged_writes_nothing_with_one_diff(self) -> None:
         self.assertEqual(self.staged(code=0), NOTHING)
         self.doc("report.docx", "Text.")
         self.commit_with_companions("report.docx")
-        self.assertEqual(self.staged(code=0), NOTHING)
-        self.git("rm", "-q", "report.docx")
+        (self.repo / "notes.txt").write_text("not a document\n", encoding="utf-8")
+        self.git("add", "notes.txt")
+        self.git("commit", "-q", "-m", "notes")
+        self.git("rm", "-q", "notes.txt")
         before = sorted(p.relative_to(self.repo).as_posix() for p in self.repo.rglob("*") if ".git" not in p.parts)
         self.assertEqual(self.staged(code=0), NOTHING)
         after = sorted(p.relative_to(self.repo).as_posix() for p in self.repo.rglob("*") if ".git" not in p.parts)
         self.assertEqual(after, before)
+        # The always_run hook's no-op path: a probe and a single `git diff --cached`, nothing else.
+        trace = Path(self.temp.name) / "trace.txt"
+        self.env["GIT_TRACE"] = str(trace)
+        try:
+            self.assertEqual(lines(self.pilcrow("export", "--staged", code=0).stdout), NOTHING)
+        finally:
+            del self.env["GIT_TRACE"]
+        run = [line.split("built-in: git ", 1)[1].split(" ")[0] for line in trace.read_text(encoding="utf-8").splitlines()
+               if "built-in: git " in line]
+        self.assertEqual(run, ["rev-parse", "diff"])
+
+    def test_a_deleted_document_has_its_companions_removed_until_the_removal_is_staged(self) -> None:
+        self.doc("report.docx", "Text.")
+        self.doc("other.docx", "Untouched.")
+        self.commit_with_companions("report.docx", "other.docx")
+        other = {suffix: self.companion("other.docx", suffix).read_bytes() for suffix in (PROSE, META)}
+        self.git("rm", "-q", "report.docx")
+        self.assertEqual(self.staged(code=1), remove_line("report.docx", PROSE, META))
+        self.assertFalse(self.companion("report.docx", PROSE).exists())
+        self.assertFalse(self.companion("report.docx", META).exists())
+        self.assertTrue((self.repo / ".pilcrow").is_dir())
+        # A retry without staging is refused again; the index still holds the companions.
+        self.assertEqual(self.staged(code=1), remove_line("report.docx", PROSE, META))
+        self.git("add", ".pilcrow")
+        self.assertEqual(self.staged(code=0), deleted_line("report.docx"))
+        self.git("commit", "-q", "-m", "delete")
+        self.assertEqual({suffix: self.companion("other.docx", suffix).read_bytes() for suffix in other}, other)
+        self.pilcrow("check", "--all", code=0)
+        # git checkout restores what was removed.
+        self.git("checkout", "HEAD~1", "--", ".pilcrow/report.docx.prose.md")
+        self.assertTrue(self.companion("report.docx", PROSE).exists())
+
+    def test_removal_also_removes_emptied_folders_inside_pilcrow(self) -> None:
+        self.doc("chapters/one.docx", "Text.")
+        self.commit_with_companions("chapters/one.docx")
+        self.git("rm", "-q", "chapters/one.docx")
+        self.assertEqual(self.staged(code=1), remove_line("chapters/one.docx", PROSE, META))
+        self.assertFalse((self.repo / ".pilcrow" / "chapters").exists())
+        self.assertTrue((self.repo / ".pilcrow").is_dir())
+
+    def test_a_document_unstaged_but_kept_on_disk_keeps_its_companions(self) -> None:
+        self.doc("report.docx", "Text.")
+        self.commit_with_companions("report.docx")
+        companions = self.tree(self.repo / ".pilcrow")
+        self.git("rm", "-q", "--cached", "report.docx")
+        self.assertEqual(self.staged(code=1),
+                         "KEEP report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json still "
+                         "staged, but report.docx stays on disk; git rm --cached them, or git add report.docx, "
+                         "then commit again\n")
+        self.assertEqual(self.tree(self.repo / ".pilcrow"), companions)
+        self.git("rm", "-q", "--cached", "-r", ".pilcrow")
+        self.assertEqual(self.staged(code=0), "")
+        self.assertEqual(self.tree(self.repo / ".pilcrow"), companions)
+
+    def test_an_edited_or_untracked_orphan_companion_is_kept_and_named(self) -> None:
+        self.doc("report.docx", "Text.")
+        self.commit_with_companions("report.docx")
+        self.git("rm", "-q", "report.docx")
+        self.companion("report.docx", PROSE).write_bytes(b"edited by hand\n")
+        self.assertEqual(self.staged(code=1), remove_line("report.docx", META)
+                         + keep_line("report.docx", PROSE, "has local edits"))
+        self.assertEqual(self.companion("report.docx", PROSE).read_bytes(), b"edited by hand\n")
+        # Staged with the edit, the index no longer matches HEAD: still kept.
+        self.git("add", ".pilcrow")
+        self.assertEqual(self.staged(code=1), keep_line("report.docx", PROSE, "has local edits"))
+        # Untracked: no longer in the index, but still on disk.
+        self.git("rm", "-q", "--cached", ".pilcrow/report.docx.prose.md")
+        self.assertEqual(self.staged(code=1), keep_line("report.docx", PROSE, "is untracked"))
+        self.assertEqual(self.companion("report.docx", PROSE).read_bytes(), b"edited by hand\n")
+        self.companion("report.docx", PROSE).unlink()
+        self.assertEqual(self.staged(code=0), deleted_line("report.docx"))
+
+    def test_a_symlinked_orphan_companion_is_kept_and_named(self) -> None:
+        self.doc("report.docx", "Text.")
+        self.commit_with_companions("report.docx")
+        self.git("rm", "-q", "report.docx")
+        prose = self.companion("report.docx", PROSE)
+        target = Path(self.temp.name) / "outside.md"
+        target.write_bytes(prose.read_bytes())
+        prose.unlink()
+        try:
+            prose.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+        self.assertEqual(self.staged(code=1), remove_line("report.docx", META)
+                         + keep_line("report.docx", PROSE, "is a symlink"))
+        self.assertTrue(prose.is_symlink())
+        self.assertTrue(target.exists())
+
+    def test_a_case_only_rename_never_removes_the_new_companions(self) -> None:
+        # Simulated, so it runs on case-sensitive file systems too: a staged deletion
+        # of Thesis.docx and a staged, new thesis.docx.
+        self.doc("Thesis.docx", "The old capitalised name.")
+        self.commit_with_companions("Thesis.docx")
+        old = {suffix: self.companion("Thesis.docx", suffix).read_bytes() for suffix in (PROSE, META)}
+        self.git("rm", "-q", "--cached", "Thesis.docx")
+        (self.repo / "Thesis.docx").unlink()
+        content = self.doc("thesis.docx", "The new lower-case name.")
+        self.git("add", "thesis.docx")
+        self.assertEqual(self.staged(code=1), stage_line("thesis.docx", PROSE, META))
+        self.assert_companions("thesis.docx", content)
+        for suffix, data in old.items():
+            path = self.companion("Thesis.docx", suffix)
+            self.assertTrue(path.exists(), suffix)
+            if not os.path.samefile(path, self.companion("thesis.docx", suffix)):  # a case-sensitive file system
+                self.assertEqual(path.read_bytes(), data, suffix)
+
+    def test_root_limits_removal_to_its_own_companions(self) -> None:
+        self.doc("top.docx", "Outside the scope.")
+        self.doc("sub/inner.docx", "Inside the scope.")
+        self.pilcrow("export", "--all", code=0)
+        self.pilcrow("export", "--all", "--root", "sub", code=0)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "both")
+        top = self.tree(self.repo / ".pilcrow")
+        self.git("rm", "-q", "top.docx", "sub/inner.docx")
+        self.assertEqual(self.staged("--root", "sub", code=1), remove_line("inner.docx", PROSE, META))
+        self.assertEqual(self.tree(self.repo / ".pilcrow"), top)
+        self.assertFalse(self.companion("inner.docx", PROSE, root=self.repo / "sub").exists())
+
+    def test_plain_export_all_still_leaves_orphans(self) -> None:
+        self.doc("report.docx", "Text.")
+        self.commit_with_companions("report.docx")
+        self.git("rm", "-q", "report.docx")
+        companions = self.tree(self.repo / ".pilcrow")
+        result = self.pilcrow("export", "--all", code=1)
+        self.assertIn("ORPHAN", lines(result.stderr))
+        self.assertEqual(self.tree(self.repo / ".pilcrow"), companions)
 
     def test_a_malformed_staged_document_fails_and_the_others_are_still_exported(self) -> None:
         (self.repo / "bad.docx").write_bytes(b"not a zip")

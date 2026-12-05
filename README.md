@@ -207,7 +207,10 @@ their prose on the command line.
   repository: select a root inside the submodule.
 - `--all` reports orphan companions after source deletion/rename. Remove the old
   companion files manually if the deletion was intentional and commit those
-  deletions together. Export never automatically deletes review history files.
+  deletions together. Export never automatically deletes review history files,
+  except `export --staged`, which removes companions of a DOCX the commit deletes,
+  only when Git holds their exact bytes (see
+  [Refresh on commit](#refresh-on-commit-opt-in)).
   Explicit-file mode checks only selected inputs, not unrelated orphans.
 
 ## Check before committing
@@ -312,8 +315,10 @@ repos:
 It runs `pilcrow export --staged --root .` (added after v0.1.14;
 [CHANGELOG.md](CHANGELOG.md) names the release). For each DOCX the commit adds or changes, it reads the **staged**
 version, not your working copy, writes its companions under `.pilcrow/`, and
-stops the commit until the index holds exactly those companions. It never stages
-anything itself. The loop:
+stops the commit until the index holds exactly those companions. For each DOCX
+the commit deletes, including the old name of a renamed one, it removes the old
+companions from disk and stops the commit until their removal is staged too. It
+never stages anything itself. The loop:
 
 1. `git commit`: the hook writes the companions and stops the commit with
    `STAGE report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json; git add them and commit again`.
@@ -323,24 +328,58 @@ anything itself. The loop:
 Committing again without step 2 is refused again, even though the companions on
 disk are now fresh: what counts is what you commit.
 
+A rename (`git mv report.docx "report v2.docx"`, or a rename in your file manager
+followed by `git add -A`) goes through the same loop. The first commit writes the
+new companions, removes the old ones, and prints both:
+
+```text
+STAGE report v2.docx: .pilcrow/report v2.docx.prose.md, .pilcrow/report v2.docx.meta.json; git add them and commit again
+REMOVE report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json; git add them and commit again
+```
+
+`git add .pilcrow` stages the new companions and the removal of the old ones, and
+the next commit goes through. Because both land in one commit, `git diff -M` and
+GitHub show the prose companion as renamed, with your edited sentences, rather
+than as one file removed and another added. A deletion (`git rm report.docx`)
+works the same way, with only the `REMOVE` line; the hook runs on every commit,
+so a commit that only deletes a DOCX is caught too.
+
+The hook removes a companion only when the DOCX is gone from disk and Git holds
+the companion's exact bytes, both in the last commit and in the index, so
+`git checkout HEAD -- <companion>` always brings it back. Otherwise it keeps the
+file, names it, and stops the commit:
+
+- `KEEP report.docx: .pilcrow/report.docx.prose.md has local edits; delete or restore it, then commit again`:
+  the companion differs from what Git holds. The same `KEEP` line names a
+  companion that is untracked or a symlink.
+- If you unstage a DOCX but keep it on disk (`git rm --cached report.docx`), its
+  companions stay too, and the hook asks you to `git rm --cached` them as well
+  (or to `git add` the DOCX back).
+- A case-only rename (`Thesis.docx` to `thesis.docx`) never removes the new
+  companions, which on Windows and macOS are the same files as the old ones.
+
 What it does not do:
 
 - It has been tested with `git commit` and pre-commit, **not with GitHub
   Desktop**.
-- It only looks at DOCX files the commit adds or changes. Companions left behind
-  by a deleted or renamed DOCX are still caught by `pilcrow-check` (which runs
-  `--all`) and by the Action, not by this hook.
+- It only looks at DOCX files the commit adds, changes, deletes or renames.
+  Orphans already in your repository from earlier commits are caught by
+  `pilcrow-check` (which runs `--all`) and by the Action, not by this hook.
 - `pilcrow-check` stays the read-only default, and CI should keep the Action: a
   commit made without hooks (`git commit --no-verify`, another computer, a web
   edit) is checked only there.
 - If a companion already has unstaged edits of its own, pre-commit may roll back
   the hook's rewrite ("Stashed changes conflicted with hook auto-fixes"). The
-  commit is still refused; stage or discard those edits and commit again.
+  commit is still refused; stage or discard those edits and commit again. The
+  same warning appears when you commit again before staging a `REMOVE`: pre-commit
+  puts the removed companions back while the hook runs, then removes them again.
+  Nothing is lost; `git add .pilcrow` and commit again.
 
 `pilcrow export --staged` works the same without pre-commit. It exits 0 when every
-staged DOCX has its companions staged, 1 when any companion was written or still
-needs staging, and 2 on an error (an unreadable staged DOCX, or no Git
-repository), after processing the other documents. `--root` limits it to staged
+staged DOCX has its companions staged and no deleted DOCX has companions left in
+the index, 1 when any companion was written, removed or kept, or still needs
+staging, and 2 on an error (an unreadable staged DOCX, or no Git repository),
+after processing the other documents. `--root` limits it to staged
 documents under that folder and writes under its `.pilcrow/`. It cannot be
 combined with paths or `--all`.
 
