@@ -24,6 +24,7 @@ from .prose import PARAGRAPH_NUMBER
 
 MAX_DIFF_LINES = 2000
 MAX_TEXT = 80
+FORMATTING = "Strikethrough, superscript and subscript"
 BODY = "word/document.xml"
 CAVEAT = "No supported prose or review changes detected (not a complete document comparison)."
 CLOSING = "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison)."
@@ -1226,6 +1227,26 @@ def change_run(old: Entry, new: Entry, _: int, __: int) -> str | None:
     return None
 
 
+# Strikethrough, superscript and subscript
+
+
+def formatted(entry: Entry) -> str:
+    """'"5" after "The dose is 10"': a formatting entry's text, with its context when it has one."""
+    before = entry.get("before")
+    return short(entry.get("text")) + (f" after {short(before)}" if before else "")
+
+
+def describe_formatting(entry: Entry, _: int) -> str:
+    return f"{one_spaced(entry.get('kind'))}{where(entry.get('part'))}: {formatted(entry)}"
+
+
+def change_formatting(old: Entry, new: Entry, _: int, __: int) -> str | None:
+    """Word the same text in the same place changing kind, such as superscript → subscript."""
+    if not only_differs(old, new, "kind"):
+        return None
+    return f"~ {formatted(new)}{where(new.get('part'))}: {one_spaced(old.get('kind'))} → {one_spaced(new.get('kind'))}"
+
+
 @dataclass
 class Section:
     """One report section after the prose diff (moved prose, invisible changes or metadata): a title
@@ -1300,6 +1321,9 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
                entries_section(numbered_objects(objects_of(a, True)), numbered_objects(objects_of(b, True)),
                                describe_object, change_object, unnumbered),
                objects_of(a, True) != objects_of(b, True)),
+        notice(FORMATTING, entries_section(a.get("formatting", []), b.get("formatting", []),
+                                          describe_formatting, change_formatting),
+               a.get("formatting") != b.get("formatting")),
         notice("Charts, diagrams and embedded objects",
                entries_section(numbered_objects(objects_of(a, False)), numbered_objects(objects_of(b, False)),
                                describe_part_object, change_part_object, unnumbered),
@@ -1313,7 +1337,7 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
                + [f"+ added: {w}" for w in new_warnings if w not in old_warnings],
                old_warnings != new_warnings),
     ]
-    known = {"review", "hyperlinks", "fields", "images", "objects", "lists", "list_runs", "warnings"}
+    known = {"review", "hyperlinks", "fields", "images", "objects", "formatting", "lists", "list_runs", "warnings"}
     sections = [s for s in found if s is not None]
     sections += [Section("Metadata", [f"{key} changed"], inline=True)
                  for key in sorted((a.keys() | b.keys()) - known) if a.get(key) != b.get(key)]

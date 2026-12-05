@@ -589,7 +589,8 @@ The report starts with a unified diff of the prose (the `.prose.md` text, capped
 at 2,000 lines, aligned on lines that occur once in each version, as `git diff
 --patience` does, so a few edits to a long document show as just those lines), then one section per kind of review metadata that differs:
 comments, tracked changes, hyperlinks, fields, images, equations and symbols,
-charts, diagrams and embedded objects, lists, and coverage warnings. Entries are matched by content, not by position, and described in
+strikethrough, superscript and subscript, charts, diagrams and embedded objects,
+lists, and coverage warnings. Entries are matched by content, not by position, and described in
 words, for example `~ resolved comment by Ada on "first sentence.": "Please
 clarify."`, `~ link "Report": https://old.example → https://new.example`, or
 `~ list 1 level 0: bullet → decimal`. An edited equation reads `~ equation 1
@@ -600,6 +601,10 @@ diagram, embedded object, or imported chunk reads `~ chart 1 (word/document.xml)
 changed` or `~ embedded object 1 (Excel.Sheet.12, word/document.xml) changed`,
 and an edited diagram node or chart label also shows as its `-`/`+` lines in the
 `[Diagram]` or `[Chart]` block of the prose diff.
+Striking a clause reads `+ added strikethrough: "The tenant shall pay rent
+monthly."` (with `in footer` and the like outside the body), turning `10⁵` into `105`
+reads `- removed superscript: "5" after "The dose is 10"`, and the same text turned
+from superscript to subscript `~ "5" after "The dose is 10": superscript → subscript`.
 Edited image alt text reads `~ image 1 (word/document.xml) alt text: "A red cat"
 → "A blue dog"`, and edited WordArt text `~ WordArt 1 (word/document.xml):
 "SALE" → "CLOSED"`.
@@ -753,8 +758,8 @@ written as its code point, so `~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.` sh
 where the zero-width space went. Lookalike characters, such as a non-breaking
 hyphen (U+2011) for `-` or a Cyrillic `а` for a Latin `a`, are not detected.
 
-The report shows only what Pilcrow's extraction supports: formatting, layout,
-and anything else outside the prose and `.meta.json` are not compared, so "No
+The report shows only what Pilcrow's extraction supports: formatting (other than
+strikethrough, superscript and subscript), layout, and anything else outside the prose and `.meta.json` are not compared, so "No
 supported prose or review changes detected" is not a claim that the documents
 are identical. Like `textconv`, it accepts any file name, because Git passes
 temporary copies. Exit codes follow `diff`: 0 when nothing supported differs,
@@ -1036,6 +1041,17 @@ in `[Math: …]`, tracked-change text, comment text and comment anchors, so chan
 α to β shows in the prose diff. Symbols in other fonts (Wingdings, Webdings, …), and
 Symbol characters whose only Unicode equivalent is in the Private Use Area (the
 bracket and brace pieces), stay `[Unsupported sym]` in prose.
+Strikethrough, double strikethrough, superscript and subscript change what text
+means on the page (a struck clause reads as deleted; `10⁵` is not `105`), so they
+are recorded in metadata as `formatting` entries, each with its kind, text, part,
+and up to about 30 characters of the paragraph's text before it, while the prose
+stays the same. A struck clause or a lost superscript then makes companions stale
+and shows in `pilcrow review`. The key is written only when a document uses one of
+them. Each is resolved from direct formatting, character and paragraph styles, and
+document defaults; table-style run formatting, footnote and endnote reference
+marks, field codes and results, equations, and tracked deletions are left out.
+Bold, italic, underline, highlight, colour, fonts, raised or lowered text
+(`w:position`), and tracked formatting changes are still not compared.
 SmartArt diagram text is shown as an outline after its anchoring paragraph, so an
 edit to a node shows in the prose diff; layout, shapes, and formatting are not
 shown:
@@ -1144,8 +1160,8 @@ stale. From Word's comments-extended part, each comment also records whether it 
 `resolved` and, for a reply, `reply_to` (the position of its parent comment), so
 resolving, reopening, or replying to a comment makes companions stale too; both
 are `null` when the document does not say. Dates, rich formatting, and the
-`commentsIds.xml` and `commentsExtensible.xml` parts are not compared. Formatting-only edits can
-leave both companions unchanged and still matter in Word.
+`commentsIds.xml` and `commentsExtensible.xml` parts are not compared. Formatting-only edits other
+than strikethrough, superscript and subscript can leave both companions unchanged and still matter in Word.
 A document whose styles, numbering, or comments-extended relationship points to a
 missing part is an error (`missing related part …`), not a partial export.
 

@@ -39,6 +39,13 @@ covers them all.
   shows its review there instead of only `added` and `removed`. `outline` names
   both paths and the evidence and still publishes no document text
   ([#160](https://github.com/omertekin2002/Pilcrow/issues/160)).
+- Strikethrough, double strikethrough, superscript and subscript are recorded in
+  `.meta.json` under `formatting`, so striking a clause, or turning `10⁵` into `105`
+  or `H₂O` into `H2O`, makes `pilcrow check` report the document as stale, and
+  `pilcrow review` lists the change under **Strikethrough, superscript and
+  subscript**, for example `- removed superscript: "5" after "The dose is 10"`. The
+  prose is unchanged. Other formatting is still not compared
+  ([#162](https://github.com/omertekin2002/Pilcrow/issues/162)).
 
 ### Changed
 
@@ -46,6 +53,12 @@ covers them all.
   added or removed paragraph, and a line inside **Moved prose**, pairing it with the
   one old line that reads the same
   ([#151](https://github.com/omertekin2002/Pilcrow/issues/151)).
+
+### Upgrading
+
+- Documents that use strikethrough, double strikethrough, superscript or subscript
+  (ordinals such as "1st", chemical formulas, manually superscripted citations) get
+  a stale `.meta.json` once. Their prose doesn't change.
 
 ## v0.1.14 — 2026-12-05
 
