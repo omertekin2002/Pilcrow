@@ -314,14 +314,17 @@ comparing the work tree's copy, which holds only one side.
 - `pilcrow review` reports a block of prose as moved, under **Moved prose**, only
   when the move is unambiguous: at least two non-blank lines of the block occur
   exactly once in each version and are shown as removed in one place and added in
-  another, and those lines make up at least half of the block's non-blank lines on
-  each side. Lines that only open or close a table, row, cell, text box, note,
+  another, and those lines make up at least half of the non-blank lines from the
+  first to the last of them on each side. Lines that only open or close a table,
+  row, cell, text box, note,
   chart, diagram, header or footer, and `(empty)` placeholders, never count. A
   single moved line, a moved block whose lines also occur elsewhere (repeated
-  boilerplate), and a block mostly rewritten on the way are still shown only as
+  boilerplate), and a block mostly rewritten between its first and last such
+  line are still shown only as
   removed and added lines. A block runs from its first to its last such line,
   plus any removed and added lines right before or after it that pair up one to
-  one as edits of the same line (a renamed heading, an edited last sentence);
+  one as edits of the same line (a renamed heading, an edited last sentence),
+  however many there are, each listed under the move as a changed line;
   a sentence only added or only removed just before or after a moved paragraph
   is a separate `+` or `-` line in the diff, not part of the block.
   Moves of review metadata (comments, links, tracked changes) are still listed as

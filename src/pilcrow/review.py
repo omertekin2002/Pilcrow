@@ -1408,9 +1408,9 @@ HEADS = {"merge": "MERGE_HEAD", "rebase": "REBASE_HEAD", "cherry-pick": "CHERRY_
 Hunk = tuple[int, int, int, int]  # base lines i1:i2 became side lines j1:j2
 
 
-def hunks(base: list[str], side: list[str]) -> list[Hunk]:
-    """The changed blocks of ``side`` against ``base``, aligned as the prose diff aligns them."""
-    return [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in ProseLines(base, side).get_opcodes() if tag != "equal"]
+def hunks(base: list[str], side: list[str], marks: bool = False) -> list[Hunk]:
+    """The changed blocks of ``side`` against ``base``, aligned as the prose diff aligns them (see ``alignment``)."""
+    return [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in alignment(base, side, marks).get_opcodes() if tag != "equal"]
 
 
 def touches(lo: int, hi: int, hunk: Hunk) -> bool:
@@ -1430,7 +1430,7 @@ def side_range(lo: int, hi: int, changes: list[Hunk]) -> tuple[int, int]:
     return first[2] - (first[0] - lo), last[3] + (hi - last[1])
 
 
-def overlaps(base: str, ours: str, theirs: str) -> list[str]:
+def overlaps(base: str, ours: str, theirs: str, marks: bool = False) -> list[str]:
     """One block of lines per base range that both base → ours and base → theirs changed, cut at
     MAX_DIFF_LINES with a note; empty when no prose line was changed on both sides.
 
@@ -1438,7 +1438,8 @@ def overlaps(base: str, ours: str, theirs: str) -> list[str]:
     sides that share a base line, or an insertion at or next to the other's change, are one block.
     """
     b, o, t = base.splitlines(), ours.splitlines(), theirs.splitlines()
-    tagged = sorted([(h, 0) for h in hunks(b, o)] + [(h, 1) for h in hunks(b, t)], key=lambda x: (x[0][0], x[0][1], x[1]))
+    tagged = sorted([(h, 0) for h in hunks(b, o, marks)] + [(h, 1) for h in hunks(b, t, marks)],
+                    key=lambda x: (x[0][0], x[0][1], x[1]))
     # Sorted by base position, so each hunk either touches the last cluster or starts a new one.
     clusters: list[tuple[int, int, list[list[Hunk]]]] = []
     for hunk, side in tagged:
@@ -1487,7 +1488,7 @@ def build_conflict(base: Extraction, ours: Extraction, theirs: Extraction, marks
     theirs_titles = {s.title for s in other.sections}
     titles = list(dict.fromkeys(s.title for s in mine.sections
                                 if s.title in theirs_titles and s.title not in ("Invisible changes", MOVED)))
-    return Conflict(overlaps(base.prose, ours.prose, theirs.prose), titles, mine, other)
+    return Conflict(overlaps(base.prose, ours.prose, theirs.prose, marks), titles, mine, other)
 
 
 ROLES = {1: "base", 2: "ours", 3: "theirs"}  # what each index stage holds

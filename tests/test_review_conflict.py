@@ -93,6 +93,14 @@ class OverlapTests(unittest.TestCase):
         self.assertEqual(overlaps("a\n\nb\n", "a\nb\n", "a\nx\nb\n"),
                          ["~ base line 2:", "  base:", "  ours: (no lines)", "  theirs: x"])
 
+    def test_word_diff_aligns_as_its_side_reports_do(self) -> None:
+        # With marks, a side report aligns renumbered clauses as NumberedLines does; the overlap
+        # must use the same alignment, or both reports can change base line 1 while it says none did.
+        base = "1. The party shall pay.\n2. The party shall pay.\n3. The party shall pay.\n"
+        ours = "1. The party shall pay.\n2. The party shall pay.\n"
+        theirs = "1. The party may pay.\n2. The party shall pay.\n3. The party shall pay.\n"
+        self.assertEqual(overlaps(base, ours, theirs, marks=True)[0], "~ base line 1:")
+
     def test_the_list_is_capped(self) -> None:
         count = MAX_DIFF_LINES // 4 + 100  # each line changed on both sides gives four lines
         base = "".join(f"line {n}\nkeep {n}\n" for n in range(count))
