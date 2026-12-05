@@ -344,10 +344,15 @@ comparing the work tree's copy, which holds only one side.
   `~ line 1: Unicode normalization changed (the text is the same once composed)`.
   The list is a fixed table, so every Python gives the same result. The zero-width
   non-joiner and joiner (U+200C, U+200D) are never on it, because they change how
-  Persian, Indic and emoji text renders. Lines pair as in the prose diff, by
-  position inside a block of replaced lines with as many new lines as old ones, so
-  an invisible edit inside a block whose line count changed is not explained. A line with
-  any visible edit gets no entry. Lookalike characters (a non-breaking hyphen
+  Persian, Indic and emoji text renders. Lines pair by position inside a block of
+  replaced lines with as many new lines as old ones. In a block whose line count
+  changed, as when a paragraph was inserted or deleted next to the edited one, and
+  inside each **Moved prose** block, a new line pairs with an old line only by a
+  unique match: the two read the same once normalised and stripped, and that reading
+  occurs exactly once among the block's old lines and exactly once among its new
+  lines. So two identical paragraphs, one of which gained a zero-width space while
+  a paragraph was added beside them, stay unexplained. A line with any visible edit
+  gets no entry. Lookalike characters (a non-breaking hyphen
   U+2011 for `-`, a Cyrillic `а` for a Latin `a`, different quote marks) are not
   detected, nor are invisible characters in comments, link labels, alt text or
   other metadata. Companions are unchanged: `git diff` and GitHub Desktop still

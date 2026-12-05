@@ -612,6 +612,22 @@ class SummaryTests(unittest.TestCase):
         outline, _ = self.summarize(base, "outline")
         self.assertIn("- `a.docx` — changed: Prose changed, Invisible changes (1)\n", outline)
 
+    def test_invisible_edits_beside_added_paragraphs_and_in_moved_prose_are_counted(self) -> None:
+        """Issue #151: entries found beside an added paragraph or inside moved prose count in outline."""
+        moved = [f"Moved paragraph {k} talks about bananas." for k in range(3)]
+        rest = [f"Paragraph {k} stays put." for k in range(6)]
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, ["Alpha sentence here.", *moved, *rest])))
+        base = self.commit("first")
+        edited = [moved[0], moved[1].replace(" bananas", "\u200b bananas"), moved[2]]
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, ["Alpha sentence\u00ad here.", "A brand new paragraph.",
+                                                                *rest, *edited])))
+        self.commit("second")
+        full, _ = self.summarize(base, "full")
+        self.assertIn("### Invisible changes\n\n- `~` line 1\\: soft hyphen (U+00AD) added\n"
+                      "- `~` line 19\\: zero-width space (U+200B) added\n\n", full)
+        outline, _ = self.summarize(base, "outline")
+        self.assertIn("- `a.docx` — changed: Prose changed, Moved prose (1), Invisible changes (2)\n", outline)
+
     def test_moved_prose_is_shown_in_full_and_counted_in_outline(self) -> None:
         """Issue #145: a moved paragraph is a Moved prose block; outline counts blocks, without text."""
         moved = "The moved paragraph opens here. It closes here."

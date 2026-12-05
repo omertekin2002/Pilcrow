@@ -13,6 +13,35 @@ covers them all.
 
 ## Unreleased
 
+### Added
+
+- `pilcrow export --staged` exports each DOCX staged for the next commit from its
+  staged version, and exits 1 until its companions are staged too. The new opt-in
+  `pilcrow-export` pre-commit hook runs it, so a commit writes the companions and
+  stops until you `git add .pilcrow` and commit again; it never stages anything
+  itself ([#154](https://github.com/omertekin2002/Pilcrow/issues/154)).
+- `pilcrow export --staged` also handles a DOCX the commit deletes or renames: it
+  removes the old companions from disk when Git holds their exact bytes, and exits 1
+  until their removal is staged, so a renamed document's companions commit as a
+  rename and `pilcrow check --all` passes afterwards. A companion with local edits,
+  or one that is untracked or a symlink, is kept and named. The `pilcrow-export`
+  hook now runs on every commit, so a commit that only deletes a DOCX is checked too
+  ([#156](https://github.com/omertekin2002/Pilcrow/issues/156)).
+- `pilcrow review --rev … --all` pairs a removed and an added document: the same
+  file prints one `Renamed: OLD → NEW (identical file)` line, and a document
+  renamed and edited in one change is reviewed against its old self under a header
+  that says it was removed and added and compared as a likely rename, with how
+  many distinct body lines the two share. The bar is strict and documented in the
+  README; anything that misses it stays `Removed:`/`Added:`. `--no-renames` gives
+  the previous output ([#158](https://github.com/omertekin2002/Pilcrow/issues/158)).
+
+### Changed
+
+- `pilcrow review`'s **Invisible changes** section also explains a line next to an
+  added or removed paragraph, and a line inside **Moved prose**, pairing it with the
+  one old line that reads the same
+  ([#151](https://github.com/omertekin2002/Pilcrow/issues/151)).
+
 ## v0.1.14 — 2026-12-05
 
 ### Added

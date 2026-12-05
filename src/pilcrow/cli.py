@@ -8,30 +8,42 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from . import __version__
-from .extract import MAX_PACKAGE_BYTES, DocumentError, extract
+from .extract import MAX_PACKAGE_BYTES, DocumentError, Extraction, extract
 from .files import (
+    OUTPUT,
     TEXTCONV_CONFIG,
+    blob_ids,
     blob_location,
     changed,
     companions,
     conflict_stages,
     conflicted,
+    eligible,
+    fold,
     git_output,
+    head_files,
+    holds,
     in_progress,
+    index_entries,
+    index_files,
+    linked,
     merge_base,
     no_symlinks,
     orphaned,
     read_blob,
     read_object,
+    remove_if_held,
     resolve,
     revision_blob,
     select,
     setup,
     split_range,
     stage_name,
+    staged,
     unmerged_problem,
     write_if_changed,
 )
+from .renames import Candidate, Pair, Pairing, pair
 from .review import (
     FORMATS,
     build,
@@ -56,6 +68,13 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("paths", nargs="*", help="DOCX paths, relative to current directory")
         command.add_argument("--root", type=Path, default=Path.cwd(), help="scope and output root (default: current directory)")
         command.add_argument("--all", action="store_true", help="discover DOCX files recursively within --root")
+        if name == "export":
+            command.add_argument("--staged", action="store_true",
+                                 help="export each DOCX staged (added or modified) within --root from its staged "
+                                      "version, as a pre-commit hook, and remove the companions of each DOCX the "
+                                      "commit deletes or renames when Git holds their exact bytes; exit 1 until "
+                                      "the index holds exactly the companions the commit needs. Never stages anything")
+            command.set_defaults(usage_error=command.error)
     command = commands.add_parser("setup", help="opt in to LF text and conservative merge rules in .gitattributes")
     command.add_argument("--root", type=Path, default=Path.cwd())
     command.add_argument("--textconv", action="store_true",
@@ -66,7 +85,7 @@ def parser() -> argparse.ArgumentParser:
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
         usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--root ROOT] "
+              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
@@ -87,12 +106,17 @@ def parser() -> argparse.ArgumentParser:
                               "where an empty side means HEAD, so A.. is A..HEAD")
     command.add_argument("--all", action="store_true",
                          help="with --rev and no PATH: review every DOCX within --root that differs, in path order, "
-                              "listing added and removed documents in one line each (renames show as both); against "
+                              "listing added and removed documents in one line each; a removed and an added document "
+                              "with the same content are one Renamed line, and a pair whose body prose is clearly "
+                              "the most alike is compared as a likely rename (see --no-renames); against "
                               "the work tree, a document Git left conflicted is one line, not compared. "
                               "With --conflict: review every conflicted DOCX within --root")
     command.add_argument("--merge-base", action="store_true",
                          help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
+    command.add_argument("--no-renames", action="store_true",
+                         help="with --rev ... --all: never pair a removed document with an added one; list both "
+                              "as removed and added")
     command.add_argument("--root", type=Path, default=None,
                          help="with --all or --conflict --all: the scope to review (default: current directory)")
     command.add_argument("--conflict", action="store_true",
@@ -328,10 +352,41 @@ def skipped(name: str) -> None:
 
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
+IDENTICAL = "identical file"
+LIKELY = "removed and added; compared as a likely rename: {} of {} distinct body lines shared"
+
+
+def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], base: str,
+                   head: str | None) -> Pairing | None:
+    """Pair the removed and added documents of a ``review --all`` listing (see ``renames.pair``), or None.
+
+    Removed documents are read from ``base``; added ones from ``head``, or from
+    the work tree, where the files are hashed for their blob IDs in one Git
+    process. Without both a removed and an added document nothing is read and
+    the result is None.
+    """
+    removed = [path for letter, path in listing if letter == "D"]
+    added = [path for letter, path in listing if letter == "A"]
+    if not (removed and added):
+        return None
+    if head is None:
+        ids = {**ids, **blob_ids(root, added)}
+
+    def committed(commit: str, path: str) -> Extraction:
+        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
+
+    def worktree(path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    return pair([Candidate(path, ids.get(path), functools.partial(committed, base, path)) for path in removed],
+                [Candidate(path, ids.get(path), functools.partial(committed, head, path) if head is not None
+                           else functools.partial(worktree, path)) for path in added])
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
-               fork: bool = False, spelling: str | None = None) -> int:
+               fork: bool = False, spelling: str | None = None, renames: bool = True) -> int:
     """Review every eligible DOCX within ``root`` that differs between two sides; never write files.
 
     The old side is the first revision, or with ``fork`` its merge base with the
@@ -342,8 +397,12 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     error on stderr and the others are still reported. Against the work tree, a
     document with unmerged index entries is one line naming it conflicted, not
     compared, since the work-tree copy of a binary conflict is only one side.
+    With ``renames``, a removed and an added document that ``renames.pair``
+    pairs print as one entry at the added path: a Renamed line for an identical
+    file, or a review of the two compared as a likely rename. A document that
+    cannot be read for pairing stays added or removed, with a note on stderr.
     Exit codes: 2 if any revision or document could not be read, else 1 if any
-    document changed, was added, was removed or is conflicted, else 0.
+    document changed, was added, was removed, was paired or is conflicted, else 0.
     ``spelling`` is the Git range the revisions came from, if any, quoted in
     errors about a side.
     """
@@ -353,7 +412,8 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         commits, names = sides_of(root, revisions, fork, spelling)
         head = commits[1] if len(commits) == 2 else None
         links: list[str] = []
-        listing = changed(root, commits[0], head, links)
+        ids: dict[str, str] = {}
+        listing = changed(root, commits[0], head, links, ids)
         if head is None:  # the work tree: a conflicted document is listed as such, never compared
             linked_conflicts: list[str] = []  # stages all symlinks: no document on any side
             conflicts = {path for path, _ in conflicted(root, linked_conflicts)}
@@ -371,13 +431,38 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     if not listing:
         write("No DOCX documents changed.\n")
         return 0
+    pairs: dict[str, Pair] = {}
+    pairing = likely_renames(root, listing, ids, commits[0], head) if renames else None
+    if pairing is not None:
+        pairs = {found.added.path: found for found in pairing.pairs}
+        for candidate, problem in pairing.unreadable:
+            label = (f"{names[0]}:{prefix}{candidate.path}" if ("D", candidate.path) in listing
+                     else prefix + candidate.path if head is None else f"{names[1]}:{prefix}{candidate.path}")
+            print(f"note: {label}: not compared as a likely rename: {str(problem) or type(problem).__name__}",
+                  file=sys.stderr)
+    moved = {found.removed.path for found in pairs.values()}
     status = 0
     first = True
     for letter, path in listing:
         name = prefix + path
         old_label = f"{names[0]}:{name}"
         new_label = name if head is None else f"{names[1]}:{name}"
-        if letter == "C":
+        if letter == "D" and path in moved:
+            continue  # printed with the added document it pairs with
+        if letter == "A" and path in pairs:
+            found = pairs[path]
+            old_label = f"{names[0]}:{prefix}{found.removed.path}"
+            if found.identical:
+                printed = (f"## Renamed: {code(old_label)} → {code(new_label)} ({IDENTICAL})\n" if output == "markdown"
+                           else f"Renamed: {old_label} → {new_label} ({IDENTICAL})\n")
+            else:
+                report = build(found.removed.read(), found.added.read(), marks)
+                likely = LIKELY.format(found.shared, found.total)
+                printed = (markdown(report, old_label, new_label,
+                                    f"Review: {code(old_label)} → {code(new_label)} ({likely})")
+                           if output == "markdown" else f"Review: {old_label} → {new_label} ({likely})\n\n{text(report)}")
+            status = max(status, 1)
+        elif letter == "C":
             printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
                        else f"Conflicted: {name} (review it with {CONFLICT_HINT})\n")
             status = max(status, 1)
@@ -410,6 +495,120 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     return status
 
 
+def companion_names(root: Path, path: str) -> list[str]:
+    """The ``/``-separated paths, relative to ``root``, of the companions of the DOCX ``path``."""
+    return [companion.relative_to(root).as_posix() for companion in companions(root, root / path)]
+
+
+def staged_deletion(root: Path, path: str, entries: set[str], head: dict[str, str], index: dict[str, str],
+                    protected: set[str]) -> int:
+    """Remove the companions of ``path``, a DOCX the index deletes, from the work tree where that is safe.
+
+    A companion is removed only when the DOCX is gone from the work tree, the
+    companion is a regular file and both ``HEAD`` and the index hold its exact
+    bytes. One whose path, compared as a case-insensitive file system would,
+    is a companion of a DOCX the index holds is skipped: a case-only rename
+    must not lose the new companions. Returns 1 while the index still holds a
+    companion, or one is kept on disk, else 0. Git itself is never changed.
+    """
+    names = [name for name in companion_names(root, path) if fold(name) not in protected]
+    if os.path.lexists(root / path):
+        # Unstaged with `git rm --cached`: the DOCX stays, and so do its companions.
+        held = [name for name in names if name in entries]
+        if held:
+            print(f"KEEP {path}: {', '.join(held)} still staged, but {path} stays on disk; "
+                  f"git rm --cached them, or git add {path}, then commit again")
+            return 1
+        return 0
+    removed: list[str] = []
+    kept: list[tuple[str, str]] = []
+    for name in names:
+        companion = root / name
+        if not os.path.lexists(companion):
+            if name in entries:  # already removed, but its deletion is not staged yet
+                removed.append(name)
+            continue
+        reason = ("is a symlink" if linked(companion, root) else "is not a regular file" if not companion.is_file()
+                  else "is untracked" if name not in entries
+                  else remove_if_held(root, name, (head.get(name), index.get(name))))
+        if reason is None:
+            removed.append(name)
+        else:
+            kept.append((name, reason))
+    if removed:
+        print(f"REMOVE {path}: {', '.join(removed)}; git add them and commit again")
+    for name, reason in kept:
+        print(f"KEEP {path}: {name} {reason}; delete or restore it, then commit again")
+    if removed or kept:
+        return 1
+    if names:
+        print(f"DELETED {path}: no companions left to remove")
+    return 0
+
+
+def export_staged(root: Path) -> int:
+    """Refresh the companions of every DOCX staged within ``root`` from its staged version; never touch Git.
+
+    Each DOCX the index adds or modifies relative to ``HEAD`` is read from the
+    index, not the work tree, so its companions match what is being committed.
+    They are written to the work tree as ``export`` writes them, then compared
+    with the companions the index holds. For each DOCX the index deletes, the
+    old side of a rename included, its companions are removed from the work
+    tree where Git holds their exact bytes (``staged_deletion``). Exit codes: 2
+    if Git, the index or any document failed, else 1 if any companion was
+    written, removed or kept, or the index does not hold exactly the expected
+    companions (``git add`` them and commit again), else 0. Nothing is staged,
+    and the DOCX and everything under ``.git`` are never written.
+    """
+    try:
+        links: list[str] = []
+        deleted: list[str] = []
+        listing = staged(root, links, deleted)
+        index = index_files(root, OUTPUT) if listing or deleted else {}
+        entries: set[str] = set()
+        head: dict[str, str] = {}
+        protected: set[str] = set()
+        if deleted:
+            listed = index_entries(root, ".")
+            entries = {name for name, *_ in listed if name.startswith(f"{OUTPUT}/")}
+            head = head_files(root, OUTPUT)
+            protected = {fold(name) for document, *_ in listed if eligible(Path(document))
+                         for name in companion_names(root, document)}
+    except ValueError as exc:  # Git missing, not a repository, or an unreadable index
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for path in links:
+        skipped(path)
+    if not listing and not deleted:
+        print("No staged DOCX documents within this scope.")
+        return 0
+    status = 0
+    work: list[tuple[str, str | None]] = sorted([*listing, *((path, None) for path in deleted)])
+    for path, oid in work:
+        try:
+            if oid is None:
+                status = max(status, staged_deletion(root, path, entries, head, index, protected))
+                continue
+            result = extract(read_object(root, oid, MAX_PACKAGE_BYTES, "the index"))
+            unstaged: list[str] = []
+            for companion, content in zip(companions(root, root / path), result.outputs().values(), strict=True):
+                name = companion.relative_to(root).as_posix()
+                written = write_if_changed(companion, content, root)
+                if written or not holds(root, index.get(name), content):
+                    unstaged.append(name)
+            if unstaged:
+                print(f"STAGE {path}: {', '.join(unstaged)}; git add them and commit again")
+                status = max(status, 1)
+            else:
+                print(f"FRESH {path}: no normalized prose/review changes detected (not a complete document comparison)")
+            for warning in result.metadata["warnings"]:
+                print(f"warning: {path}: {warning}", file=sys.stderr)
+        except (OSError, ValueError, DocumentError) as exc:
+            print(f"error: {path}: {exc}", file=sys.stderr)
+            status = 2
+    return status
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # A piped stdout on Windows uses the ANSI code page; escape file names it
     # cannot encode, as stderr already does, instead of failing the document.
@@ -421,6 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "review":
         if args.conflict:
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
+                                             ("--no-renames", args.no_renames),
                                              ("--root", args.root is not None and not args.all)) if used]
             if given:
                 args.usage_error(f"--conflict reads both sides from the index; drop {', '.join(given)}")
@@ -453,7 +653,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.rev:
                 args.usage_error("--all needs --rev REV, as in git diff")
             root = Path.cwd() if args.root is None else args.root
-            return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling)
+            return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling,
+                              not args.no_renames)
+        if args.no_renames:
+            args.usage_error("--no-renames needs --rev REV --all")
         if args.merge_base:
             args.usage_error("--merge-base needs --all")
         if args.root is not None:
@@ -466,6 +669,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not root.is_dir():
         print(f"error: --root is not an existing directory: {root}", file=sys.stderr)
         return 2
+    if args.command == "export" and args.staged:
+        if args.paths or args.all:
+            args.usage_error("--staged selects the staged DOCX files itself; give no PATH or --all")
+        return export_staged(root)
     try:
         if args.command == "setup":
             updated, diff_driver = setup(root, args.textconv)

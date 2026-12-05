@@ -207,7 +207,10 @@ their prose on the command line.
   repository: select a root inside the submodule.
 - `--all` reports orphan companions after source deletion/rename. Remove the old
   companion files manually if the deletion was intentional and commit those
-  deletions together. Export never automatically deletes review history files.
+  deletions together. Export never automatically deletes review history files,
+  except `export --staged`, which removes companions of a DOCX the commit deletes,
+  only when Git holds their exact bytes (see
+  [Refresh on commit](#refresh-on-commit-opt-in)).
   Explicit-file mode checks only selected inputs, not unrelated orphans.
 
 ## Check before committing
@@ -223,7 +226,7 @@ save timestamps, and other ignored Word metadata. It does not use a DOCX-byte ha
 | Exit | Meaning |
 | --- | --- |
 | 0 | Successful export, or companions match the supported normalized view |
-| 1 | Missing/stale companions in `check`, or orphan companions in either command |
+| 1 | Missing/stale companions in `check`, orphan companions in either command, or companions not yet staged in `export --staged` |
 | 2 | Invalid selection, unreadable/malformed input, unsafe path, or write failure |
 
 Errors identify the file; remaining selected documents are processed after a
@@ -246,7 +249,8 @@ Pilcrow ships a [pre-commit](https://pre-commit.com) hook and a GitHub Action, s
 document repository can refuse stale companions locally and in CI. Both only run
 `pilcrow check --all`: they never export, stage, or rewrite files. When either
 fails, run `pilcrow export` yourself and commit the DOCX and its companions
-together.
+together. A second, opt-in hook writes the companions for you at commit time; see
+[Refresh on commit](#refresh-on-commit-opt-in).
 
 Pin both to a Pilcrow release tag (see the repository's Releases). The hook and
 action first shipped in v0.1.3. The snippets in this README name the latest
@@ -294,6 +298,90 @@ jobs:
 The action installs Pilcrow from the tagged source into a private virtual
 environment and fails with Pilcrow's exit code: 1 for missing, stale or orphan
 companions, 2 for errors.
+
+### Refresh on commit (opt-in)
+
+The `pilcrow-export` hook exports for you when you commit, so you don't have to
+remember `pilcrow export`. Add it next to, or instead of, `pilcrow-check`:
+
+```yaml
+repos:
+  - repo: https://github.com/omertekin2002/Pilcrow
+    rev: v0.1.14
+    hooks:
+      - id: pilcrow-export
+```
+
+It runs `pilcrow export --staged --root .` (added after v0.1.14;
+[CHANGELOG.md](CHANGELOG.md) names the release). For each DOCX the commit adds or changes, it reads the **staged**
+version, not your working copy, writes its companions under `.pilcrow/`, and
+stops the commit until the index holds exactly those companions. For each DOCX
+the commit deletes, including the old name of a renamed one, it removes the old
+companions from disk and stops the commit until their removal is staged too. It
+never stages anything itself. The loop:
+
+1. `git commit`: the hook writes the companions and stops the commit with
+   `STAGE report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json; git add them and commit again`.
+2. Review the companions if you like, then stage them: `git add .pilcrow`.
+3. Commit again. The hook prints `FRESH` and lets the commit through.
+
+Committing again without step 2 is refused again, even though the companions on
+disk are now fresh: what counts is what you commit.
+
+A rename (`git mv report.docx "report v2.docx"`, or a rename in your file manager
+followed by `git add -A`) goes through the same loop. The first commit writes the
+new companions, removes the old ones, and prints both:
+
+```text
+STAGE report v2.docx: .pilcrow/report v2.docx.prose.md, .pilcrow/report v2.docx.meta.json; git add them and commit again
+REMOVE report.docx: .pilcrow/report.docx.prose.md, .pilcrow/report.docx.meta.json; git add them and commit again
+```
+
+`git add .pilcrow` stages the new companions and the removal of the old ones, and
+the next commit goes through. Because both land in one commit, `git diff -M` and
+GitHub show the prose companion as renamed, with your edited sentences, rather
+than as one file removed and another added. A deletion (`git rm report.docx`)
+works the same way, with only the `REMOVE` line; the hook runs on every commit,
+so a commit that only deletes a DOCX is caught too.
+
+The hook removes a companion only when the DOCX is gone from disk and Git holds
+the companion's exact bytes, both in the last commit and in the index, so
+`git checkout HEAD -- <companion>` always brings it back. Otherwise it keeps the
+file, names it, and stops the commit:
+
+- `KEEP report.docx: .pilcrow/report.docx.prose.md has local edits; delete or restore it, then commit again`:
+  the companion differs from what Git holds. The same `KEEP` line names a
+  companion that is untracked or a symlink.
+- If you unstage a DOCX but keep it on disk (`git rm --cached report.docx`), its
+  companions stay too, and the hook asks you to `git rm --cached` them as well
+  (or to `git add` the DOCX back).
+- A case-only rename (`Thesis.docx` to `thesis.docx`) never removes the new
+  companions, which on Windows and macOS are the same files as the old ones.
+
+What it does not do:
+
+- It has been tested with `git commit` and pre-commit, **not with GitHub
+  Desktop**.
+- It only looks at DOCX files the commit adds, changes, deletes or renames.
+  Orphans already in your repository from earlier commits are caught by
+  `pilcrow-check` (which runs `--all`) and by the Action, not by this hook.
+- `pilcrow-check` stays the read-only default, and CI should keep the Action: a
+  commit made without hooks (`git commit --no-verify`, another computer, a web
+  edit) is checked only there.
+- If a companion already has unstaged edits of its own, pre-commit may roll back
+  the hook's rewrite ("Stashed changes conflicted with hook auto-fixes"). The
+  commit is still refused; stage or discard those edits and commit again. The
+  same warning appears when you commit again before staging a `REMOVE`: pre-commit
+  puts the removed companions back while the hook runs, then removes them again.
+  Nothing is lost; `git add .pilcrow` and commit again.
+
+`pilcrow export --staged` works the same without pre-commit. It exits 0 when every
+staged DOCX has its companions staged and no deleted DOCX has companions left in
+the index, 1 when any companion was written, removed or kept, or still needs
+staging, and 2 on an error (an unreadable staged DOCX, or no Git repository),
+after processing the other documents. `--root` limits it to staged
+documents under that folder and writes under its `.pilcrow/`. It cannot be
+combined with paths or `--all`.
 
 ### Review report in the job summary (optional)
 
@@ -647,6 +735,9 @@ U+2066–U+2069), and differences in Unicode normalization (`Unicode normalizati
 changed (the text is the same once composed)`). The zero-width non-joiner and
 joiner (U+200C, U+200D) are not on the list: they change how Persian, Indic and
 emoji text renders, so adding or removing one is an ordinary change. A sentence
+is explained also when a paragraph was added or removed next to it, and inside
+**Moved prose**; there it is matched only to the one old sentence that reads the
+same, never when two sentences on either side read alike. A sentence
 that also has a visible edit gets no entry, and the change still counts as one
 (exit code 1). With `--word-diff`, each of these characters inside a mark is
 written as its code point, so `~ It serves [-coffee-]{+cof⟨U+200B⟩fee+}.` shows
@@ -682,8 +773,8 @@ It lists the changed documents with Git and prints one report per document, in
 path order, each headed by its path in the repository, such as
 `Review: main:docs/a.docx → docs/a.docx`. A document that was added or removed
 gets a single line, `Added: docs/c.docx` or `Removed: main:docs/d.docx` (a
-heading in Markdown). Renames are not detected, so a renamed document shows as
-removed and added. A symlink named `*.docx` is not a document: a side where
+heading in Markdown), unless the two are paired as a rename (see **Renamed
+documents** below). A symlink named `*.docx` is not a document: a side where
 the path is a link counts as having none, so a link on both sides is not listed,
 a document replaced by a link is removed and the reverse is added, and each such
 path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
@@ -714,8 +805,38 @@ work as above.
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
 reported. It exits 2 if any revision or document could not be read, 1 if any
-document changed, was added, was removed or is conflicted, and 0 otherwise. When no document
+document changed, was added, was removed, was paired or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
+
+**Renamed documents.** Git lists a renamed document as removed and added, and
+its own rename detection can't be trusted for DOCX: it compares whole packages,
+where the styles and theme of a shared template outweigh the text, so it pairs
+unrelated documents built from one template. Pilcrow pairs a removed and an
+added document itself, and prints the pair once, at the new path's place in the
+listing:
+
+- **The same file** (the same Git blob, and no other removed or added document
+  with it) prints one line and no report, with exit 1:
+  `Renamed: main:docs/a.docx → docs/b.docx (identical file)`.
+- **Otherwise, a likely rename** is an inference from the body prose: the
+  distinct non-blank lines of each document's body, leaving out header and
+  footer blocks and lines that only open or close a block. The pair needs at
+  least 2 lines in common; a character-weighted similarity (the characters of
+  the shared lines over those of all lines) of at least 0.6; each document must
+  be the other's single best match, ahead of the runner-up for either one by at
+  least 0.15. It is then reviewed like a changed document, under a header that
+  states the evidence and never calls it a rename:
+  `Review: main:docs/a.docx → docs/a v2.docx (removed and added; compared as a likely rename: 41 of 43 distinct body lines shared)`.
+  The exit is at least 1, since the path changed.
+- **Nothing else is paired:** a copy (two added documents for one removed),
+  near-equal candidates, documents that share only a title line or their
+  headers and footers, or any comparison when more than 50 removed or more than
+  50 added documents are left after matching identical files. A document that
+  the comparison reads but cannot read stays added or removed, with a `note: …`
+  on stderr; it does not make the exit 2.
+- **`--no-renames`** turns pairing off and lists both documents as removed and
+  added, as v0.1.14 and earlier do. It needs `--rev … --all` (added after
+  v0.1.14).
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).
@@ -827,7 +948,7 @@ with), a stage is not a regular file (a symlink or submodule), or a stage cannot
 be read (for example a Git LFS pointer); an exit of 2 prints no report. Rename
 conflicts are not paired: only the stages Git leaves at the path you name are
 read. `--conflict` takes one path and cannot be combined with `--rev`,
-`--merge-base` or `--root`. It writes nothing and does not resolve the conflict.
+`--merge-base`, `--no-renames` or `--root`. It writes nothing and does not resolve the conflict.
 
 To review every conflicted document at once, give `--all` instead of a path
 (`--conflict --all` also first shipped in v0.1.14):
@@ -850,7 +971,7 @@ and the others are still reported. When nothing in scope is conflicted, it
 prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
 document could not be reviewed, 1 if any report shows a change or a side
 deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with
-a path, `--rev` or `--merge-base`.
+a path, `--rev`, `--merge-base` or `--no-renames`.
 
 ## Coverage and maintenance
 
@@ -1066,7 +1187,9 @@ runs `ruff check .` and strict `mypy`, and a packaging check that builds the sdi
 and wheel, runs `twine check`, and runs the installed wheel. An `enforce` job
 builds a fixture document repository with `scripts/make_fixture_repo.py` and checks
 that the action (`uses: ./`) and the pre-commit hook (`pre-commit try-repo`) pass
-with fresh companions and fail after the DOCX changes without re-export. The release workflow
+with fresh companions and fail after the DOCX changes without re-export. It also
+installs the `pilcrow-export` hook from the checkout and checks that real `git
+commit`s of a new DOCX are refused until the companions the hook wrote are staged. The release workflow
 below still runs the suite again before publishing.
 
 Every push to `main` runs `.github/workflows/publish.yml`. Release runs are queued

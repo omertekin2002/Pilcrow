@@ -14,13 +14,24 @@ import unittest
 from pathlib import Path
 
 try:
-    from .test_cli import PROJECT, make_docx, paragraph
+    from .test_cli import PROJECT, R, W, make_docx, paragraph
     from .test_textconv import tree
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
-    from test_cli import PROJECT, make_docx, paragraph  # type: ignore[no-redef]
+    from test_cli import PROJECT, R, W, make_docx, paragraph  # type: ignore[no-redef]
     from test_textconv import tree  # type: ignore[no-redef]
 
 NONE = "No DOCX documents changed.\n"
+LIKELY = "removed and added; compared as a likely rename: {} of {} distinct body lines shared"
+# A stand-in for the parts a Word template supplies, which can dominate a package: Git's own rename
+# detection may pair two documents built from one template, whatever their text.
+STYLES = f'<w:styles xmlns:w="{W}">' + "".join(
+    f'<w:style w:type="paragraph" w:styleId="Style{n}"><w:name w:val="Template style {n}"/>'
+    '<w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr></w:style>' for n in range(300)) + "</w:styles>"
+STYLES_REL = f'<Relationship Id="styles" Type="{R}/styles" Target="styles.xml"/>'
+CLAUSES = ("The supplier shall deliver the goods within thirty days of the order.",
+           "Payment is due within fourteen days of the invoice date.",
+           "Either party may end this agreement with ninety days' written notice.",
+           "This agreement is governed by the laws of England and Wales.")
 
 
 class ReviewAllTests(unittest.TestCase):
@@ -124,13 +135,227 @@ class ReviewAllTests(unittest.TestCase):
         result = self.pilcrow("review", "--rev", "main", "--all", "--root", "missing", code=2)
         self.assertIn(b"--root is not an existing directory", result.stderr)
 
-    def test_a_rename_is_removed_and_added(self) -> None:
+    def test_a_pure_rename_is_one_renamed_line(self) -> None:
         self.doc("old.docx", "Same text.")
         self.commit("first")
         self.git("mv", "old.docx", "new.docx")
+        before = self.state()
+        # Against the work tree, the new file is hashed as Git would store it.
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1),
+                         "Renamed: HEAD:old.docx → new.docx (identical file)\n")
+        self.assertEqual(self.state(), before)
         self.commit("rename")
         self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1),
+                         "Renamed: HEAD~1:old.docx → HEAD:new.docx (identical file)\n")
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", "--format", "markdown", code=1),
+                         "## Renamed: `HEAD~1:old.docx` → `HEAD:new.docx` (identical file)\n")
+        # --no-renames lists both, as before.
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", "--no-renames", code=1),
                          "Added: HEAD:new.docx\n\nRemoved: HEAD~1:old.docx\n")
+
+    def blob_file(self, spec: str, name: str) -> Path:
+        """The blob ``spec`` (REV:PATH) written to a file outside the repository, to review on its own."""
+        target = self.outside / name
+        target.write_bytes(subprocess.run(["git", "show", spec], cwd=self.repo, env=self.env, capture_output=True,
+                                          check=True, timeout=60).stdout)
+        return target
+
+    def test_a_rename_with_an_edit_is_compared_as_a_likely_rename(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        self.commit("first")
+        self.git("mv", "a.docx", "a v2.docx")
+        self.doc("a v2.docx", *CLAUSES[:3], "This agreement is governed by the laws of Scotland.")
+        likely = LIKELY.format(3, 5)
+        # Against the work tree: staged with git mv, or only moved on disk (deleted and untracked).
+        printed = self.out("--rev", "HEAD", "--all", code=1)
+        self.assertTrue(printed.startswith(f"Review: HEAD:a.docx → a v2.docx ({likely})\n\n"), printed)
+        self.assertIn("-This agreement is governed by the laws of England and Wales.", printed)
+        self.assertIn("+This agreement is governed by the laws of Scotland.", printed)
+        self.git("reset", "-q")
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1), printed)
+        self.commit("rename and edit")
+        printed = self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
+        # The report is the one reviewing the two files directly prints, after its header.
+        single = self.out(self.blob_file("HEAD~1:a.docx", "old.docx"), self.blob_file("HEAD:a v2.docx", "new.docx"),
+                          code=1)
+        self.assertEqual(printed, f"Review: HEAD~1:a.docx → HEAD:a v2.docx ({likely})\n" + self.body(single))
+        self.assertNotIn("Renamed", printed)
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1), printed)  # repeatable
+        printed = self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", "--format", "markdown", code=1)
+        self.assertTrue(printed.startswith(f"## Review: `HEAD~1:a.docx` → `HEAD:a v2.docx` ({likely})\n\n"),
+                        printed)
+        self.assertIn("+This agreement is governed by the laws of Scotland.", printed)
+        self.assertEqual(self.out("--rev", "HEAD~1..HEAD", "--all", "--no-renames", code=1),
+                         "Added: HEAD:a v2.docx\n\nRemoved: HEAD~1:a.docx\n")
+
+    def test_a_pair_under_a_root_or_from_a_merge_base_is_named_by_its_repository_path(self) -> None:
+        self.doc("sub/a.docx", *CLAUSES)
+        self.commit("first")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("mv", "sub/a.docx", "sub/b.docx")
+        self.doc("sub/b.docx", *CLAUSES[1:], "A new last clause.")
+        self.commit("rename and edit")
+        self.git("checkout", "-q", "main")
+        self.doc("sub/other.docx", "Added on main since the fork.")
+        self.commit("main moves on")
+        fork = self.git("rev-parse", "--short", "main~1").strip()
+        for args in (("--rev", "main...feature"), ("--rev", "main", "--rev", "feature", "--merge-base")):
+            with self.subTest(args=args):
+                printed = self.out(*args, "--all", "--root", "sub", code=1)
+                self.assertTrue(printed.startswith(
+                    f"Review: {fork}:sub/a.docx → feature:sub/b.docx ({LIKELY.format(3, 5)})\n\n"), printed)
+                self.assertNotIn("other.docx", printed)
+        # From inside the folder, against the work tree, with a rename made only on disk.
+        self.git("checkout", "-q", "feature")
+        os.replace(self.repo / "sub" / "b.docx", self.repo / "sub" / "c.docx")
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1, cwd=self.repo / "sub"),
+                         "Renamed: HEAD:sub/b.docx → sub/c.docx (identical file)\n")
+
+    def test_a_pair_prints_at_its_new_path(self) -> None:
+        self.doc("c.docx", "To be removed.")
+        self.doc("m.docx", "Before.")
+        self.doc("z.docx", *CLAUSES)
+        self.commit("first")
+        (self.repo / "c.docx").unlink()
+        (self.repo / "z.docx").unlink()
+        self.doc("a.docx", "Brand new.")
+        self.doc("b.docx", *CLAUSES[1:], "A new last clause.")
+        self.doc("m.docx", "After.")
+        self.commit("second")
+        printed = self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
+        headers = [line for line in printed.splitlines() if line.startswith(("Review: ", "Added: ", "Removed: "))]
+        self.assertEqual(headers, ["Added: HEAD:a.docx",
+                                   f"Review: HEAD~1:z.docx → HEAD:b.docx ({LIKELY.format(3, 5)})",
+                                   "Removed: HEAD~1:c.docx",
+                                   "Review: HEAD~1:m.docx → HEAD:m.docx"])
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1), printed)
+
+    def test_documents_that_only_look_alike_stay_removed_and_added(self) -> None:
+        cases = {
+            # Two documents from one template, sharing only their title line.
+            "same template": (lambda path: make_docx(self.repo / path, paragraph("Agreement") + "".join(
+                paragraph(c) for c in CLAUSES), extra={"word/styles.xml": STYLES}, relationships=STYLES_REL),
+                lambda path: make_docx(self.repo / path, paragraph("Agreement") + "".join(paragraph(c) for c in (
+                    "The tenant shall pay rent monthly in advance.", "The landlord shall keep the roof in repair.",
+                    "Pets are not allowed without written consent.")), extra={"word/styles.xml": STYLES},
+                    relationships=STYLES_REL)),
+            # Forty paragraphs replaced by two of them.
+            "forty to two": (lambda path: self.doc(path, *(f"Paragraph {n} of the long report." for n in range(40))),
+                             lambda path: self.doc(path, "Paragraph 3 of the long report.",
+                                                   "Paragraph 17 of the long report.")),
+            # The same header and footer around different bodies: counted, they would make the pair.
+            "headers and footers": (lambda path: self.framed(path, "Dear Sam."),
+                                    lambda path: self.framed(path, "Dear Kim.")),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                self.git("rm", "-q", "-r", "--ignore-unmatch", ".")
+                old("old.docx")
+                self.commit(f"{name}: old")
+                (self.repo / "old.docx").unlink()
+                new("new.docx")
+                self.commit(f"{name}: new")
+                self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1),
+                                 "Added: HEAD:new.docx\n\nRemoved: HEAD~1:old.docx\n")
+
+    def framed(self, path: str, *sentences: str) -> None:
+        """A document with a two-line header and a one-line footer around ``sentences``."""
+        header = f'<w:hdr xmlns:w="{W}">{paragraph("Northwind Trading Company Limited")}{paragraph("12 Harbour Road, Portsmouth")}</w:hdr>'
+        footer = f'<w:ftr xmlns:w="{W}">{paragraph("Confidential: for the named recipient only")}</w:ftr>'
+        relationships = (f'<Relationship Id="h" Type="{R}/header" Target="header1.xml"/>'
+                         f'<Relationship Id="f" Type="{R}/footer" Target="footer1.xml"/>')
+        body = "".join(paragraph(s) for s in sentences) + (
+            '<w:sectPr><w:headerReference w:type="default" r:id="h"/>'
+            '<w:footerReference w:type="default" r:id="f"/></w:sectPr>')
+        make_docx(self.repo / path, body, extra={"word/header1.xml": header, "word/footer1.xml": footer},
+                  relationships=relationships)
+
+    def test_ambiguous_candidates_pair_nothing(self) -> None:
+        self.doc("old.docx", *CLAUSES)
+        self.commit("first")
+        (self.repo / "old.docx").unlink()
+        # Two near-equal edits: neither beats the other by the margin.
+        self.doc("one.docx", *CLAUSES[:3], "This agreement is governed by Irish law.")
+        self.doc("two.docx", *CLAUSES[:3], "This agreement is governed by Dutch law.")
+        self.commit("two edits")
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1),
+                         "Removed: HEAD~1:old.docx\n\nAdded: HEAD:one.docx\n\nAdded: HEAD:two.docx\n")
+        # Two identical copies of the removed document: a copy, not a rename.
+        self.git("rm", "-q", "one.docx", "two.docx")
+        self.git("checkout", "HEAD~1", "--", "old.docx")
+        self.commit("restore")
+        shutil.copyfile(self.repo / "old.docx", self.repo / "copy 1.docx")
+        shutil.copyfile(self.repo / "old.docx", self.repo / "copy 2.docx")
+        (self.repo / "old.docx").unlink()
+        self.commit("copies")
+        self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1),
+                         "Added: HEAD:copy 1.docx\n\nAdded: HEAD:copy 2.docx\n\nRemoved: HEAD~1:old.docx\n")
+
+    def test_more_than_fifty_candidates_are_not_compared(self) -> None:
+        for n in range(51):
+            self.doc(f"docs/{n:02}.docx", f"Only in document {n}.", f"Nothing else in {n}.")
+        self.doc("a.docx", *CLAUSES)
+        self.commit("first")
+        shutil.rmtree(self.repo / "docs")
+        self.git("mv", "a.docx", "b.docx")
+        self.doc("b.docx", *CLAUSES[1:], "A new last clause.")
+        self.commit("second")
+        printed = self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(printed, self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", "--no-renames", code=1))
+        self.assertTrue(printed.startswith("Removed: HEAD~1:a.docx\n\nAdded: HEAD:b.docx\n\n"), printed)
+        # With fifty, they are.
+        self.git("checkout", "-q", "HEAD~1", "--", "docs/49.docx", "docs/50.docx")
+        self.commit("fifty")
+        printed = self.out("--rev", "HEAD~2", "--rev", "HEAD", "--all", code=1)
+        self.assertTrue(printed.startswith(f"Review: HEAD~2:a.docx → HEAD:b.docx ({LIKELY.format(3, 5)})\n"),
+                        printed)
+
+    def test_an_unreadable_candidate_stays_added_or_removed_with_a_note(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        self.commit("first")
+
+        def note(result: subprocess.CompletedProcess[bytes], label: str) -> None:
+            (line,) = result.stderr.decode("utf-8").splitlines()
+            self.assertTrue(line.startswith(f"note: {label}: not compared as a likely rename: cannot read DOCX"), line)
+
+        # An unreadable work-tree file on the added side.
+        (self.repo / "a.docx").unlink()
+        (self.repo / "bad.docx").write_bytes(b"not a zip")
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:a.docx\n\nAdded: bad.docx\n")
+        note(result, "bad.docx")
+        # A committed one on the added side,
+        self.commit("second")
+        result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD~1:a.docx\n\nAdded: HEAD:bad.docx\n")
+        note(result, "HEAD:bad.docx")
+        # and on the removed side.
+        (self.repo / "bad.docx").unlink()
+        self.doc("good.docx", *CLAUSES)
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:bad.docx\n\nAdded: good.docx\n")
+        note(result, "HEAD:bad.docx")
+
+    def test_a_symlink_beside_a_removed_document_is_never_read(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        self.commit("first")
+        (self.outside / "target.docx").write_bytes((self.repo / "a.docx").read_bytes())
+        (self.repo / "a.docx").unlink()
+        self.link("b.docx", str(self.outside / "target.docx"))
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:a.docx\n")
+        self.notes(result, "b.docx")
+
+    def test_no_renames_needs_rev_and_all(self) -> None:
+        self.doc("a.docx", "Text.")
+        self.commit("first")
+        for args in (("--no-renames", "--rev", "HEAD", "a.docx"), ("--no-renames", "a.docx", "a.docx"),
+                     ("--no-renames", "--conflict", "a.docx"), ("--no-renames", "--conflict", "--all")):
+            with self.subTest(args=args):
+                result = self.pilcrow("review", *args, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"--no-renames", result.stderr)
+        self.assertIn(b"--no-renames", self.pilcrow("review", "--help", code=0).stdout)
 
     def test_one_revision_reads_the_work_tree(self) -> None:
         self.doc("a.docx", "Committed.")
