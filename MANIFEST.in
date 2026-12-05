@@ -4,3 +4,4 @@ include scripts/bump_version.py
 include scripts/make_fixture_repo.py
 include scripts/make_mark_table.py
 include .pre-commit-hooks.yaml action.yml
+include CHANGELOG.md
