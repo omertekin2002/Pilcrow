@@ -221,6 +221,17 @@ HEADER_FOOTER_TYPES = ("default", "first", "even")
 # Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
 SECTION_CONTAINERS = frozenset(map(w, ("sdt", "sdtContent", "customXml", "ins", "moveTo")))
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
+# Run properties that change what text means on the page, recorded in metadata["formatting"]
+# by the name the review uses: single and double strike, and w:vertAlign's raised and lowered values.
+STRIKES = ("dstrike", "strike")
+VERTICAL = {"superscript": "superscript", "subscript": "subscript"}
+# The kinds of a fragment whose formatting is not recorded (a field result, note reference,
+# equation, picture line or placeholder). Its text is left out of spans and their context, so a
+# span runs on across it, as across proofing marks and bookmarks, and a changed field result
+# or picture is reported once, in its own section.
+UNFORMATTED = ""
+# Visible text before a formatted span that its entry keeps as context, in characters.
+FORMATTING_CONTEXT = 30
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
 # only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
 # its children, keeps the unsupported construct warning.
@@ -846,6 +857,39 @@ def picture_line(entry: dict[str, Any]) -> str:
     return f"[Image {kind}: {label}]" if label else f"[Image {kind}]"
 
 
+def run_properties(properties: Element | None) -> dict[str, Any]:
+    """The strike and double strike (bool) and w:vertAlign value (str) a w:rPr sets directly."""
+    found: dict[str, Any] = {}
+    if properties is None:
+        return found
+    for name in STRIKES:
+        node = properties.find(f"w:{name}", NS)
+        if node is not None:
+            found[name] = flag(node)
+    vertical = properties.find("w:vertAlign", NS)
+    if vertical is not None:
+        found["vertAlign"] = attr(vertical, "val").strip()
+    return found
+
+
+def formatted_spans(fragments: list[tuple[str, str | None, str | None]]) -> list[tuple[int, int, int, str]]:
+    """The (start, stop, axis, kind) spans of neighbouring fragments of one kind, by text offset:
+    axis 1 is strike, axis 2 vertical alignment, each spanned on its own."""
+    spans = []
+    for axis in (1, 2):
+        offset, begin, kind = 0, 0, None
+        for fragment in fragments:
+            value = fragment[axis]
+            if value != kind:
+                if kind is not None:
+                    spans.append((begin, offset, axis, kind))
+                begin, kind = offset, value
+            offset += len(fragment[0])
+        if kind is not None:
+            spans.append((begin, offset, axis, kind))
+    return spans
+
+
 @dataclass
 class OpenField:
     """A complex field read up to its end: its instruction so far, the form state of a legacy
@@ -964,6 +1008,23 @@ class Reader:
         # Body paragraph ending a section -> its section boundary's placeholder, for the
         # boundaries that show header or footer blocks.
         self.section_ends: dict[Element, str] = {}
+        # Strikethrough, superscript and subscript spans in read order (metadata["formatting"]).
+        self.formatting: list[dict[str, str]] = []
+        # The visible text of each paragraph being read, innermost last, as (text, strike kind,
+        # vertical kind) fragments; a fragment's kinds are None where none applies or is recorded.
+        self.fragments: list[list[tuple[str, str | None, str | None]]] = []
+        # The kinds of the run being read, and the paragraph style its paragraph applies.
+        self.run_kinds: tuple[str | None, str | None] = (None, None)
+        self.paragraph_style = ""
+        # Inside text whose run formatting is not recorded: note references and equations.
+        self.unformatted = 0
+        # Inside a w:fldSimple, whose result, like a complex field's, is not recorded either.
+        self.simple_fields = 0
+        # Run properties from styles.xml: w:docDefaults, the default paragraph and character
+        # styles, and each style's resolved strike, double strike and w:vertAlign, by style ID.
+        self.run_defaults: Element | None = None
+        self.default_styles: dict[str, str] = {}
+        self.style_runs: dict[str, dict[str, Any]] = {}
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -1409,8 +1470,23 @@ class Reader:
         if self.hiding():
             return ""
         if not self.unselected:
-            self.story.append(text if anchored is None else anchored)
+            shown = text if anchored is None else anchored
+            self.story.append(shown)
+            if self.fragments and shown:
+                # Field codes and results, note references, equations, picture lines and
+                # placeholders record no formatting, and do not split a span around them.
+                plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
+                self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
         return text
+
+    def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
+        """emit() text whose run formatting is not recorded: a note reference, an equation, a
+        picture line or a placeholder."""
+        self.unformatted += 1
+        try:
+            return self.emit(text, anchored)
+        finally:
+            self.unformatted -= 1
 
     def comment_marker(self, node: Element) -> None:
         """Track a comment range start/end or reference by its ID; the ID itself is not recorded."""
@@ -1643,6 +1719,18 @@ class Reader:
         if tag in COMMENT_MARKERS:
             self.comment_marker(node)
             return ""
+        if tag == w("r"):
+            outer_kinds, self.run_kinds = self.run_kinds, self.run_formatting(node)
+            try:
+                return "".join(self.inline(child) for child in node)
+            finally:
+                self.run_kinds = outer_kinds
+        if tag == w("p"):
+            outer_style, self.paragraph_style = self.paragraph_style, self.paragraph_style_id(node)
+            try:
+                return "".join(self.inline(child) for child in node)
+            finally:
+                self.paragraph_style = outer_style
         if tag == w("t"):
             # XML source line wrapping is whitespace, unlike Word's explicit w:br.
             return self.emit(re.sub(r"\s", " ", node.text or ""))
@@ -1701,18 +1789,22 @@ class Reader:
             self.record_field(instruction)
             self.warn("Fields use saved display text, which can be stale; codes are fingerprinted, not evaluated (including Zotero).")
             token = volatile_token(instruction, on_off(attr(node, "fldLock")))
-            if self.in_field_code() or token is not None:
-                shown = "" if token is None or self.in_field_code() else self.volatile(token)
-                volatile = int(token is not None)
-                self.hidden_simple += 1
-                self.volatile_simple += volatile
-                try:
-                    value = shown + "".join(self.inline(child) for child in node)
-                finally:
-                    self.hidden_simple -= 1
-                    self.volatile_simple -= volatile
-            else:
-                value = "".join(self.inline(child) for child in node)
+            self.simple_fields += 1
+            try:
+                if self.in_field_code() or token is not None:
+                    shown = "" if token is None or self.in_field_code() else self.volatile(token)
+                    volatile = int(token is not None)
+                    self.hidden_simple += 1
+                    self.volatile_simple += volatile
+                    try:
+                        value = shown + "".join(self.inline(child) for child in node)
+                    finally:
+                        self.hidden_simple -= 1
+                        self.volatile_simple -= volatile
+                else:
+                    value = "".join(self.inline(child) for child in node)
+            finally:
+                self.simple_fields -= 1
             if (link_target := hyperlink_target(instruction)) is not None:
                 self.record_link(link_target, value)
             return value
@@ -1722,7 +1814,7 @@ class Reader:
             self.record_objects(node)
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
             text = self.equation_text(node)
-            return self.emit(MATH_START + text + MATH_END, text)
+            return self.unformatted_emit(MATH_START + text + MATH_END, text)
         images = self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} else []
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
@@ -1746,11 +1838,11 @@ class Reader:
             return ""
         if local in {"drawing", "pict", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
             # Marked, like an equation, so sentence splitting never breaks a picture line.
-            return self.emit(MATH_START + pictures + MATH_END, pictures)
+            return self.unformatted_emit(MATH_START + pictures + MATH_END, pictures)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
-            return self.emit(f"[Unsupported {local}]")
+            return self.unformatted_emit(f"[Unsupported {local}]")
         if tag in {w("pPr"), w("rPr"), w("sdtPr"), w("sdtEndPr")}:
             return ""
         return "".join(self.inline(child) for child in node)
@@ -1780,7 +1872,7 @@ class Reader:
         elif self.anchored and not self.in_note and key not in self.note_refs:
             self.note_refs[key] = len(self.note_refs)
             self.anchored[-1].append(f"\x00{self.note_refs[key]}\x00")
-        return self.emit(f"[^{kind}]")
+        return self.unformatted_emit(f"[^{kind}]")
 
     def ruby(self, node: Element) -> str:
         """Ruby as read: the base text, then its phonetic guide in parentheses (see with_guide);
@@ -1792,16 +1884,22 @@ class Reader:
         """
         base_children, guide_children = ruby_parts(node)
         start = len(self.story)
+        fragments = self.fragments[-1] if self.fragments else []
+        fragment_start = len(fragments)
         outer, self.ruby_closes = self.ruby_closes, []
         try:
             guide = "".join(self.inline(child) for child in guide_children)
-            middle = len(self.story)
+            middle, fragment_middle = len(self.story), len(fragments)
             base = "".join(self.inline(child) for child in base_children)
         finally:
             closes, self.ruby_closes = self.ruby_closes, outer
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
             self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+            # The paragraph's fragments, in the same reading order.
+            guide_parts, base_parts = fragments[fragment_start:fragment_middle], fragments[fragment_middle:]
+            fragments[fragment_start:] = base_parts + ([("(", None, None), *guide_parts, (")", None, None)]
+                                                       if guide.strip() else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start
@@ -1890,6 +1988,63 @@ class Reader:
         selected = entries[index] if index is not None and 0 <= index < len(entries) else None
         return {"type": "dropdown", "name": label, "entries": entries, "selected": selected}
 
+    def paragraph_style_id(self, paragraph: Element) -> str:
+        """The paragraph style a w:p applies: its w:pStyle, else (or when no such style exists,
+        as Word reads it) the default paragraph style."""
+        style = paragraph.find("w:pPr/w:pStyle", NS)
+        style_id = attr(style, "val") if style is not None else ""
+        return style_id if style_id and style_id in self.styles else self.default_styles.get("paragraph", "")
+
+    def style_run(self, style_id: str) -> dict[str, Any]:
+        """A style's run properties through its w:basedOn chain: "strike" is whether the styles
+        in the chain that turn strike on toggle it on (an odd number of them), as for any toggle
+        property; double strike (bool) and w:vertAlign (str) come from the nearest style that
+        sets them, and are absent when none does."""
+        if style_id in self.style_runs:
+            return self.style_runs[style_id]
+        found: dict[str, Any] = {}
+        strike = False
+        seen = set()
+        current = style_id
+        while current and current in self.styles and current not in seen:
+            seen.add(current)
+            style = self.styles[current]
+            own = run_properties(style.find("w:rPr", NS))
+            strike ^= bool(own.pop("strike", False))
+            found = {**own, **found}
+            based = style.find("w:basedOn", NS)
+            current = attr(based, "val") if based is not None else ""
+        found["strike"] = strike
+        self.style_runs[style_id] = found
+        return found
+
+    def run_formatting(self, run: Element) -> tuple[str | None, str | None]:
+        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"].
+
+        Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
+        and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
+        its state, while each style level that turns it on (w:docDefaults, each style of the
+        paragraph and character style chains) toggles the state, so a strike in both the
+        paragraph and the character style, or in a style and the style it is based on, cancels
+        out. Double strike is not a toggle property, so the nearest setting wins, as for
+        w:vertAlign. Table styles are not read.
+        """
+        direct = run.find("w:rPr", NS)
+        own = run_properties(direct)
+        style = direct.find("w:rStyle", NS) if direct is not None else None
+        style_id = attr(style, "val") if style is not None else ""
+        character = self.style_run(style_id if style_id and style_id in self.styles
+                                   else self.default_styles.get("character", ""))
+        paragraph = self.style_run(self.paragraph_style)
+        defaults = run_properties(self.run_defaults)
+        layers = (own, character, paragraph, defaults)
+        double = next((layer["dstrike"] for layer in layers if "dstrike" in layer), False)
+        single = own["strike"] if "strike" in own else (
+            bool(defaults.get("strike")) ^ paragraph["strike"] ^ character["strike"])
+        strike = "double strikethrough" if double else "strikethrough" if single else None
+        vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
+        return strike, VERTICAL.get(vertical)
+
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:
         direct = paragraph.find("w:pPr", NS)
         style = direct.find("w:pStyle", NS) if direct is not None else None
@@ -1919,17 +2074,49 @@ class Reader:
         """
         texts: list[str] = []
         boxes: list[Element | str] = []
-        for node in nodes:
-            if node.tag == w("p"):
-                text, anchored = self.anchor_boxes(node)
-                texts.append(text)
-                boxes.extend(anchored)
-            elif node.tag in COMMENT_MARKERS:
-                self.comment_marker(node)
+        outer = self.run_kinds, self.paragraph_style
+        self.run_kinds = (None, None)
+        self.fragments.append([])
+        try:
+            for node in nodes:
+                if node.tag == w("p"):
+                    text, anchored = self.anchor_boxes(node)
+                    texts.append(text)
+                    boxes.extend(anchored)
+                elif node.tag in COMMENT_MARKERS:
+                    self.comment_marker(node)
+        finally:
+            fragments = self.fragments.pop()
+            self.run_kinds, self.paragraph_style = outer
+        self.record_formatting(fragments)
         self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.
         own = self.paragraph_text(nodes[-1], "".join(texts))
         return "\n\n".join(part for part in (own, *(self.anchored_block(box) for box in boxes)) if part)
+
+    def record_formatting(self, fragments: list[tuple[str, str | None, str | None]]) -> None:
+        """Record a paragraph's strikethrough, superscript and subscript spans, in reading order.
+
+        Neighbouring fragments of one kind are one span however the runs are split; strike and
+        vertical alignment are spanned independently. A span keeps up to FORMATTING_CONTEXT
+        characters of the paragraph's text before it, from a word boundary, as its context.
+        UNFORMATTED fragments are left out of both.
+        """
+        if not any(strike or vertical for _, strike, vertical in fragments):
+            return
+        fragments = [fragment for fragment in fragments if fragment[1] != UNFORMATTED]
+        text = "".join(piece for piece, _, _ in fragments)
+        for start, stop, _, kind in sorted(formatted_spans(fragments)):
+            span = text[start:stop]
+            if not span.strip():
+                continue
+            before = normalize(text[:start + len(span) - len(span.lstrip())])
+            if len(before) > FORMATTING_CONTEXT:
+                cut = before[-FORMATTING_CONTEXT:]
+                if before[-FORMATTING_CONTEXT - 1] != " " and " " in cut:
+                    cut = cut[cut.index(" ") + 1:]
+                before = cut.strip()
+            self.formatting.append({"kind": kind, "text": normalize(span), "part": self.part, "before": before})
 
     def paragraph_text(self, node: Element, text: str) -> str:
         if "\n" in text:
@@ -2101,7 +2288,7 @@ class Reader:
             elif child.tag in EQUATIONS:
                 # Body and cell content may hold math directly: it is a paragraph of its own.
                 self.record_objects(child)
-                value = self.emit(self.equation_text(child))
+                value = self.unformatted_emit(self.equation_text(child))
                 self.emit("", " ")  # a paragraph boundary, as after a w:p
             elif child.tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(child)) is not None:
                 value = self.blocks(branch)  # one copy of block-level text box content
@@ -2424,7 +2611,13 @@ class Reader:
             if kind == "styles" and not external:
                 if target not in self.names:
                     raise DocumentError(f"missing related part {target}")
-                self.styles = {attr(s, "styleId"): s for s in self.xml(target)}
+                styles = self.xml(target)
+                self.styles = {attr(s, "styleId"): s for s in styles}
+                self.run_defaults = styles.find("w:docDefaults/w:rPrDefault/w:rPr", NS)
+                for style in styles.findall("w:style", NS):
+                    if on_off(attr(style, "default")):
+                        # The last style marked default for its type is the default (ECMA-376 17.7.4.17).
+                        self.default_styles[attr(style, "type")] = attr(style, "styleId")
                 supported.add(target)
             elif kind == "numbering" and not external:
                 if target not in self.names:
@@ -2564,6 +2757,9 @@ class Reader:
         if self.objects:
             # Only when present, so documents without any of these objects keep their companions.
             metadata["objects"] = self.objects
+        if self.formatting:
+            # Likewise only when present, so documents using none of these properties keep theirs.
+            metadata["formatting"] = self.formatting
         text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
         text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
         return Extraction(text.rstrip() + "\n", metadata)

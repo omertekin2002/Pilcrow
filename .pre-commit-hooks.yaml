@@ -1,6 +1,10 @@
-# Hooks for the pre-commit framework (https://pre-commit.com). The hook only
-# checks: it never exports, stages or rewrites files. Run `pilcrow export`
-# yourself, then commit the DOCX and its companions together.
+# Hooks for the pre-commit framework (https://pre-commit.com).
+# - pilcrow-check only checks: it never exports, stages or rewrites files. Run
+#   `pilcrow export` yourself, then commit the DOCX and its companions together.
+# - pilcrow-export (opt-in) refreshes the companions on disk for each staged DOCX,
+#   from its staged version, removes the companions of a DOCX the commit deletes or
+#   renames when Git holds their exact bytes, and stops the commit until the index
+#   matches. It never stages anything itself: `git add .pilcrow` and commit again.
 - id: pilcrow-check
   name: pilcrow check
   description: Fail when DOCX review companions under .pilcrow/ are missing, stale or orphaned.
@@ -9,4 +13,16 @@
   pass_filenames: false
   always_run: false
   # Run when a DOCX (any case) or a companion under .pilcrow/ is staged.
+  files: '(?i)(\.docx$|^\.pilcrow/)'
+- id: pilcrow-export
+  name: pilcrow export (staged)
+  description: Refresh the companions of staged DOCX files from their staged versions, remove those of deleted ones; fail until they are staged.
+  entry: pilcrow export --staged --root .
+  language: python
+  pass_filenames: false
+  # pre-commit's file filter never sees a deleted path, so a commit that only deletes
+  # a DOCX would skip the hook. With nothing relevant staged it exits 0 after one
+  # `git diff --cached`.
+  always_run: true
+  # The same filter as pilcrow-check, kept for reference; always_run overrides it.
   files: '(?i)(\.docx$|^\.pilcrow/)'

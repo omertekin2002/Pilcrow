@@ -13,6 +13,53 @@ covers them all.
 
 ## Unreleased
 
+### Added
+
+- `pilcrow export --staged` exports each DOCX staged for the next commit from its
+  staged version, and exits 1 until its companions are staged too. The new opt-in
+  `pilcrow-export` pre-commit hook runs it, so a commit writes the companions and
+  stops until you `git add .pilcrow` and commit again; it never stages anything
+  itself ([#154](https://github.com/omertekin2002/Pilcrow/issues/154)).
+- `pilcrow export --staged` also handles a DOCX the commit deletes or renames: it
+  removes the old companions from disk when Git holds their exact bytes, and exits 1
+  until their removal is staged, so a renamed document's companions commit as a
+  rename and `pilcrow check --all` passes afterwards. A companion with local edits,
+  or one that is untracked or a symlink, is kept and named. The `pilcrow-export`
+  hook now runs on every commit, so a commit that only deletes a DOCX is checked too
+  ([#156](https://github.com/omertekin2002/Pilcrow/issues/156)).
+- `pilcrow review --rev … --all` pairs a removed and an added document: the same
+  file prints one `Renamed: OLD → NEW (identical file)` line, and a document
+  renamed and edited in one change is reviewed against its old self under a header
+  that says it was removed and added and compared as a likely rename, with how
+  many distinct body lines the two share. The bar is strict and documented in the
+  README; anything that misses it stays `Removed:`/`Added:`. `--no-renames` gives
+  the previous output ([#158](https://github.com/omertekin2002/Pilcrow/issues/158)).
+- The Action's job summary (`summary: outline` or `full`) pairs a removed and an
+  added document the same way, so a document renamed and edited in a pull request
+  shows its review there instead of only `added` and `removed`. `outline` names
+  both paths and the evidence and still publishes no document text
+  ([#160](https://github.com/omertekin2002/Pilcrow/issues/160)).
+- Strikethrough, double strikethrough, superscript and subscript are recorded in
+  `.meta.json` under `formatting`, so striking a clause, or turning `10⁵` into `105`
+  or `H₂O` into `H2O`, makes `pilcrow check` report the document as stale, and
+  `pilcrow review` lists the change under **Strikethrough, superscript and
+  subscript**, for example `- removed superscript: "5" after "The dose is 10"`. The
+  prose is unchanged. Other formatting is still not compared
+  ([#162](https://github.com/omertekin2002/Pilcrow/issues/162)).
+
+### Changed
+
+- `pilcrow review`'s **Invisible changes** section also explains a line next to an
+  added or removed paragraph, and a line inside **Moved prose**, pairing it with the
+  one old line that reads the same
+  ([#151](https://github.com/omertekin2002/Pilcrow/issues/151)).
+
+### Upgrading
+
+- Documents that use strikethrough, double strikethrough, superscript or subscript
+  (ordinals such as "1st", chemical formulas, manually superscripted citations) get
+  a stale `.meta.json` once. Their prose doesn't change.
+
 ## v0.1.14 — 2026-12-05
 
 ### Added

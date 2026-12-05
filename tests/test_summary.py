@@ -41,6 +41,7 @@ try:
         run,
         start,
     )
+    from .test_review_all import CLAUSES, STYLES, STYLES_REL
     from .test_textconv import tree
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
     from test_cli import (  # type: ignore[no-redef]
@@ -64,6 +65,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         run,
         start,
     )
+    from test_review_all import CLAUSES, STYLES, STYLES_REL  # type: ignore[no-redef]
     from test_textconv import tree  # type: ignore[no-redef]
 
 
@@ -118,12 +120,13 @@ class SummaryTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD").strip()
 
     def summarize(self, base: str, mode: str = "outline", root: Path | None = None,
-                  word_diff: bool = False) -> tuple[str, str]:
+                  word_diff: bool = False, renames: bool = True) -> tuple[str, str]:
         """Run the module in-process; return the summary and what it printed (its annotations)."""
         printed = io.StringIO()
         with redirect_stdout(printed):
             code = summary.main([f"--base={base}", f"--root={root or self.repo}", f"--mode={mode}",
-                                 *(["--word-diff"] if word_diff else []), f"--output={self.output}"])
+                                 *(["--word-diff"] if word_diff else []), *([] if renames else ["--no-renames"]),
+                                 f"--output={self.output}"])
         self.assertEqual(code, 0, printed.getvalue())
         return self.output.read_text(encoding="utf-8"), printed.getvalue()
 
@@ -612,6 +615,22 @@ class SummaryTests(unittest.TestCase):
         outline, _ = self.summarize(base, "outline")
         self.assertIn("- `a.docx` — changed: Prose changed, Invisible changes (1)\n", outline)
 
+    def test_invisible_edits_beside_added_paragraphs_and_in_moved_prose_are_counted(self) -> None:
+        """Issue #151: entries found beside an added paragraph or inside moved prose count in outline."""
+        moved = [f"Moved paragraph {k} talks about bananas." for k in range(3)]
+        rest = [f"Paragraph {k} stays put." for k in range(6)]
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, ["Alpha sentence here.", *moved, *rest])))
+        base = self.commit("first")
+        edited = [moved[0], moved[1].replace(" bananas", "\u200b bananas"), moved[2]]
+        make_docx(self.repo / "a.docx", "".join(map(paragraph, ["Alpha sentence\u00ad here.", "A brand new paragraph.",
+                                                                *rest, *edited])))
+        self.commit("second")
+        full, _ = self.summarize(base, "full")
+        self.assertIn("### Invisible changes\n\n- `~` line 1\\: soft hyphen (U+00AD) added\n"
+                      "- `~` line 19\\: zero-width space (U+200B) added\n\n", full)
+        outline, _ = self.summarize(base, "outline")
+        self.assertIn("- `a.docx` — changed: Prose changed, Moved prose (1), Invisible changes (2)\n", outline)
+
     def test_moved_prose_is_shown_in_full_and_counted_in_outline(self) -> None:
         """Issue #145: a moved paragraph is a Moved prose block; outline counts blocks, without text."""
         moved = "The moved paragraph opens here. It closes here."
@@ -653,6 +672,169 @@ class SummaryTests(unittest.TestCase):
         result = subprocess.run([*command, "--mode", "Full"], cwd=self.repo, env=self.env,
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 2)
+
+    # Removed and added documents paired as `pilcrow review --rev … --all` pairs them (#160).
+
+    def doc(self, path: str, *sentences: str) -> None:
+        make_docx(self.repo / path, "".join(paragraph(s) for s in sentences))
+
+    def listed(self, text: str) -> str:
+        """The summary after its header: the outline list, or the full reports."""
+        return text.split("\n\n", 3 if "**This summary includes document text.**" in text else 2)[-1]
+
+    def test_a_renamed_and_edited_document_is_compared_as_a_likely_rename(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        base = self.commit("first")
+        self.git("mv", "a.docx", "a v2.docx")
+        self.doc("a v2.docx", *CLAUSES[:3], "This agreement is governed by the laws of Scotland.")
+        head = self.commit("rename and edit")
+        likely = "removed and added; compared as a likely rename"
+        text, printed = self.summarize(base, "outline")
+        self.assertEqual(printed, "")
+        self.assertEqual(self.listed(text), f"- `a v2.docx` — {likely} of `a.docx` (3 of 5 distinct body lines shared)"
+                                            ": Prose changed\n")
+        for clause in ("supplier", "England", "Scotland"):
+            self.assertNotIn(clause, text)
+        self.assertEqual(self.summarize(base, "outline", word_diff=True)[0], text)
+        # Full: the report `pilcrow review --rev … --all --format markdown` prints for the same two sides.
+        for word_diff in (False, True):
+            with self.subTest(word_diff=word_diff):
+                text, printed = self.summarize(base, "full", word_diff=word_diff)
+                self.assertEqual(printed, "")
+                cli = subprocess.run([sys.executable, "-m", "pilcrow", "review", "--format", "markdown",
+                                      "--rev", base[:7], "--rev", head[:7], "--all",
+                                      *(["--word-diff"] if word_diff else [])],
+                                     cwd=self.repo, env=self.env, capture_output=True, timeout=60)
+                self.assertEqual(cli.returncode, 1, cli.stderr)
+                self.assertEqual(self.listed(text), cli.stdout.decode("utf-8"))
+                self.assertTrue(self.listed(text).startswith(
+                    f"## Review: `{base[:7]}:a.docx` → `{head[:7]}:a v2.docx` ({likely}: 3 of 5 distinct body lines "
+                    "shared)\n\n"), text)
+                self.assertIn("Scotland", text)
+                self.assertNotIn("removed\n", text)
+        # --no-renames (tests only) lists both, as before.
+        text, _ = self.summarize(base, "outline", renames=False)
+        self.assertEqual(self.listed(text), "- `a v2.docx` — added\n- `a.docx` — removed\n")
+
+    def test_an_identical_rename_names_both_paths_without_a_report(self) -> None:
+        self.doc("old.docx", *CLAUSES)
+        base = self.commit("first")
+        self.git("mv", "old.docx", "new.docx")
+        self.commit("rename")
+        for mode in ("outline", "full"):
+            text, printed = self.summarize(base, mode)
+            self.assertEqual(printed, "")
+            self.assertEqual(self.listed(text), "- `new.docx` — renamed from `old.docx` (identical file)\n")
+        # Re-saved while renamed: the bytes differ, the prose does not.
+        (self.repo / "new.docx").unlink()
+        make_docx(self.repo / "newer.docx", "".join(paragraph(c) for c in CLAUSES), churn=True)
+        self.commit("re-save")
+        text, _ = self.summarize(base, "outline")
+        self.assertEqual(self.listed(text), "- `newer.docx` — removed and added; compared as a likely rename of "
+                                            "`old.docx` (4 of 4 distinct body lines shared): no supported changes\n")
+
+    def test_documents_from_one_template_stay_added_and_removed(self) -> None:
+        make_docx(self.repo / "old.docx", paragraph("Agreement") + "".join(paragraph(c) for c in CLAUSES),
+                  extra={"word/styles.xml": STYLES}, relationships=STYLES_REL)
+        base = self.commit("first")
+        (self.repo / "old.docx").unlink()
+        make_docx(self.repo / "new.docx", paragraph("Agreement") + "".join(paragraph(c) for c in (
+            "The tenant shall pay rent monthly in advance.", "The landlord shall keep the roof in repair.",
+            "Pets are not allowed without written consent.")), extra={"word/styles.xml": STYLES},
+            relationships=STYLES_REL)
+        self.commit("second")
+        for mode in ("outline", "full"):
+            text, printed = self.summarize(base, mode)
+            self.assertEqual(printed, "")
+            self.assertEqual(self.listed(text), ("\n\n" if mode == "full" else "\n").join(
+                ["- `new.docx` — added", "- `old.docx` — removed"]) + "\n")
+
+    def test_an_unreadable_candidate_stays_added_or_removed_with_a_warning(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        base = self.commit("first")
+        (self.repo / "a.docx").unlink()
+        # A Git LFS pointer committed under a DOCX name.
+        (self.repo / "b.docx").write_text("version https://git-lfs.github.com/spec/v1\n"
+                                          f"oid sha256:{'0' * 64}\nsize 12345\n", encoding="utf-8")
+        self.commit("second")
+        for mode in ("outline", "full"):
+            text, printed = self.summarize(base, mode)
+            self.assertEqual(self.listed(text), ("\n\n" if mode == "full" else "\n").join(
+                ["- `a.docx` — removed", "- `b.docx` — added"]) + "\n")
+            (warning,) = printed.splitlines()
+            self.assertTrue(warning.startswith("::warning::Pilcrow could not read b.docx to compare it as a likely "
+                                               "rename: "), warning)
+        # An unreadable document on the removed side.
+        head = self.commit("pointer")
+        (self.repo / "b.docx").unlink()
+        self.doc("c.docx", *CLAUSES)
+        self.commit("third")
+        text, printed = self.summarize(head, "outline")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed\n- `c.docx` — added\n")
+        (warning,) = printed.splitlines()
+        self.assertTrue(warning.startswith("::warning::Pilcrow could not read b.docx to compare it as a likely "
+                                           "rename: "), warning)
+
+    def test_a_failed_pair_comparison_is_reported_like_a_read_error(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        base = self.commit("first")
+        self.git("mv", "a.docx", "b.docx")
+        self.doc("b.docx", *CLAUSES[1:], "A new last clause.")
+        self.commit("second")
+        with patch.object(summary, "build", side_effect=KeyError("boom")):
+            text, printed = self.summarize(base, "outline")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
+                                            "(3 of 5 distinct body lines shared): could not be compared\n")
+        self.assertEqual(printed, "::warning::Pilcrow could not compare a.docx with b.docx: 'boom'\n")
+        with patch.object(summary, "build", side_effect=KeyError("boom")):
+            text, _ = self.summarize(base, "full")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
+                                            "(3 of 5 distinct body lines shared): 'boom'\n")
+
+    def test_a_pair_under_a_root_is_named_by_its_path_in_the_root(self) -> None:
+        (self.repo / "sub").mkdir()
+        self.doc("sub/a.docx", *CLAUSES)
+        base = self.commit("first")
+        self.git("mv", "sub/a.docx", "sub/b.docx")
+        self.doc("sub/b.docx", *CLAUSES[1:], "A new last clause.")
+        self.doc("other.docx", "Outside the root.")
+        head = self.commit("second")
+        text, _ = self.summarize(base, "outline", root=self.repo / "sub")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
+                                            "(3 of 5 distinct body lines shared): Prose changed\n")
+        text, _ = self.summarize(base, "full", root=self.repo / "sub")
+        self.assertTrue(self.listed(text).startswith(
+            f"## Review: `{base[:7]}:a.docx` → `{head[:7]}:b.docx` (removed and added; compared as a likely rename: "
+            "3 of 5 distinct body lines shared)\n\n"), text)
+
+    def test_a_size_limit_counts_a_pair_as_one_entry_named_by_its_added_path(self) -> None:
+        for name in "abm":
+            self.doc(f"{name}.docx", f"Old {name}.")
+        self.doc("c.docx", *CLAUSES)
+        base = self.commit("first")
+        for name in "abm":
+            self.doc(f"{name}.docx", f"New {name}. " + "Long text. " * 50)
+        (self.repo / "c.docx").unlink()
+        self.doc("x.docx", *CLAUSES[1:], "A new last clause.")
+        self.commit("second")
+        # Entries in order: a, b, m, then the pair at x; c is not listed on its own.
+        full, _ = self.summarize(base, "full")
+        self.assertEqual(full.count("## Review: "), 4)
+        self.assertNotIn("— removed", full)
+        one = len(re.split(r"^(?=## Review: )", full, flags=re.MULTILINE)[1].encode("utf-8"))
+        header = len(full.encode("utf-8").split(b"## Review: ", 1)[0])
+        with patch.object(summary, "BUDGET", header + 2 * one + 10):
+            text, _ = self.summarize(base, "full")
+        self.assertEqual(text.count("## Review: "), 2)
+        self.assertTrue(text.endswith("- `m.docx` — report omitted: summary size limit\n\n"
+                                      "- `x.docx` — report omitted: summary size limit\n"), text)
+        self.assertNotIn("c.docx", text)
+        # Past the hard limit, the count counts entries: m and the pair, not three listing rows.
+        with patch.object(summary, "BUDGET", header + one + 10), patch.object(summary, "LIMIT", header + one + 60):
+            text, _ = self.summarize(base, "full")
+        self.assertEqual(text.count("## Review: "), 1)
+        self.assertTrue(text.endswith("- `b.docx` — report omitted: summary size limit\n\n"
+                                      "- 2 more changed documents not listed: summary size limit\n"), text)
 
 
 class ActionManifestTests(unittest.TestCase):
