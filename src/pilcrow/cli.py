@@ -43,7 +43,7 @@ from .files import (
     unmerged_problem,
     write_if_changed,
 )
-from .renames import Candidate, Pair, Pairing, pair
+from .renames import IDENTICAL, LIKELY, Pair, Pairing, evidence, heading, listed
 from .review import (
     FORMATS,
     build,
@@ -352,24 +352,19 @@ def skipped(name: str) -> None:
 
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
-IDENTICAL = "identical file"
-LIKELY = "removed and added; compared as a likely rename: {} of {} distinct body lines shared"
 
 
 def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], base: str,
                    head: str | None) -> Pairing | None:
-    """Pair the removed and added documents of a ``review --all`` listing (see ``renames.pair``), or None.
+    """Pair the removed and added documents of a ``review --all`` listing (see ``renames.listed``), or None.
 
     Removed documents are read from ``base``; added ones from ``head``, or from
     the work tree, where the files are hashed for their blob IDs in one Git
     process. Without both a removed and an added document nothing is read and
     the result is None.
     """
-    removed = [path for letter, path in listing if letter == "D"]
     added = [path for letter, path in listing if letter == "A"]
-    if not (removed and added):
-        return None
-    if head is None:
+    if head is None and added and any(letter == "D" for letter, _ in listing):  # only if listed() will pair
         ids = {**ids, **blob_ids(root, added)}
 
     def committed(commit: str, path: str) -> Extraction:
@@ -380,9 +375,8 @@ def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, st
         no_symlinks(source, root)
         return extract(source)
 
-    return pair([Candidate(path, ids.get(path), functools.partial(committed, base, path)) for path in removed],
-                [Candidate(path, ids.get(path), functools.partial(committed, head, path) if head is not None
-                           else functools.partial(worktree, path)) for path in added])
+    return listed(listing, ids, functools.partial(committed, base),
+                  functools.partial(committed, head) if head is not None else worktree)
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
@@ -457,10 +451,9 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
                            else f"Renamed: {old_label} → {new_label} ({IDENTICAL})\n")
             else:
                 report = build(found.removed.read(), found.added.read(), marks)
-                likely = LIKELY.format(found.shared, found.total)
-                printed = (markdown(report, old_label, new_label,
-                                    f"Review: {code(old_label)} → {code(new_label)} ({likely})")
-                           if output == "markdown" else f"Review: {old_label} → {new_label} ({likely})\n\n{text(report)}")
+                printed = (markdown(report, old_label, new_label, heading(found, old_label, new_label))
+                           if output == "markdown"
+                           else f"Review: {old_label} → {new_label} ({LIKELY}: {evidence(found)})\n\n{text(report)}")
             status = max(status, 1)
         elif letter == "C":
             printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"

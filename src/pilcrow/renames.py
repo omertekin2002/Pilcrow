@@ -10,18 +10,22 @@ compared as a likely rename.
 
 Pure: no output and no Git. Callers supply each candidate's blob ID, if known,
 and how to read it; an extraction is read only when the similarity step needs it.
+``pilcrow review --all`` and the Action's job summary both pair through
+``listed`` and word a pair with ``IDENTICAL``, ``LIKELY``, ``evidence`` and
+``heading``, so the two always agree.
 """
 
 from __future__ import annotations
 
+import functools
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 
 from .extract import Extraction
-from .review import STRUCTURAL_LINE
+from .review import STRUCTURAL_LINE, code
 
 # Similarity pairing is skipped when more than this many removed, or added, documents
 # are left after exact matching: every one would have to be extracted.
@@ -36,6 +40,11 @@ MIN_MARGIN = Fraction(3, 20)
 # The opening line of a header or footer block, as extract() writes it: [Header],
 # [First-page footer], ...; the block runs to the matching [/...] line.
 HEADER_FOOTER = re.compile(r"\[((?:Header|Footer)|(?:First|Even)-page (?:header|footer))\]")
+
+# How a pair is worded: an identical blob is a rename of the same file; a similarity
+# pair is never called a rename as a fact.
+IDENTICAL = "identical file"
+LIKELY = "removed and added; compared as a likely rename"
 
 
 @dataclass
@@ -177,3 +186,30 @@ def pair(removed: Sequence[Candidate], added: Sequence[Candidate]) -> Pairing:
         left_added = [c for c in left_added if id(c) not in paired]
     pairs.sort(key=lambda p: p.added.path)
     return Pairing(pairs, left_removed, left_added, unreadable)
+
+
+def listed(listing: Sequence[tuple[str, str]], ids: Mapping[str, str],
+           old: Callable[[str], Extraction], new: Callable[[str], Extraction]) -> Pairing | None:
+    """Pair the removed (D) and added (A) documents of a ``files.changed`` listing, or None.
+
+    ``ids`` maps paths to blob IDs where known; ``old`` reads a removed path from
+    the old side and ``new`` an added path from the new side, and may raise.
+    Without both a removed and an added document nothing is read and the result
+    is None.
+    """
+    removed = [path for letter, path in listing if letter == "D"]
+    added = [path for letter, path in listing if letter == "A"]
+    if not (removed and added):
+        return None
+    return pair([Candidate(path, ids.get(path), functools.partial(old, path)) for path in removed],
+                [Candidate(path, ids.get(path), functools.partial(new, path)) for path in added])
+
+
+def evidence(found: Pair) -> str:
+    """A similarity pair's evidence: how many of its distinct body lines the two documents share."""
+    return f"{found.shared} of {found.total} distinct body lines shared"
+
+
+def heading(found: Pair, old: str, new: str) -> str:
+    """The Markdown heading of a similarity pair's report, with ``old`` and ``new`` naming its sides."""
+    return f"Review: {code(old)} → {code(new)} ({LIKELY}: {evidence(found)})"
