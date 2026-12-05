@@ -62,7 +62,7 @@ class Document:
     status: str  # changed, no supported changes, added, removed, could not be read, or a pair's wording
     report: Report | None = None
     error: str | None = None
-    pair: Pair | None = None  # a removed document this one pairs with, shown in its place
+    pair: Pair | None = None  # the pair this added document stands for, with the removed one it replaces
 
 
 def shown(value: str) -> str:
@@ -131,7 +131,7 @@ def compare(root: Path, path: str, base: str, head: str, marks: bool = False) ->
     ``marks`` marks the changed words of replaced prose lines that pair up (``--word-diff``)."""
     try:
         # From the repository that listed the path, even if a nested repository now sits on it.
-        old, new = (extract(read_blob(root, rev, path, MAX_PACKAGE_BYTES)) for rev in (base, head))
+        old, new = (reader(root, rev)(path) for rev in (base, head))
         report = build(old, new, marks)
     except Exception as exc:  # any failure, not only DocumentError: one document must never stop the others
         return Document(path, "could not be read", error=shown(str(exc)) or type(exc).__name__)

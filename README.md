@@ -403,10 +403,11 @@ inputs first shipped in v0.1.8.
 ```
 
 - `outline` publishes **no document text**. For each changed document it lists
-  the path, its status (changed, no supported changes, added, removed, or could
-  not be read; why a document could not be read goes only to a warning
-  annotation) and the report sections that differ, each with its count of
-  described lines (of moved blocks for Moved prose), such as
+  the path, its status (changed, no supported changes, added, removed, could
+  not be read, or a pairing of a removed and an added document, described
+  below; why a document could not be read goes only to a warning annotation)
+  and the report sections that differ, each with its count of described lines
+  (of moved blocks for Moved prose), such as
   `` `report.docx` — changed: Prose changed, Comments (2) ``.
 - `full` publishes each changed document's complete
   [`pilcrow review --format markdown`](#review-a-change-in-words) report, comparing

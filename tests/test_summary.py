@@ -764,6 +764,16 @@ class SummaryTests(unittest.TestCase):
             (warning,) = printed.splitlines()
             self.assertTrue(warning.startswith("::warning::Pilcrow could not read b.docx to compare it as a likely "
                                                "rename: "), warning)
+        # An unreadable document on the removed side.
+        head = self.commit("pointer")
+        (self.repo / "b.docx").unlink()
+        self.doc("c.docx", *CLAUSES)
+        self.commit("third")
+        text, printed = self.summarize(head, "outline")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed\n- `c.docx` — added\n")
+        (warning,) = printed.splitlines()
+        self.assertTrue(warning.startswith("::warning::Pilcrow could not read b.docx to compare it as a likely "
+                                           "rename: "), warning)
 
     def test_a_failed_pair_comparison_is_reported_like_a_read_error(self) -> None:
         self.doc("a.docx", *CLAUSES)
@@ -776,6 +786,26 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
                                             "(3 of 5 distinct body lines shared): could not be compared\n")
         self.assertEqual(printed, "::warning::Pilcrow could not compare a.docx with b.docx: 'boom'\n")
+        with patch.object(summary, "build", side_effect=KeyError("boom")):
+            text, _ = self.summarize(base, "full")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
+                                            "(3 of 5 distinct body lines shared): 'boom'\n")
+
+    def test_a_pair_under_a_root_is_named_by_its_path_in_the_root(self) -> None:
+        (self.repo / "sub").mkdir()
+        self.doc("sub/a.docx", *CLAUSES)
+        base = self.commit("first")
+        self.git("mv", "sub/a.docx", "sub/b.docx")
+        self.doc("sub/b.docx", *CLAUSES[1:], "A new last clause.")
+        self.doc("other.docx", "Outside the root.")
+        head = self.commit("second")
+        text, _ = self.summarize(base, "outline", root=self.repo / "sub")
+        self.assertEqual(self.listed(text), "- `b.docx` — removed and added; compared as a likely rename of `a.docx` "
+                                            "(3 of 5 distinct body lines shared): Prose changed\n")
+        text, _ = self.summarize(base, "full", root=self.repo / "sub")
+        self.assertTrue(self.listed(text).startswith(
+            f"## Review: `{base[:7]}:a.docx` → `{head[:7]}:b.docx` (removed and added; compared as a likely rename: "
+            "3 of 5 distinct body lines shared)\n\n"), text)
 
     def test_a_size_limit_counts_a_pair_as_one_entry_named_by_its_added_path(self) -> None:
         for name in "abm":
