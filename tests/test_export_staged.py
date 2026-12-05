@@ -344,22 +344,22 @@ class ExportStagedTests(unittest.TestCase):
         self.assertTrue(target.exists())
 
     def test_a_case_only_rename_never_removes_the_new_companions(self) -> None:
-        # Simulated, so it runs on case-sensitive file systems too: a staged deletion
-        # of Thesis.docx and a staged, new thesis.docx.
+        # Simulated, so it runs on any file system: a staged deletion of Thesis.docx
+        # and a staged, new thesis.docx.
         self.doc("Thesis.docx", "The old capitalised name.")
         self.commit_with_companions("Thesis.docx")
-        old = {suffix: self.companion("Thesis.docx", suffix).read_bytes() for suffix in (PROSE, META)}
         self.git("rm", "-q", "--cached", "Thesis.docx")
         (self.repo / "Thesis.docx").unlink()
         content = self.doc("thesis.docx", "The new lower-case name.")
         self.git("add", "thesis.docx")
-        self.assertEqual(self.staged(code=1), stage_line("thesis.docx", PROSE, META))
+        if (self.repo / "Thesis.docx").exists():  # case-insensitive: the old companions are the new ones
+            self.assertEqual(self.staged(code=1), stage_line("thesis.docx", PROSE, META))
+        else:  # case-sensitive: the old companions are other files, which the commit must delete
+            self.assertEqual(self.staged(code=1), remove_line("Thesis.docx", PROSE, META)
+                             + stage_line("thesis.docx", PROSE, META))
+            for suffix in (PROSE, META):
+                self.assertFalse(self.companion("Thesis.docx", suffix).exists(), suffix)
         self.assert_companions("thesis.docx", content)
-        for suffix, data in old.items():
-            path = self.companion("Thesis.docx", suffix)
-            self.assertTrue(path.exists(), suffix)
-            if not os.path.samefile(path, self.companion("thesis.docx", suffix)):  # a case-sensitive file system
-                self.assertEqual(path.read_bytes(), data, suffix)
 
     def test_root_limits_removal_to_its_own_companions(self) -> None:
         self.doc("top.docx", "Outside the scope.")

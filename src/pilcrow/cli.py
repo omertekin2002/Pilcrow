@@ -494,17 +494,25 @@ def companion_names(root: Path, path: str) -> list[str]:
 
 
 def staged_deletion(root: Path, path: str, entries: set[str], head: dict[str, str], index: dict[str, str],
-                    protected: set[str]) -> int:
+                    protected: dict[str, str]) -> int:
     """Remove the companions of ``path``, a DOCX the index deletes, from the work tree where that is safe.
 
     A companion is removed only when the DOCX is gone from the work tree, the
     companion is a regular file and both ``HEAD`` and the index hold its exact
-    bytes. One whose path, compared as a case-insensitive file system would,
-    is a companion of a DOCX the index holds is skipped: a case-only rename
-    must not lose the new companions. Returns 1 while the index still holds a
+    bytes. ``protected`` maps each companion of a DOCX the index holds by its
+    ``fold``; a companion that is the same file on disk as one of those, as on
+    a case-insensitive file system after a case-only rename, is skipped, so the
+    new companions are never lost. Returns 1 while the index still holds a
     companion, or one is kept on disk, else 0. Git itself is never changed.
     """
-    names = [name for name in companion_names(root, path) if fold(name) not in protected]
+    def aliased(name: str) -> bool:
+        other = protected.get(fold(name))
+        try:
+            return other is not None and os.path.samefile(root / name, root / other)
+        except OSError:  # either file is missing: they are not one file
+            return False
+
+    names = [name for name in companion_names(root, path) if not aliased(name)]
     if os.path.lexists(root / path):
         # Unstaged with `git rm --cached`: the DOCX stays, and so do its companions.
         held = [name for name in names if name in entries]
@@ -560,12 +568,12 @@ def export_staged(root: Path) -> int:
         index = index_files(root, OUTPUT) if listing or deleted else {}
         entries: set[str] = set()
         head: dict[str, str] = {}
-        protected: set[str] = set()
+        protected: dict[str, str] = {}
         if deleted:
             listed = index_entries(root, ".")
             entries = {name for name, *_ in listed if name.startswith(f"{OUTPUT}/")}
             head = head_files(root, OUTPUT)
-            protected = {fold(name) for document, *_ in listed if eligible(Path(document))
+            protected = {fold(name): name for document, *_ in listed if eligible(Path(document))
                          for name in companion_names(root, document)}
     except ValueError as exc:  # Git missing, not a repository, or an unreadable index
         print(f"error: {exc}", file=sys.stderr)
