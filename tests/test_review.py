@@ -1551,6 +1551,49 @@ class ReviewTests(unittest.TestCase):
         for marks in (False, True):
             self.assertEqual(self.section(reports["text", marks], "Invisible changes"), expected)
 
+    # Invisible changes beside inserted or deleted paragraphs and inside moved prose (issue #151)
+
+    def test_an_invisible_edit_beside_an_added_or_removed_paragraph_is_explained(self) -> None:
+        old = ["Intro line.", "Alpha sentence here.", "Omega end."]
+        new = ["Intro line.", "Alpha sentence\u00ad here.", "A brand new paragraph.", "Omega end."]
+        for name, (before, after, verb, prose) in {
+            "inserted": (old, new, "added", ["@@ -1,5 +1,7 @@", " Intro line.", " ", "-Alpha sentence here.",
+                                              "+Alpha sentence\u00ad here.", "+", "+A brand new paragraph.",
+                                              " ", " Omega end."]),
+            "deleted": (new, old, "removed", ["@@ -1,7 +1,5 @@", " Intro line.", " ",
+                                              "-Alpha sentence\u00ad here.", "-", "-A brand new paragraph.",
+                                              "+Alpha sentence here.", " ", " Omega end."]),
+        }.items():
+            with self.subTest(name):
+                make_docx(self.old, "".join(map(paragraph, before)))
+                make_docx(self.new, "".join(map(paragraph, after)))
+                reports = self.invisible_reports()
+                for marks in (False, True):
+                    self.assertEqual(self.section(reports["text", marks], "Prose"), ["--- OLD", "+++ NEW", *prose])
+                    self.assertEqual(self.section(reports["text", marks], "Invisible changes"),
+                                     [f"~ line 3: soft hyphen (U+00AD) {verb}"])
+                    self.assertIn(f"### Invisible changes\n\n- `~` line 3\\: soft hyphen (U+00AD) {verb}\n\n",
+                                  reports["markdown", marks])
+
+    def test_an_invisible_edit_inside_moved_prose_is_explained(self) -> None:
+        sections = {name: [f"Section {name} paragraph {k} talks about {fruit}." for k in range(1, 6)]
+                    for name, fruit in (("A", "apples"), ("B", "bananas"), ("C", "cherries"))}
+        moved = [line.replace(" bananas", "\u200b bananas") if "paragraph 2" in line else line
+                 for line in sections["B"]]
+        make_docx(self.old, "".join(map(paragraph, sections["A"] + sections["B"] + sections["C"])))
+        make_docx(self.new, "".join(map(paragraph, sections["A"] + sections["C"] + moved)))
+        reports = self.invisible_reports()
+        # Paragraphs are separated by blank lines: B's second paragraph is new line 23.
+        for marks, change in ((False, ["  - Section B paragraph 2 talks about bananas.",
+                                       "  + Section B paragraph 2 talks about\u200b bananas."]),
+                              (True, ["  ~ Section B paragraph 2 talks about{+⟨U+200B⟩+} bananas."])):
+            self.assertEqual(self.section(reports["text", marks], "Moved prose"),
+                             ["~ old lines 11–19 → new lines 21–29, 1 line changed:", *change])
+            self.assertEqual(self.section(reports["text", marks], "Invisible changes"),
+                             ["~ line 23: zero-width space (U+200B) added"])
+            self.assertIn("### Invisible changes\n\n- `~` line 23\\: zero-width space (U+200B) added\n\n",
+                          reports["markdown", marks])
+
     # Inputs, errors and side effects
 
     def test_missing_or_malformed_input_exits_2_with_no_report(self) -> None:
@@ -2723,17 +2766,77 @@ class InvisibleChangeTests(unittest.TestCase):
                 "~ line 1: zero-width space (U+200B) added", "~ line 2: zero-width space (U+200B) added",
                 "~ line 3: zero-width space (U+200B) added", "… 2 more invisible changes omitted"])
 
-    def test_only_blocks_with_as_many_new_lines_as_old_pair(self) -> None:
+    def test_unequal_blocks_pair_on_a_unique_reading(self) -> None:
+        """Issue #151: in a replaced block whose line count changed, a line pairs with the one
+        line on each side that reads the same, and only when that reading is unique."""
         from pilcrow.review import invisible_lines
-        # Two lines replaced by three: nothing pairs, so nothing is explained.
-        self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nCharlie.\nDelta."), [])
+        # Two lines replaced by three: "Alpha." reads the same once on each side.
+        self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nCharlie.\nDelta."),
+                         ["~ line 1: zero-width space (U+200B) added"])
+        self.assertEqual(invisible_lines("Alpha\u200b.\nCharlie.\nDelta.", "Alpha.\nBravo."),
+                         ["~ line 1: zero-width space (U+200B) removed"])
         # A line added next to an invisible edit leaves the edit a 1:1 replacement, which pairs.
         self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nBravo.\nCharlie."),
                          ["~ line 1: zero-width space (U+200B) added"])
+        # Pairs are found in any order and listed in new-line order.
+        self.assertEqual(invisible_lines("Bravo.\nAlpha.\nX.", "Alpha\u200b.\nY.\nZ.\nBravo\u00ad."), [
+            "~ line 1: zero-width space (U+200B) added", "~ line 4: soft hyphen (U+00AD) added"])
+        # Normalization pairs the same way.
+        self.assertEqual(invisible_lines("Café.\nX.", "Cafe\u0301.\nY.\nZ."),
+                         ["~ line 1: Unicode normalization changed (the text is the same once composed)"])
         # Renumbered clauses pair under --word-diff only, where they are visible edits anyway.
         old, new = "1. Scope.\n2. Te\u200brm.", "1. Scope.\n3. Term."
         self.assertEqual(invisible_lines(old, new, True), [])
         self.assertEqual(invisible_lines(old, new, False), [])
+
+    def test_unequal_blocks_never_guess(self) -> None:
+        from pilcrow.review import invisible_lines
+        for name, (old, new) in {
+            # The reading occurs twice among the new lines, or twice among the old ones.
+            "two identical new lines": ("Same.\nX.", "Same\u200b.\nSame.\nY.\nZ."),
+            "two identical old lines": ("Same.\nSame.\nX.", "Same\u200b.\nY."),
+            "two identical lines on each side": ("Same.\nSame.\nX.", "Same\u200b.\nSame.\nY.\nZ."),
+            # A line that reads as nothing at all is never matched.
+            "blank reading": ("\u200b\nX.", "\nY.\nZ."),
+            # A visible edit, and the joiners, which are not invisible changes.
+            "visible edit": ("It serves coffee.\nX.", "It serves cof\u200bfee daily.\nY.\nZ."),
+            "ZWNJ": ("من می\u200cخواهم بروم.\nX.", "من میخواهم بروم.\nY.\nZ."),
+            "ZWJ": ("Team 👩\u200d💻 here.\nX.", "Team 👩💻 here.\nY.\nZ."),
+        }.items():
+            with self.subTest(name):
+                for marks in (False, True):
+                    self.assertEqual(invisible_lines(old, new, marks), [])
+
+    def test_moved_blocks_are_searched_too(self) -> None:
+        from pilcrow.review import alignment, invisible_lines, moved_lines, moves
+        rest = [f"Line {k} stays where it is." for k in range(10)]
+        block = [f"Moved line {k} of the block." for k in range(4)]
+        for name, (moved, entry) in {
+            "same line count": ([block[0], "Moved line 1 of\u200b the block.", *block[2:]], 12),
+            # A line added inside the block next to the edited one: an unequal run in the block.
+            "line added beside it": ([block[0], "Moved line 1 of\u200b the block.", "Inserted.", *block[2:]], 12),
+        }.items():
+            with self.subTest(name):
+                old, new = [*block, *rest], [*rest, *moved]
+                found = moves(old, new, alignment(old, new).get_opcodes())
+                self.assertEqual(len(found), 1)
+                for marks in (False, True):
+                    self.assertEqual(invisible_lines("\n".join(old), "\n".join(new), marks),
+                                     [f"~ line {entry}: zero-width space (U+200B) added"])
+                # The prose diff shows the block as removed and added lines, so only the moved
+                # block pairs them.
+                self.assertEqual(invisible_lines("\n".join(old), "\n".join(new), found=[]), [])
+                self.assertEqual(moved_lines(old, new, alignment(old, new))[1], 1)
+
+    def test_a_line_found_twice_is_listed_once_in_new_line_order(self) -> None:
+        from pilcrow.review import invisible_lines
+        # The same block as a replaced block and as a "moved" one: one entry, not two.
+        self.assertEqual(invisible_lines("Alpha.\nBravo.", "Alpha\u200b.\nCharlie.\nDelta.", found=[(0, 2, 0, 3)]),
+                         ["~ line 1: zero-width space (U+200B) added"])
+        # Entries of moved blocks sort with the others by new line, whatever order blocks come in.
+        self.assertEqual(invisible_lines("Alpha.\nKept.\nBravo.", "Bravo\u200b.\nKept.\nAlpha\u00ad.",
+                                         found=[(0, 1, 2, 3), (2, 3, 0, 1)]),
+                         ["~ line 1: zero-width space (U+200B) added", "~ line 3: soft hyphen (U+00AD) added"])
 
 
 class ProseAlignmentTests(unittest.TestCase):
