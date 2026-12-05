@@ -222,8 +222,8 @@ HEADER_FOOTER_TYPES = ("default", "first", "even")
 SECTION_CONTAINERS = frozenset(map(w, ("sdt", "sdtContent", "customXml", "ins", "moveTo")))
 SPACES = frozenset({w("tab"), w("ptab"), w("br"), w("cr")})
 # Run properties that change what text means on the page, recorded in metadata["formatting"]
-# by the name the review uses: the strike toggles, and w:vertAlign's raised and lowered values.
-STRIKES = (("dstrike", "double strikethrough"), ("strike", "strikethrough"))
+# by the name the review uses: single and double strike, and w:vertAlign's raised and lowered values.
+STRIKES = ("dstrike", "strike")
 VERTICAL = {"superscript": "superscript", "subscript": "subscript"}
 # Visible text before a formatted span that its entry keeps as context, in characters.
 FORMATTING_CONTEXT = 30
@@ -857,7 +857,7 @@ def run_properties(properties: Element | None) -> dict[str, Any]:
     found: dict[str, Any] = {}
     if properties is None:
         return found
-    for name, _ in STRIKES:
+    for name in STRIKES:
         node = properties.find(f"w:{name}", NS)
         if node is not None:
             found[name] = flag(node)
@@ -1987,19 +1987,25 @@ class Reader:
         return attr(style, "val") if style is not None else self.default_styles.get("paragraph", "")
 
     def style_run(self, style_id: str) -> dict[str, Any]:
-        """A style's strike, double strike (bool) and w:vertAlign (str), each from the nearest
-        style in its w:basedOn chain that sets it; a property no style in the chain sets is absent."""
+        """A style's run properties through its w:basedOn chain: "strike" is whether the styles
+        in the chain that turn strike on toggle it on (an odd number of them), as for any toggle
+        property; double strike (bool) and w:vertAlign (str) come from the nearest style that
+        sets them, and are absent when none does."""
         if style_id in self.style_runs:
             return self.style_runs[style_id]
         found: dict[str, Any] = {}
+        strike = False
         seen = set()
         current = style_id
         while current and current in self.styles and current not in seen:
             seen.add(current)
             style = self.styles[current]
-            found = {**run_properties(style.find("w:rPr", NS)), **found}
+            own = run_properties(style.find("w:rPr", NS))
+            strike ^= bool(own.pop("strike", False))
+            found = {**own, **found}
             based = style.find("w:basedOn", NS)
             current = attr(based, "val") if based is not None else ""
+        found["strike"] = strike
         self.style_runs[style_id] = found
         return found
 
@@ -2007,9 +2013,12 @@ class Reader:
         """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"].
 
         Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
-        and w:docDefaults. The strike toggles follow ECMA-376's rule for toggle properties: direct
-        formatting sets their state, while styles each toggle the state set before them, so a
-        strike in both the paragraph and the character style cancels out. Table styles are not read.
+        and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
+        its state, while each style level that turns it on (w:docDefaults, each style of the
+        paragraph and character style chains) toggles the state, so a strike in both the
+        paragraph and the character style, or in a style and the style it is based on, cancels
+        out. Double strike is not a toggle property, so the nearest setting wins, as for
+        w:vertAlign. Table styles are not read.
         """
         direct = run.find("w:rPr", NS)
         own = run_properties(direct)
@@ -2018,17 +2027,12 @@ class Reader:
                                    else self.default_styles.get("character", ""))
         paragraph = self.style_run(self.paragraph_style)
         defaults = run_properties(self.run_defaults)
-        strike = None
-        for name, kind in STRIKES:
-            if name in own:
-                on = own[name]
-            else:
-                on = bool(defaults.get(name)) ^ bool(paragraph.get(name)) ^ bool(character.get(name))
-            if on:
-                strike = kind
-                break
-        vertical = next((layer["vertAlign"] for layer in (own, character, paragraph, defaults)
-                         if "vertAlign" in layer), "")
+        layers = (own, character, paragraph, defaults)
+        double = next((layer["dstrike"] for layer in layers if "dstrike" in layer), False)
+        single = own["strike"] if "strike" in own else (
+            bool(defaults.get("strike")) ^ paragraph["strike"] ^ character["strike"])
+        strike = "double strikethrough" if double else "strikethrough" if single else None
+        vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
         return strike, VERTICAL.get(vertical)
 
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:

@@ -204,13 +204,25 @@ class FormattingMetadataTests(unittest.TestCase):
             "baseline over a superscript style": (
                 para(styled("1", '<w:rStyle w:val="Raised"/><w:vertAlign w:val="baseline"/>')), []),
             "superscript style": (para(styled("1", '<w:rStyle w:val="Raised"/>')), [("superscript", "1")]),
+            "strike in a style and its based-on style cancels out": (
+                para(styled("Kept", '<w:rStyle w:val="Restruck"/>')), []),
+            "three strikes in a chain toggle back on": (
+                para(styled("Gone", '<w:rStyle w:val="Restruck"/>'), style="StruckPara"), [("strikethrough", "Gone")]),
+            "double strike in both styles stays on": (
+                para(styled("Void", '<w:rStyle w:val="Double"/>'), style="DoublePara"),
+                [("double strikethrough", "Void")]),
+            "double strike off in a character style beats the paragraph style": (
+                para(styled("Kept", '<w:rStyle w:val="NoDouble"/>'), style="DoublePara"), []),
             "character style beats paragraph style": (
                 para(styled("2", '<w:rStyle w:val="Lowered"/>'), style="RaisedPara"), [("subscript", "2")]),
         }
         styles = styles_part(char_style("Struck", STRIKE), char_style("Derived", "<w:b/>", based_on="Struck"),
                              char_style("StruckPara", STRIKE, kind="paragraph", based_on="Normal"),
                              char_style("Raised", SUP), char_style("Lowered", SUB),
-                             char_style("RaisedPara", SUP, kind="paragraph"))
+                             char_style("RaisedPara", SUP, kind="paragraph"),
+                             char_style("Restruck", STRIKE, based_on="Struck"),
+                             char_style("Double", DSTRIKE), char_style("NoDouble", '<w:dstrike w:val="0"/>'),
+                             char_style("DoublePara", DSTRIKE, kind="paragraph"))
         for name, (body, expected) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.entries(body, styles=styles), expected)
