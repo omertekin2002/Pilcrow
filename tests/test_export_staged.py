@@ -25,6 +25,11 @@ FRESH = ": no normalized prose/review changes detected (not a complete document 
 NOTHING = "No staged DOCX documents within this scope.\n"
 
 
+def lines(output: bytes) -> str:
+    """Printed output as text, with Windows line endings (print() in text mode) read as newlines."""
+    return output.decode("utf-8").replace("\r\n", "\n")
+
+
 def stage_line(path: str, *names: str, prefix: str = ".pilcrow/") -> str:
     companions = ", ".join(f"{prefix}{path}{name}" for name in names)
     return f"STAGE {path}: {companions}; git add them and commit again\n"
@@ -53,7 +58,7 @@ class ExportStagedTests(unittest.TestCase):
         result = subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, capture_output=True,
                                 input=data, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.decode("utf-8")
+        return lines(result.stdout)
 
     def doc(self, path: str, *sentences: str) -> bytes:
         target = self.repo / path
@@ -73,7 +78,7 @@ class ExportStagedTests(unittest.TestCase):
         before = self.index()
         result = self.pilcrow("export", "--staged", *args, code=code, cwd=cwd)
         self.assertEqual(self.index(), before, "export --staged changed the index")
-        return result.stdout.decode("utf-8")
+        return lines(result.stdout)
 
     def index(self) -> tuple[str, bytes]:
         """What the index lists, and its bytes, read without refreshing it."""
@@ -198,8 +203,8 @@ class ExportStagedTests(unittest.TestCase):
         content = self.doc("good.docx", "Readable.")
         self.git("add", "bad.docx", "good.docx")
         result = self.pilcrow("export", "--staged", code=2)
-        self.assertEqual(result.stdout.decode("utf-8"), stage_line("good.docx", PROSE, META))
-        self.assertIn("error: bad.docx: ", result.stderr.decode("utf-8"))
+        self.assertEqual(lines(result.stdout), stage_line("good.docx", PROSE, META))
+        self.assertIn("error: bad.docx: ", lines(result.stderr))
         self.assert_companions("good.docx", content)
         self.assertFalse(self.companion("bad.docx", PROSE).exists())
 
@@ -208,8 +213,8 @@ class ExportStagedTests(unittest.TestCase):
         oid = self.git("hash-object", "-w", "--stdin", data=b"target.docx").strip()
         self.git("update-index", "--add", "--cacheinfo", f"120000,{oid},link.docx")
         result = self.pilcrow("export", "--staged", code=0)
-        self.assertEqual(result.stdout.decode("utf-8"), NOTHING)
-        self.assertEqual(result.stderr.decode("utf-8"), "note: skipped link.docx: symlinks are not followed\n")
+        self.assertEqual(lines(result.stdout), NOTHING)
+        self.assertEqual(lines(result.stderr), "note: skipped link.docx: symlinks are not followed\n")
         self.assertFalse((self.repo / ".pilcrow").exists())
 
     def test_root_limits_the_scope_and_the_output(self) -> None:
@@ -230,7 +235,7 @@ class ExportStagedTests(unittest.TestCase):
         make_docx(self.outside / "report.docx", paragraph("Text."))
         result = self.pilcrow("export", "--staged", code=2, cwd=self.outside)
         self.assertEqual(result.stdout, b"")
-        self.assertIn("is not inside a Git work tree", result.stderr.decode("utf-8"))
+        self.assertIn("is not inside a Git work tree", lines(result.stderr))
         self.assertFalse((self.outside / ".pilcrow").exists())
 
     def test_usage_errors(self) -> None:
