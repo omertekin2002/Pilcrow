@@ -34,6 +34,11 @@ covers them all.
   many distinct body lines the two share. The bar is strict and documented in the
   README; anything that misses it stays `Removed:`/`Added:`. `--no-renames` gives
   the previous output ([#158](https://github.com/omertekin2002/Pilcrow/issues/158)).
+- The Action's job summary (`summary: outline` or `full`) pairs a removed and an
+  added document the same way, so a document renamed and edited in a pull request
+  shows its review there instead of only `added` and `removed`. `outline` names
+  both paths and the evidence and still publishes no document text
+  ([#160](https://github.com/omertekin2002/Pilcrow/issues/160)).
 
 ### Changed
 
