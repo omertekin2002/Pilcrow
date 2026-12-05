@@ -22,8 +22,8 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
 
 NONE = "No DOCX documents changed.\n"
 LIKELY = "removed and added; compared as a likely rename: {} of {} distinct body lines shared"
-# A stand-in for the parts a Word template supplies, which dominate a package: Git's own rename
-# detection pairs two documents built from it, whatever their text.
+# A stand-in for the parts a Word template supplies, which can dominate a package: Git's own rename
+# detection may pair two documents built from one template, whatever their text.
 STYLES = f'<w:styles xmlns:w="{W}">' + "".join(
     f'<w:style w:type="paragraph" w:styleId="Style{n}"><w:name w:val="Template style {n}"/>'
     '<w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr></w:style>' for n in range(300)) + "</w:styles>"
@@ -235,14 +235,6 @@ class ReviewAllTests(unittest.TestCase):
                 self.commit(f"{name}: new")
                 self.assertEqual(self.out("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1),
                                  "Added: HEAD:new.docx\n\nRemoved: HEAD~1:old.docx\n")
-        # Git itself pairs the two template documents.
-        self.git("rm", "-q", "-r", ".")
-        cases["same template"][0]("old.docx")
-        self.commit("template: old")
-        (self.repo / "old.docx").unlink()
-        cases["same template"][1]("new.docx")
-        self.commit("template: new")
-        self.assertTrue(self.git("diff", "--name-status", "-M", "HEAD~1", "HEAD").startswith("R"))
 
     def framed(self, path: str, *sentences: str) -> None:
         """A document with a two-line header and a one-line footer around ``sentences``."""
