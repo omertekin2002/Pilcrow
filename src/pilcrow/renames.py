@@ -51,6 +51,7 @@ class Candidate:
     extraction: Extraction | None = field(default=None, repr=False)
 
     def read(self) -> Extraction:
+        """The candidate's extraction, read once; raises whatever ``load`` raises."""
         if self.extraction is None:
             self.extraction = self.load()
         return self.extraction
@@ -102,6 +103,7 @@ def body_lines(prose: str) -> frozenset[str]:
 
 
 def weight(lines: frozenset[str]) -> int:
+    """The number of characters in ``lines``."""
     return sum(len(line) for line in lines)
 
 

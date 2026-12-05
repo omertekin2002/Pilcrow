@@ -12,7 +12,7 @@ from .extract import MAX_PACKAGE_BYTES, DocumentError, Extraction, extract
 from .files import (
     OUTPUT,
     TEXTCONV_CONFIG,
-    blob_id,
+    blob_ids,
     blob_location,
     changed,
     companions,
@@ -361,13 +361,16 @@ def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, st
     """Pair the removed and added documents of a ``review --all`` listing (see ``renames.pair``), or None.
 
     Removed documents are read from ``base``; added ones from ``head``, or from
-    the work tree, where a file is hashed for its blob ID. Without both a
-    removed and an added document nothing is read and the result is None.
+    the work tree, where the files are hashed for their blob IDs in one Git
+    process. Without both a removed and an added document nothing is read and
+    the result is None.
     """
     removed = [path for letter, path in listing if letter == "D"]
     added = [path for letter, path in listing if letter == "A"]
     if not (removed and added):
         return None
+    if head is None:
+        ids = {**ids, **blob_ids(root, added)}
 
     def committed(commit: str, path: str) -> Extraction:
         return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
@@ -378,10 +381,8 @@ def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, st
         return extract(source)
 
     return pair([Candidate(path, ids.get(path), functools.partial(committed, base, path)) for path in removed],
-                [Candidate(path, ids.get(path), functools.partial(committed, head, path)) if head is not None
-                 else Candidate(path, None if linked(root / path, root) else blob_id(root, path),
-                                functools.partial(worktree, path))
-                 for path in added])
+                [Candidate(path, ids.get(path), functools.partial(committed, head, path) if head is not None
+                           else functools.partial(worktree, path)) for path in added])
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,

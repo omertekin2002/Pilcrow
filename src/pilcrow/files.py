@@ -518,6 +518,32 @@ def blob_id(root: Path, path: str) -> str | None:
     return (found or b"").decode("ascii").strip() or None
 
 
+def blob_ids(root: Path, paths: Iterable[str]) -> dict[str, str]:
+    """The blob ID of each work-tree file in ``paths``, relative to ``root``, hashed in one Git process.
+
+    As ``blob_id``, with each path's attributes applied, but a symlink, a file
+    under a linked folder, anything that is not a regular file, and a path
+    that ``--stdin-paths`` cannot spell (one with a line break or starting with
+    a double quote) have none. If Git fails, no path has one.
+    """
+    wanted = [path for path in paths if "\n" not in path and "\r" not in path and not path.startswith('"')
+              and (root / path).is_file() and not linked(root / path, root)]
+    if not wanted:
+        return {}
+    try:
+        # Git reads --stdin-paths from the top of the work tree, not from the directory it runs in.
+        prefix = os.fsdecode((git_output(root, "rev-parse", "--show-prefix") or b"").rstrip(b"\n"))
+        listed = "".join(f"{prefix}{path}\n" for path in wanted).encode("utf-8", "surrogateescape")
+        result = subprocess.run(["git", "-C", str(root), "hash-object", "--stdin-paths"], capture_output=True,
+                                check=False, input=listed)
+    except (FileNotFoundError, ValueError):
+        return {}
+    found = result.stdout.decode("ascii", "replace").split()
+    if result.returncode != 0 or len(found) != len(wanted):
+        return {}
+    return dict(zip(wanted, found, strict=True))
+
+
 def eligible(path: Path) -> bool:
     return (path.suffix.lower() == ".docx" and not path.name.startswith("~$")
             and not any(p in EXCLUDED for p in path.parts))

@@ -832,8 +832,8 @@ listing:
   near-equal candidates, documents that share only a title line or their
   headers and footers, or any comparison when more than 50 removed or more than
   50 added documents are left after matching identical files. A document that
-  cannot be read stays added or removed, with a `note: …` on stderr; it does not
-  make the exit 2.
+  the comparison reads but cannot read stays added or removed, with a `note: …`
+  on stderr; it does not make the exit 2.
 - **`--no-renames`** turns pairing off and lists both documents as removed and
   added, as v0.1.14 and earlier do. It needs `--rev … --all` (added after
   v0.1.14).
@@ -948,7 +948,7 @@ with), a stage is not a regular file (a symlink or submodule), or a stage cannot
 be read (for example a Git LFS pointer); an exit of 2 prints no report. Rename
 conflicts are not paired: only the stages Git leaves at the path you name are
 read. `--conflict` takes one path and cannot be combined with `--rev`,
-`--merge-base` or `--root`. It writes nothing and does not resolve the conflict.
+`--merge-base`, `--no-renames` or `--root`. It writes nothing and does not resolve the conflict.
 
 To review every conflicted document at once, give `--all` instead of a path
 (`--conflict --all` also first shipped in v0.1.14):
@@ -971,7 +971,7 @@ and the others are still reported. When nothing in scope is conflicted, it
 prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
 document could not be reviewed, 1 if any report shows a change or a side
 deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with
-a path, `--rev` or `--merge-base`.
+a path, `--rev`, `--merge-base` or `--no-renames`.
 
 ## Coverage and maintenance
 

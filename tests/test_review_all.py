@@ -188,6 +188,29 @@ class ReviewAllTests(unittest.TestCase):
         self.assertEqual(self.out("--rev", "HEAD~1..HEAD", "--all", "--no-renames", code=1),
                          "Added: HEAD:a v2.docx\n\nRemoved: HEAD~1:a.docx\n")
 
+    def test_a_pair_under_a_root_or_from_a_merge_base_is_named_by_its_repository_path(self) -> None:
+        self.doc("sub/a.docx", *CLAUSES)
+        self.commit("first")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("mv", "sub/a.docx", "sub/b.docx")
+        self.doc("sub/b.docx", *CLAUSES[1:], "A new last clause.")
+        self.commit("rename and edit")
+        self.git("checkout", "-q", "main")
+        self.doc("sub/other.docx", "Added on main since the fork.")
+        self.commit("main moves on")
+        fork = self.git("rev-parse", "--short", "main~1").strip()
+        for args in (("--rev", "main...feature"), ("--rev", "main", "--rev", "feature", "--merge-base")):
+            with self.subTest(args=args):
+                printed = self.out(*args, "--all", "--root", "sub", code=1)
+                self.assertTrue(printed.startswith(
+                    f"Review: {fork}:sub/a.docx → feature:sub/b.docx ({LIKELY.format(3, 5)})\n\n"), printed)
+                self.assertNotIn("other.docx", printed)
+        # From inside the folder, against the work tree, with a rename made only on disk.
+        self.git("checkout", "-q", "feature")
+        os.replace(self.repo / "sub" / "b.docx", self.repo / "sub" / "c.docx")
+        self.assertEqual(self.out("--rev", "HEAD", "--all", code=1, cwd=self.repo / "sub"),
+                         "Renamed: HEAD:sub/b.docx → sub/c.docx (identical file)\n")
+
     def test_a_pair_prints_at_its_new_path(self) -> None:
         self.doc("c.docx", "To be removed.")
         self.doc("m.docx", "Before.")
@@ -220,7 +243,6 @@ class ReviewAllTests(unittest.TestCase):
             "forty to two": (lambda path: self.doc(path, *(f"Paragraph {n} of the long report." for n in range(40))),
                              lambda path: self.doc(path, "Paragraph 3 of the long report.",
                                                    "Paragraph 17 of the long report.")),
-            # The same header and footer around different bodies.
             # The same header and footer around different bodies: counted, they would make the pair.
             "headers and footers": (lambda path: self.framed(path, "Dear Sam."),
                                     lambda path: self.framed(path, "Dear Kim.")),
@@ -291,20 +313,38 @@ class ReviewAllTests(unittest.TestCase):
     def test_an_unreadable_candidate_stays_added_or_removed_with_a_note(self) -> None:
         self.doc("a.docx", *CLAUSES)
         self.commit("first")
+
+        def note(result: subprocess.CompletedProcess[bytes], label: str) -> None:
+            (line,) = result.stderr.decode("utf-8").splitlines()
+            self.assertTrue(line.startswith(f"note: {label}: not compared as a likely rename: cannot read DOCX"), line)
+
+        # An unreadable work-tree file on the added side.
         (self.repo / "a.docx").unlink()
         (self.repo / "bad.docx").write_bytes(b"not a zip")
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:a.docx\n\nAdded: bad.docx\n")
+        note(result, "bad.docx")
+        # A committed one on the added side,
         self.commit("second")
         result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=1)
         self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD~1:a.docx\n\nAdded: HEAD:bad.docx\n")
-        (note,) = result.stderr.decode("utf-8").splitlines()
-        self.assertTrue(note.startswith("note: HEAD:bad.docx: not compared as a likely rename: cannot read DOCX"), note)
-        # The work-tree side, and the removed side, are read the same way.
+        note(result, "HEAD:bad.docx")
+        # and on the removed side.
         (self.repo / "bad.docx").unlink()
         self.doc("good.docx", *CLAUSES)
         result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
         self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:bad.docx\n\nAdded: good.docx\n")
-        (note,) = result.stderr.decode("utf-8").splitlines()
-        self.assertTrue(note.startswith("note: HEAD:bad.docx: not compared as a likely rename: cannot read DOCX"), note)
+        note(result, "HEAD:bad.docx")
+
+    def test_a_symlink_beside_a_removed_document_is_never_read(self) -> None:
+        self.doc("a.docx", *CLAUSES)
+        self.commit("first")
+        (self.outside / "target.docx").write_bytes((self.repo / "a.docx").read_bytes())
+        (self.repo / "a.docx").unlink()
+        self.link("b.docx", str(self.outside / "target.docx"))
+        result = self.pilcrow("review", "--rev", "HEAD", "--all", code=1)
+        self.assertEqual(result.stdout.decode("utf-8"), "Removed: HEAD:a.docx\n")
+        self.notes(result, "b.docx")
 
     def test_no_renames_needs_rev_and_all(self) -> None:
         self.doc("a.docx", "Text.")
