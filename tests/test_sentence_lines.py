@@ -308,6 +308,28 @@ class CitationTests(CommandTests):
             with self.subTest(name):
                 self.assertEqual(self.prose(body, styles=CITED_STYLES), expected)
 
+    def test_a_citation_split_into_runs_reads_as_one(self) -> None:
+        # Word may store one citation in several runs, whitespace runs included; each splits as one run does.
+        for citation in ("1, 2", "1,2", "3–5", "1, 4–6", "* †"):
+            with self.subTest(citation):
+                expected = self.prose(cited("A finding.", citation), name="whole.docx")
+                self.assertEqual(expected, f"A finding.{citation}\nNext sentence.\n")
+                pieces = "".join(styled(char, SUP) for char in citation)
+                self.assertEqual(self.prose(para(run("A finding."), pieces, run(" Next sentence."))), expected)
+                trailing = para(run("A finding."), styled(citation, SUP), styled(" ", SUP), run("Next sentence."))
+                self.assertEqual(self.prose(trailing, name="trailing.docx"), expected)
+
+    def test_whitespace_in_superscript_reads_as_before(self) -> None:
+        # A whitespace-only superscript run changes nothing where no citation follows a stop.
+        cases = (para(run("A"), styled(" ", SUP), run("B. Next.")),
+                 para(run("A finding."), styled(" ", SUP), styled("4", SUP), run(" Next sentence.")),
+                 para(run("Read "), '<w:r><w:ruby><w:rubyPr/><w:rt>' + styled(" ", SUP) + "</w:rt><w:rubyBase>"
+                      + run("漢字") + "</w:rubyBase></w:ruby></w:r>", run(" aloud.")))
+        for body in cases:
+            with self.subTest(body):
+                bare = body.replace(f"<w:rPr>{SUP}</w:rPr>", "")
+                self.assertEqual(self.prose(body), self.prose(bare, name="bare.docx"))
+
     def test_doc_defaults_make_every_run_superscript(self) -> None:
         # The whole paragraph is one superscript span, which is no citation.
         self.assertEqual(self.prose(cited("A finding.", "4", ""), styles=styles_part(defaults=SUP)),

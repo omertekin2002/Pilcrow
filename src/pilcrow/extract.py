@@ -365,7 +365,7 @@ def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
 def with_guide(base: str, guide: str) -> str:
     """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
     (empty, or only spaces or breaks) shows nothing."""
-    return f"{base}({guide})" if guide.strip() else base
+    return f"{base}({guide})" if plain_text(guide).strip() else base
 
 
 def plain(text: str) -> str:
@@ -1734,10 +1734,11 @@ class Reader:
         if tag == w("t"):
             # XML source line wrapping is whitespace, unlike Word's explicit w:br.
             text = self.emit(re.sub(r"\s", " ", node.text or ""))
-            if self.run_kinds[1] == "superscript" and not self.unformatted and text.strip():
+            if self.run_kinds[1] == "superscript" and not self.unformatted and text:
                 # Marked, including a field's result, so a superscript citation after a full
                 # stop can end its sentence (prose.hold_citations); prose never shows the marks,
-                # and comment anchors and formatting metadata never get them.
+                # and comment anchors and formatting metadata never get them. Whitespace is
+                # marked too, so a citation split into runs ("1,", " ", "2") is still one span.
                 return CITE_START + text + CITE_END
             return text
         if tag == w("delText"):
@@ -1899,13 +1900,14 @@ class Reader:
             base = "".join(self.inline(child) for child in base_children)
         finally:
             closes, self.ruby_closes = self.ruby_closes, outer
+        shown = bool(plain_text(guide).strip())
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
-            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if shown else [])
             # The paragraph's fragments, in the same reading order.
             guide_parts, base_parts = fragments[fragment_start:fragment_middle], fragments[fragment_middle:]
             fragments[fragment_start:] = base_parts + ([("(", None, None), *guide_parts, (")", None, None)]
-                                                       if guide.strip() else [])
+                                                       if shown else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start
