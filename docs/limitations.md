@@ -246,23 +246,26 @@ comparing the work tree's copy, which holds only one side.
   it stays with the sentence it follows, which then ends after it. So a paragraph
   cited in AMA, Vancouver or Nature style, `…a finding.` then a superscript `1,2`,
   then ` Next…`, exports as `…a finding.1,2` and `Next…` on separate lines; the
-  citation's characters stay plain text, with no superscript marker. A citation is a span of text whose effective
-  `w:vertAlign` is `superscript` (direct formatting, then the character style, the
-  paragraph style and the document defaults, as for formatting metadata), including a
-  field's result (Zotero, EndNote, Mendeley, `NOTEREF \f`), made only of digits,
-  commas, hyphens, en dashes and the reference symbols `*`, `†`, `‡`, `§` and `¶`,
-  with spaces between them and at least one digit or symbol (`1,2`, `3–5`, `†`). It
-  must start right after the terminator or its closers (`.”¹`, `.)¹`,
-  `.[^footnote]¹`), with no whitespace between. Neighbouring superscript runs count
-  as one span. After a Chinese or Japanese terminator no whitespace is needed
-  after it (`本当。¹次の文。` is two lines); after their closers it is. The rules below still
-  look at the terminator, so `et al.⁵ Then`, `finding.⁵ and more`, `Art.⁵ 12` and
-  `1.² Scope` keep the sentence going. Superscript letters (`Acme.ᵀᴹ Next`, `1ˢᵗ`),
-  a bracketed `[4]`, a superscript after whitespace and one before the full stop
-  (`effect⁴. Next`) change nothing, and neither does text raised with `w:position`
-  instead of `w:vertAlign`. Documents with a superscript citation right after a
-  terminator report stale companions once after upgrading to this rule; others
-  produce byte-identical companions.
+  citation's characters stay plain text, with no superscript marker. A citation is a
+  span of text whose effective `w:vertAlign` is `superscript` (direct formatting, then
+  the character style, the paragraph style and the document defaults, as for
+  formatting metadata), including a field's result (Zotero, EndNote, Mendeley,
+  `NOTEREF \f`), tabs, symbols and non-breaking hyphens, made only of digits, commas,
+  hyphens, en dashes and the reference symbols `*`, `†`, `‡`, `§` and `¶`, with spaces
+  between them and at least one digit or symbol (`1,2`, `3–5`, `†`). Neighbouring
+  superscript runs count as one span, however Word splits them. It must follow the
+  terminator directly, or after closers and note references (`.”¹`, `.)¹`,
+  `.[^footnote]¹`), with no whitespace between. After a Chinese or Japanese
+  terminator no whitespace is needed after it (`本当。¹次の文。` is two lines); after
+  their closers it is. A full-width `．` between a digit and a raised digit stays a
+  decimal point (`３．⁵⁰ドル`). The rules below still look at the terminator, so
+  `et al.⁵ Then`, `finding.⁵ and more`, `Art.⁵ 12` and `1.² Scope` keep the sentence
+  going. Superscript letters (`Acme.ᵀᴹ Next`, `1ˢᵗ`), a bracketed `[4]`, a
+  superscript after whitespace, after an opening quote (`endet. »¹⁴C`) or before the
+  full stop (`effect⁴. Next`) change nothing, and neither does text raised with
+  `w:position` instead of `w:vertAlign`. Documents with a superscript citation right
+  after a terminator report stale companions once after upgrading to this rule;
+  others produce byte-identical companions.
 - Upgrading from a version without the note-reference rule: documents with a
   footnote or endnote reference right after a sentence's terminator report stale
   companions once, because those paragraphs now split into one line per sentence.

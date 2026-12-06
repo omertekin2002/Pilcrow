@@ -40,15 +40,17 @@ NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
 # whitespace to str.split() or to a regular expression's \s.
 CITE_START, CITE_END = "\x03", "\x04"
 # A superscript citation (AMA, Vancouver, Nature, numeric Zotero and EndNote styles): digits,
-# commas, hyphens, en dashes and the reference symbols * † ‡ § ¶, spaces between them, with at
-# least one digit or symbol ("1,2", "3–5", "†"). Letters ("TM", "st") make it no citation.
-CITATION_TEXT = re.compile(r"(?=[^0-9*†‡§¶]*[0-9*†‡§¶])[0-9*†‡§¶,\-–]+(?: [0-9*†‡§¶,\-–]+)*")
-# A held superscript span, and one held as a citation (see hold_citations).
+# commas, hyphens (also Word's non-breaking hyphen), en dashes and the reference symbols
+# * † ‡ § ¶, single spaces between them, with at least one digit or symbol ("1,2", "3–5", "†").
+# Letters ("TM", "st") make it no citation.
+CITATION_TEXT = re.compile(r"(?=[^0-9*†‡§¶]*[0-9*†‡§¶])[0-9*†‡§¶,\-–\u2011]+(?: [0-9*†‡§¶,\-–\u2011]+)*")
+# A marked superscript span, and one held as a citation (see hold_citations).
 HELD_SPAN = re.compile("\x03([^\x03\x04]*)\x04")
 CITATION = "\x03[^\x03\x04]*\x04"
-# A held citation may start only right after a terminator or one of the closers that may
-# follow one (a note reference ends in "]").
-CITATION_AFTER = frozenset(LATIN_STOPS + "。！？．”’\"')]»›」』）】〉》")
+# What may stand between a terminator and a citation: closers and note references.
+CLOSER_CHARS = frozenset("”’\"')]»›」』）】〉》")
+STOP_CHARS = frozenset(LATIN_STOPS + "。！？．")
+NOTE_TEXTS = ("[^footnote]", "[^endnote]")
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
 # reference brackets, closing guillemets and note references, in any order, with the sentence.
 # Decimal points have no following space.
@@ -126,27 +128,60 @@ def plain_text(text: str) -> str:
     return text.replace(CITE_START, "").replace(CITE_END, "") if CITE_START in text else text
 
 
+def after_stop(text: str, start: int, end: int, after: bool) -> bool:
+    """Whether ``text[start:end]`` ends with a terminator followed only by closers and note
+    references, or holds only those and ``after`` says the same of the text before ``start``.
+
+    Scans back only over that tail, so each character is read once per line.
+    """
+    index = end
+    while index > start:
+        if text.endswith(NOTE_TEXTS, start, index):
+            index = text.rindex("[^", start, index)
+        elif text[index - 1] in CLOSER_CHARS:
+            index -= 1
+        else:
+            return text[index - 1] in STOP_CHARS
+    return after
+
+
 def hold_citations(line: str) -> str:
-    """``line`` keeping the superscript marks only around citations placed right after a
-    terminator or its closers, with nothing between, so the boundaries can end a sentence after
-    them; every other superscript span loses its marks.
+    """``line`` keeping the superscript marks only around citations that follow a terminator,
+    with only closers, note references and other citations between and no whitespace, so the
+    boundaries can end a sentence after them; every other superscript span loses its marks.
 
     Neighbouring superscript spans join into one. A citation's whitespace is normalized and the
-    whitespace at its end moves out of it, so normalizing the result gives the line's text.
+    whitespace at its end moves out of it, so normalizing the result gives the line's text. A
+    full-width full stop between digits stays a decimal point ("３．" then a superscript "50").
     """
     if CITE_START not in line:
         return line
-
-    def hold(match: re.Match[str]) -> str:
+    line = line.replace(CITE_END + CITE_START, "")
+    parts = []
+    last = 0
+    # Whether the text read so far ends after a terminator and only closers, notes and citations,
+    # and its last character as it will be split (a span that is no citation loses its marks).
+    after, tail = False, ""
+    for match in HELD_SPAN.finditer(line):
+        begin = match.start()
+        gap = line[last:begin]
+        after = after_stop(line, last, begin, after)
+        before = (tail + gap)[-2:]
         span = match[1]
         core = normalize(span)
-        if (core and not span[0].isspace() and match.start() and line[match.start() - 1] in CITATION_AFTER
-                and CITATION_TEXT.fullmatch(core)):
-            return CITE_START + core + CITE_END + (" " if span[-1].isspace() else "")
-        return span
-
-    line = line.replace(CITE_END + CITE_START, "")
-    return HELD_SPAN.sub(hold, line)
+        parts.append(gap)
+        if (after and core and not span[0].isspace() and CITATION_TEXT.fullmatch(core)
+                and not (before[-1:] == "．" and before[:1].isdecimal() and core[0].isdecimal())):
+            trailing = span[-1].isspace()
+            parts.append(CITE_START + core + CITE_END + (" " if trailing else ""))
+            after = not trailing
+        else:
+            parts.append(span)
+            after = after_stop(span, 0, len(span), after)
+        tail = (tail + gap + parts[-1])[-2:]
+        last = match.end()
+    parts.append(line[last:])
+    return "".join(parts)
 
 
 def sentences(text: str) -> list[str]:

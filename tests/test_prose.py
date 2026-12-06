@@ -584,7 +584,9 @@ PUNCTUATION_164 = [mark for mark in PUNCTUATION_147 if "[^endnote]" not in mark]
     "." + sup("4") + '"', "?" + sup("2"), "!" + sup("2"), "…" + sup("2"), "।" + sup("2"), "。" + sup("1"),
     "。" + sup("1") + "」", "。」" + sup("1"), "？" + sup("2") + sup("3"), "．" + sup("1"), sup("4") + ".",
     sup("4"), " " + sup("4"), ". " + sup("4"), "." + sup("") + "x", "." + sup("4a"), "." + sup("٣"),
-    "." + sup("1") + "." + sup("2"), ". »" + sup("1"), "»" + sup("1")]
+    "." + sup("1") + "." + sup("2"), ". »" + sup("1"), "»" + sup("1"), ".»" + sup("1"), " »" + sup("14"),
+    "．" + sup("5"), "\uff13．" + sup("50"), "３．" + sup("†"), "5." + sup("5"), "." + sup("1\u20112"),
+    "." + sup("1\t2"), ".”" + sup("1") + "[^footnote]" + sup("2"), "x" + sup(".") + sup("1"), sup(".") + "”" + sup("1")]
 
 
 def random_text_164(rng: random.Random) -> str:
@@ -596,15 +598,27 @@ def random_text_164(rng: random.Random) -> str:
     return "".join(pieces)
 
 
-# Issue #164: a superscript citation may start right after these, with nothing between.
-CITATION_PRECEDERS = LATIN_STOPS + "。！？．" + LATIN_CLOSERS + FULL_WIDTH_CLOSERS
-CITATION_CHARACTERS = frozenset("0123456789,-–*†‡§¶ ")
+CITATION_CHARACTERS = frozenset("0123456789,-–\u2011*†‡§¶ ")
+
+
+def follows_stop(prefix: str) -> bool:
+    """Whether ``prefix`` ends with a terminator, then only closers and note references, scanned naively."""
+    while prefix:
+        mark = next((mark for mark in NOTE_MARKS if prefix.endswith(mark)), "")
+        if mark:
+            prefix = prefix[:-len(mark)]
+        elif prefix[-1] in LATIN_CLOSERS + FULL_WIDTH_CLOSERS:
+            prefix = prefix[:-1]
+        else:
+            return prefix[-1] in LATIN_STOPS + "。！？．"
+    return False
 
 
 def citation_sentences(text: str) -> list[str]:
     """Issue #164's rule, written naively as an oracle: a superscript span made only of digits,
     commas, hyphens, en dashes, reference symbols and single spaces between them, with a digit or
-    symbol, that starts right after a terminator or closer splits like a note reference.
+    symbol, that follows a terminator with only closers and note references (cited ones too)
+    between splits like a note reference; after a full-width full stop between digits it does not.
 
     Each such citation is stood in for by "[^endnote]" (which the text must not hold), split by
     ``reference_sentences``, then put back; every other superscript span is plain text.
@@ -623,9 +637,10 @@ def citation_sentences(text: str) -> list[str]:
             close = line.index(CITE_END, index)
             span = line[index + 1:close]
             core = span.rstrip()
-            if (core and not core[0].isspace() and index > 0 and line[index - 1] in CITATION_PRECEDERS
-                    and set(core) <= CITATION_CHARACTERS and "  " not in core
-                    and any(char not in ",-– " for char in core)):
+            before = "".join(out)
+            if (core and not core[0].isspace() and follows_stop(before) and set(core) <= CITATION_CHARACTERS
+                    and "  " not in core and any(char not in ",-–\u2011 " for char in core)
+                    and not (re.search(r"\d．$", before) and core[0].isdecimal())):
                 held.append(core)
                 out.append("[^endnote]" + span[len(core):])
             else:
@@ -689,6 +704,13 @@ EXPECTED_164 = {
     f"A claim.{sup('[4]')} Next.": ["A claim.[4] Next."],
     f"A claim.{sup('4a')} Next.": ["A claim.4a Next."],
     f"Line one.{sup('1')}\nLine two.{sup('2')} Three.": ["Line one.1", "Line two.2", "Three."],
+    # An opening guillemet or a closer with no terminator before it holds no citation.
+    f"Der Bericht endet. »{sup('14')}C wurde gemessen.« Dann.": ["Der Bericht endet.", "»14C wurde gemessen.« Dann."],
+    f"See (Smith){sup('4')} Next.": ["See (Smith)4 Next."],
+    # A full-width full stop between digits is a decimal point, raised or not.
+    f"価格は３．{sup('50')}ドルです。次。": ["価格は３．50ドルです。", "次。"],
+    f"本当３．{sup('†')}次。": ["本当３．†", "次。"],
+    f"A finding.{sup('1‑3')} Next.": ["A finding.1‑3", "Next."],
 }
 
 

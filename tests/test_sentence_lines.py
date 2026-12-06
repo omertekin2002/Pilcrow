@@ -319,6 +319,18 @@ class CitationTests(CommandTests):
                 trailing = para(run("A finding."), styled(citation, SUP), styled(" ", SUP), run("Next sentence."))
                 self.assertEqual(self.prose(trailing, name="trailing.docx"), expected)
 
+    def test_tabs_symbols_and_non_breaking_hyphens_belong_to_the_citation(self) -> None:
+        raised = f"<w:rPr>{SUP}</w:rPr>"
+        cases = {
+            "tab": (f"<w:r>{raised}<w:t>1,</w:t><w:tab/><w:t>2</w:t></w:r>", "A finding.1, 2\nNext sentence.\n"),
+            "non-breaking hyphen": (f"<w:r>{raised}<w:t>1</w:t><w:noBreakHyphen/><w:t>3</w:t></w:r>",
+                                    "A finding.1\u20113\nNext sentence.\n"),
+            "symbol": (f'<w:r>{raised}<w:sym w:font="Symbol" w:char="F032"/></w:r>', "A finding.2\nNext sentence.\n"),
+        }
+        for name, (runs, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(para(run("A finding."), runs, run(" Next sentence."))), expected)
+
     def test_whitespace_in_superscript_reads_as_before(self) -> None:
         # A whitespace-only superscript run changes nothing where no citation follows a stop.
         cases = (para(run("A"), styled(" ", SUP), run("B. Next.")),
@@ -353,6 +365,12 @@ class CitationTests(CommandTests):
                                "A dose of 105 units.\nNext sentence.\n"),
             "a bracketed number": (para(run("A finding."), styled("[4]", SUP), run(" Next sentence.")),
                                    "A finding.[4] Next sentence.\n"),
+            "an opening guillemet": (para(run("Der Bericht endet. »"), styled("14", SUP), run("C wurde gemessen.«")),
+                                     "Der Bericht endet.\n»14C wurde gemessen.«\n"),
+            "a closer with no terminator": (para(run("See (Smith)"), styled("4", SUP), run(" Next sentence.")),
+                                            "See (Smith)4 Next sentence.\n"),
+            "a full-width decimal point": (para(run("価格は３．"), styled("50", SUP), run("ドルです。")),
+                                           "価格は３．50ドルです。\n"),
             "an equation's superscript": (para(run("Energy."), '<m:oMath xmlns:m="http://schemas.openxmlformats.org/'
                                                'officeDocument/2006/math"><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e>'
                                                '<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>',

@@ -1465,7 +1465,9 @@ class Reader:
     def emit(self, text: str, anchored: str | None = None) -> str:
         """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
 
-        Text inside a field nested in another field's code gives neither.
+        Text inside a field nested in another field's code gives neither. Superscript text
+        comes back between CITE_START and CITE_END, so a superscript citation after a full stop
+        can end its sentence (prose.hold_citations); the story never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1477,6 +1479,11 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
+        if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
+            # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
+            # splits into runs ("1,", " ", "2") is still one span; note references, equations,
+            # pictures and line breaks do not.
+            return CITE_START + text + CITE_END
         return text
 
     def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
@@ -1733,14 +1740,7 @@ class Reader:
                 self.paragraph_style = outer_style
         if tag == w("t"):
             # XML source line wrapping is whitespace, unlike Word's explicit w:br.
-            text = self.emit(re.sub(r"\s", " ", node.text or ""))
-            if self.run_kinds[1] == "superscript" and not self.unformatted and text:
-                # Marked, including a field's result, so a superscript citation after a full
-                # stop can end its sentence (prose.hold_citations); prose never shows the marks,
-                # and comment anchors and formatting metadata never get them. Whitespace is
-                # marked too, so a citation split into runs ("1,", " ", "2") is still one span.
-                return CITE_START + text + CITE_END
-            return text
+            return self.emit(re.sub(r"\s", " ", node.text or ""))
         if tag == w("delText"):
             return ""
         if tag in {w("br"), w("cr")}:
