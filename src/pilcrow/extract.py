@@ -21,7 +21,15 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from defusedxml import ElementTree as ET
 
-from .prose import CITE_END, CITE_START, normalize, plain_text, sentences
+from .prose import (
+    CITE_END,
+    CITE_START,
+    ORDINAL_STOP,
+    normalize,
+    ordinal_language,
+    plain_text,
+    sentences,
+)
 
 if TYPE_CHECKING:
     # Only the node type; all parsing goes through defusedxml.
@@ -858,7 +866,9 @@ def picture_line(entry: dict[str, Any]) -> str:
 
 
 def run_properties(properties: Element | None) -> dict[str, Any]:
-    """The strike and double strike (bool) and w:vertAlign value (str) a w:rPr sets directly."""
+    """The strike and double strike (bool), w:vertAlign value (str) and w:lang/@w:val (str,
+    "lang") a w:rPr sets directly. A w:lang without w:val (only w:eastAsia or w:bidi) sets no
+    language."""
     found: dict[str, Any] = {}
     if properties is None:
         return found
@@ -869,6 +879,9 @@ def run_properties(properties: Element | None) -> dict[str, Any]:
     vertical = properties.find("w:vertAlign", NS)
     if vertical is not None:
         found["vertAlign"] = attr(vertical, "val").strip()
+    language = properties.find("w:lang", NS)
+    if language is not None and (value := attr(language, "val").strip()):
+        found["lang"] = value
     return found
 
 
@@ -1016,6 +1029,8 @@ class Reader:
         # The kinds of the run being read, and the paragraph style its paragraph applies.
         self.run_kinds: tuple[str | None, str | None] = (None, None)
         self.paragraph_style = ""
+        # Whether the run being read is in an ordinal-dot language (prose.ORDINAL_LANGUAGES).
+        self.run_ordinal = False
         # Inside text whose run formatting is not recorded: note references and equations.
         self.unformatted = 0
         # Inside a w:fldSimple, whose result, like a complex field's, is not recorded either.
@@ -1467,7 +1482,9 @@ class Reader:
 
         Text inside a field nested in another field's code gives neither. Superscript text
         comes back between CITE_START and CITE_END, so a superscript citation after a full stop
-        can end its sentence (prose.hold_citations); the story never gets the marks.
+        can end its sentence (prose.hold_citations), and each full stop in a run of an
+        ordinal-dot language comes after ORDINAL_STOP (prose.ordinal_continues); the story
+        never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1479,6 +1496,10 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
+        if self.run_ordinal and not self.unformatted and "." in text:
+            # A full stop in an ordinal-dot language may follow an ordinal ("am 3. Oktober"),
+            # which does not end its sentence (prose.ordinal_continues).
+            text = text.replace(".", ORDINAL_STOP + ".")
         if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
             # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
             # splits into runs ("1,", " ", "2") is still one span; note references, equations,
@@ -1727,11 +1748,12 @@ class Reader:
             self.comment_marker(node)
             return ""
         if tag == w("r"):
-            outer_kinds, self.run_kinds = self.run_kinds, self.run_formatting(node)
+            outer_kinds, outer_ordinal = self.run_kinds, self.run_ordinal
+            self.run_kinds, self.run_ordinal = self.run_formatting(node)
             try:
                 return "".join(self.inline(child) for child in node)
             finally:
-                self.run_kinds = outer_kinds
+                self.run_kinds, self.run_ordinal = outer_kinds, outer_ordinal
         if tag == w("p"):
             outer_style, self.paragraph_style = self.paragraph_style, self.paragraph_style_id(node)
             try:
@@ -2006,8 +2028,8 @@ class Reader:
     def style_run(self, style_id: str) -> dict[str, Any]:
         """A style's run properties through its w:basedOn chain: "strike" is whether the styles
         in the chain that turn strike on toggle it on (an odd number of them), as for any toggle
-        property; double strike (bool) and w:vertAlign (str) come from the nearest style that
-        sets them, and are absent when none does."""
+        property; double strike (bool), w:vertAlign (str) and the language ("lang", str) come
+        from the nearest style that sets them, and are absent when none does."""
         if style_id in self.style_runs:
             return self.style_runs[style_id]
         found: dict[str, Any] = {}
@@ -2026,8 +2048,9 @@ class Reader:
         self.style_runs[style_id] = found
         return found
 
-    def run_formatting(self, run: Element) -> tuple[str | None, str | None]:
-        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"].
+    def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], bool]:
+        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"],
+        and whether its language (w:lang/@w:val) is an ordinal-dot language (prose.ORDINAL_LANGUAGES).
 
         Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
         and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
@@ -2035,7 +2058,7 @@ class Reader:
         paragraph and character style chains) toggles the state, so a strike in both the
         paragraph and the character style, or in a style and the style it is based on, cancels
         out. Double strike is not a toggle property, so the nearest setting wins, as for
-        w:vertAlign. Table styles are not read.
+        w:vertAlign and the language ("x-none" names none). Table styles are not read.
         """
         direct = run.find("w:rPr", NS)
         own = run_properties(direct)
@@ -2051,7 +2074,8 @@ class Reader:
             bool(defaults.get("strike")) ^ paragraph["strike"] ^ character["strike"])
         strike = "double strikethrough" if double else "strikethrough" if single else None
         vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
-        return strike, VERTICAL.get(vertical)
+        language = next((layer["lang"] for layer in layers if "lang" in layer), "")
+        return (strike, VERTICAL.get(vertical)), ordinal_language(language)
 
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:
         direct = paragraph.find("w:pPr", NS)
@@ -2082,8 +2106,8 @@ class Reader:
         """
         texts: list[str] = []
         boxes: list[Element | str] = []
-        outer = self.run_kinds, self.paragraph_style
-        self.run_kinds = (None, None)
+        outer = self.run_kinds, self.run_ordinal, self.paragraph_style
+        self.run_kinds, self.run_ordinal = (None, None), False
         self.fragments.append([])
         try:
             for node in nodes:
@@ -2095,7 +2119,7 @@ class Reader:
                     self.comment_marker(node)
         finally:
             fragments = self.fragments.pop()
-            self.run_kinds, self.paragraph_style = outer
+            self.run_kinds, self.run_ordinal, self.paragraph_style = outer
         self.record_formatting(fragments)
         self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.

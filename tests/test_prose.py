@@ -19,7 +19,9 @@ from pilcrow.prose import (
     FULL_WIDTH_STOP,
     NOTE_MARK,
     NUMBER_ABBREVIATIONS,
+    ORDINAL_STOP,
     normalize,
+    ordinal_language,
     sentences,
 )
 
@@ -781,6 +783,127 @@ class CitationTests(unittest.TestCase):
         elapsed = time.perf_counter() - started
         self.assertEqual(len(result), count)
         self.assertEqual(result[-1], f"Sentence {count - 1} reports a finding.{count - 1},{count}")
+        self.assertLess(elapsed, 5.0)
+
+
+def ordinal(text: str) -> str:
+    """``text`` with every full stop marked, as extract.py hands over a run in an ordinal-dot language."""
+    return text.replace(".", ORDINAL_STOP + ".")
+
+
+# Issue #167: in an ordinal-dot language, a full stop after an ordinal, then whitespace and a
+# letter, does not end the sentence.
+EXPECTED_167 = {
+    "Am 3. Oktober 1990 wurde Deutschland vereint. Danach kam der 2. Weltkrieg nicht.":
+        ["Am 3. Oktober 1990 wurde Deutschland vereint.", "Danach kam der 2. Weltkrieg nicht."],
+    "Ludwig XIV. war König.": ["Ludwig XIV. war König."],
+    "Yargıtay 17. Hukuk Dairesi bu kararı verdi. Sonra II. Dünya Savaşı.":
+        ["Yargıtay 17. Hukuk Dairesi bu kararı verdi.", "Sonra II. Dünya Savaşı."],
+    "Yönetmeliğin 16. Maddesinin 13. Fıkrası uyarınca karar verildi.":
+        ["Yönetmeliğin 16. Maddesinin 13. Fıkrası uyarınca karar verildi."],
+    "ATATÜRK CADDESİ 3. SOKAK": ["ATATÜRK CADDESİ 3. SOKAK"],
+    "Kapitel 2.3. Absatz 4 gilt.": ["Kapitel 2.3. Absatz 4 gilt."],
+    "Im (3. Stock) und „4. Stock“ gilt das.": ["Im (3. Stock) und „4. Stock“ gilt das."],
+    "Sonra CCCXCIX. Madde geldi.": ["Sonra CCCXCIX. Madde geldi."],
+    "3. Oktober war es.": ["3. Oktober war es."],
+    # A sentence's start is a token's start, after a terminator that needs no whitespace; text
+    # right after a Latin terminator is no token's start.
+    "本当。3. Oktober war es.": ["本当。", "3. Oktober war es."],
+    "Wirklich?!…3. Oktober war es.": ["Wirklich?!…3.", "Oktober war es."],
+    # Still sentence ends: four digits, a digit, nothing, a closer or note after the stop, another
+    # terminator, no whitespace, a lowercase Roman numeral, a number inside a word, a numeral past CCCXCIX.
+    "im Jahr 1990. Danach kam es.": ["im Jahr 1990.", "Danach kam es."],
+    "Seite 5. 6 Tage später.": ["Seite 5.", "6 Tage später."],
+    "Es waren 5.": ["Es waren 5."],
+    "Es waren 5. »Gut«, sagte er.": ["Es waren 5.", "»Gut«, sagte er."],
+    "Es waren (5.) Dann.": ["Es waren (5.)", "Dann."],
+    "Es waren 5.[^footnote] Dann.": ["Es waren 5.[^footnote]", "Dann."],
+    "Es waren 5! Dann. Es waren 5? Dann.": ["Es waren 5!", "Dann.", "Es waren 5?", "Dann."],
+    "Es waren 5.. Dann.": ["Es waren 5..", "Dann."],
+    "Es waren xiv. Dann.": ["Es waren xiv.", "Dann."],
+    "Typ A3. Dann.": ["Typ A3.", "Dann."],
+    "Es war CD. Dann.": ["Es war CD.", "Dann."],
+    "Es waren 5\nDann.": ["Es waren 5", "Dann."],
+    "Es waren 5.\nDann.": ["Es waren 5.", "Dann."],
+    # Unchanged: a typed paragraph number, abbreviations, lowercase.
+    "12. Der Kunde zahlt. Dr. Müller kam.": ["12. Der Kunde zahlt.", "Dr. Müller kam."],
+    "Es kam der 3. und dann der 4. Tag.": ["Es kam der 3. und dann der 4. Tag."],
+}
+
+
+def ordinal_oracle(text: str) -> list[str]:
+    """The unmarked lines, with each line ending in an ordinal's full stop joined to the next line of
+    the same text line when that starts with a letter, scanned naively."""
+    ordinal_end = re.compile(r"(?:^|(?<=[\s(\[{\"'“‘„‚«‹»›]))(?:(?:[0-9]{1,3}\.)*[0-9]{1,3}"
+                             r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.\Z")
+    result: list[str] = []
+    for line in text.split("\n"):
+        joined: list[str] = []
+        for found in sentences(line):
+            if joined and ordinal_end.search(joined[-1]) and found[:1].isalpha():
+                joined[-1] += " " + found
+            else:
+                joined.append(found)
+        result.extend(joined)
+    return result
+
+
+class OrdinalTests(unittest.TestCase):
+    """Issue #167: ordinal numbers with a full stop in German, Turkish and other ordinal-dot languages."""
+
+    def test_expected_sentences(self) -> None:
+        for text, expected in EXPECTED_167.items():
+            with self.subTest(text=text):
+                self.assertEqual(sentences(ordinal(text)), expected)
+                self.assertEqual(ordinal_oracle(text), expected)
+
+    def test_unmarked_text_splits_as_before(self) -> None:
+        self.assertEqual(sentences("Am 3. Oktober. Sonra II. Dünya Savaşı."),
+                         ["Am 3.", "Oktober.", "Sonra II.", "Dünya Savaşı."])
+        self.assertEqual(sentences("The score was 17. Then we left."), ["The score was 17.", "Then we left."])
+
+    def test_matches_the_oracle_on_seeded_random_text(self) -> None:
+        rng = random.Random(20261207)
+        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(5000))]
+        for case, text in enumerate(texts):
+            with self.subTest(case=case, text=text):
+                found = sentences(ordinal(text))
+                self.assertEqual(found, ordinal_oracle(text))
+                self.assertFalse(any(ORDINAL_STOP in line for line in found))
+
+    def test_marks_with_citations_and_partly_marked_text(self) -> None:
+        rng = random.Random(20261208)
+        for case in range(2000):
+            text = random_text_164(rng)
+            with self.subTest(case=case, text=text):
+                found = sentences(ordinal(text))
+                self.assertFalse(any(ORDINAL_STOP in line for line in found))
+                bare = text.replace(CITE_START, "").replace(CITE_END, "")
+                self.assertEqual(re.sub(r"\s", "", "".join(found)), re.sub(r"\s", "", bare))
+        # Only the marked stop decides: an English run's "17." beside a German run's "3.".
+        self.assertEqual(sentences("Am 3" + ORDINAL_STOP + ". Oktober. The score was 17. Then we left."),
+                         ["Am 3. Oktober.", "The score was 17.", "Then we left."])
+
+    def test_ordinal_languages(self) -> None:
+        for language in ("de", "de-DE", "DE-at", "tr-TR", "tr_TR", "nb-NO", "nn-NO", "no", "da-DK", "fi-FI",
+                         "is-IS", "fo-FO", "cs-CZ", "sk-SK", "pl-PL", "hu-HU", "hr-HR", "sr-Latn-RS", "bs-BA",
+                         "sl-SI", "et-EE", "lv-LV"):
+            with self.subTest(language):
+                self.assertTrue(ordinal_language(language))
+        for language in ("", "x-none", "en-US", "fr-FR", "ru-RU", "lt-LT", "nl-NL", "deu", "d", "-de"):
+            with self.subTest(language):
+                self.assertFalse(ordinal_language(language))
+
+    def test_long_runs_split_in_linear_time(self) -> None:
+        count = 20_000
+        text = ordinal(" ".join(f"Am {n % 1000}. Oktober kam der {n % 30}. Zug. Satz {n} endet." for n in range(count)))
+        runs = [ordinal("1." * 200_000 + " X"), ordinal("1. A " * 200_000), ordinal("I. " * 200_000 + "x")]
+        started = time.perf_counter()
+        result = sentences(text)
+        for run in runs:
+            self.assertEqual(len(sentences(run)), 1)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(result), 2 * count)
         self.assertLess(elapsed, 5.0)
 
 

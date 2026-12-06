@@ -290,6 +290,34 @@ comparing the work tree's copy, which holds only one side.
   these forms report stale companions once, because their sentence lines change.
   Run `pilcrow export` and commit the refreshed companions. Documents without
   them produce byte-identical companions.
+- Ordinal numbers with a full stop: in a run whose language writes ordinals that way,
+  a `.` right after an ordinal, followed by whitespace and then a letter, does not
+  end the sentence, so `Am 3. Oktober 1990 wurde Deutschland vereint.`,
+  `Yargıtay 17. Hukuk Dairesi bu kararı verdi.`, `Ludwig XIV. war König.` and
+  `II. Dünya Savaşı bitti.` are each one line. The languages, by the primary subtag
+  of the `w:val` of the `w:lang` that applies to the run holding the full stop (in
+  any case, before `-` or `_`), are German `de`, Danish `da`, Norwegian `nb`, `nn`
+  and `no`, Finnish `fi`, Icelandic `is`, Faroese `fo`, Czech `cs`, Slovak `sk`,
+  Polish `pl`, Hungarian `hu`, Croatian `hr`, Serbian `sr`, Bosnian `bs`, Slovenian
+  `sl`, Estonian `et`, Latvian `lv` and Turkish `tr`. The language comes from the
+  run's direct formatting, then its character style (or the default character
+  style), the paragraph style (or the default paragraph style), each through its
+  `w:basedOn` chain, then `w:docDefaults`; the nearest `w:val` wins. `w:eastAsia`
+  and `w:bidi` are not read, a `w:lang` without `w:val` sets nothing, and `x-none`
+  or no language at all keeps the rule off. The text's own words are never used to
+  guess its language. An ordinal is a whole token (after whitespace, an opening
+  bracket or quotation mark, or the sentence's start) of one to three digits,
+  optionally in dotted groups (`2.3.`), or an upper-case Roman numeral from `I` to
+  `CCCXCIX`. A four-digit number (`im Jahr 1990. Danach`), a digit after the space
+  (`Seite 5. 6 Tage`), a closer or note reference after the full stop, `!`, `?`
+  and the paragraph's end still end a sentence. The trade-off: in these languages a
+  sentence that really ends in such a number or Roman numeral, before a word with
+  a capital letter, shares a line with the next sentence (`Es waren 17. Dann
+  gingen wir.` is one line), and so does English text in a document whose
+  defaults say it is German or Turkish and whose runs name no language. Other
+  language-specific abbreviations (`z. B.`, `bzw.`, `Nr. 5`) are not handled.
+  Upgrading: documents whose text is in one of these languages and holds such an
+  ordinal report stale companions once; others produce byte-identical companions.
 - A paragraph number typed at the very start of a line stays on the line with its
   text: `12. The Customer shall pay.`, `2.3. Methods and data`, `IV. Results` and
   `xii. The term` are each one line, as is the saved `1.` of a locked `AUTONUM`
