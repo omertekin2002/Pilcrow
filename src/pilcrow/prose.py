@@ -6,6 +6,7 @@ numbers with a full stop in languages that write them so ("am 3. Oktober").
 """
 
 import re
+from collections.abc import Iterator
 
 ABBREVIATIONS = frozenset(
     "mr mrs ms dr prof sr jr st vs etc e.g i.e fig figs eq eqs ref refs vol no pp al cf viz".split()
@@ -97,13 +98,15 @@ ORDINAL_LANGUAGES = frozenset("de da nb nn no fi is fo cs sk pl hu hr sr bs sl e
 # Put by extract.py before each full stop in a run of an ordinal-dot language and consumed by
 # sentences(), which never returns it. XML 1.0 text cannot contain it, and it is not whitespace.
 ORDINAL_STOP = "\x05"
-# An ordinal before a marked full stop: 1-3 decimal digits, optionally in dotted groups ("2.3."),
-# or an upper-case Roman numeral from I to CCCXCIX, as in PARAGRAPH_NUMBER. A four-digit year
-# ("im Jahr 1990.") still ends a sentence.
-ORDINAL = re.compile(r"(?:[0-9]{1,3}\.)*[0-9]{1,3}|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+# A marked full stop that whitespace follows: the only kind that can end a sentence here.
+MARKED_STOP = re.compile(ORDINAL_STOP + r"\.(?=\s)")
+# An ordinal before a marked full stop: 1-3 decimal digits (any script's, such as full-width
+# ones), optionally in dotted groups ("2.3."), or an upper-case Roman numeral from I to CCCXCIX,
+# as in PARAGRAPH_NUMBER. A four-digit year ("im Jahr 1990.") still ends a sentence.
+ORDINAL = re.compile(r"(?:\d{1,3}\.)*\d{1,3}|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
 # What may stand just before an ordinal token, besides whitespace and the line's start: an
-# opening bracket or quotation mark.
-ORDINAL_OPENERS = frozenset("([{\"'“‘„‚«‹»›")
+# opening bracket or quotation mark, including the Finnish and Swedish ”…” and ’…’.
+ORDINAL_OPENERS = frozenset("([{\"'“‘„‚«‹»›”’")
 
 
 def normalize(text: str) -> str:
@@ -158,15 +161,19 @@ def ordinal_continues(line: str, start: int, stop: int, end: int) -> bool:
                 and (first == start or line[first - 1].isspace() or line[first - 1] in ORDINAL_OPENERS))
 
 
-def ordinal_stops(line: str) -> tuple[str, frozenset[int]]:
-    """``line`` without ORDINAL_STOP marks, and the offsets in it of the full stops they marked."""
-    parts = line.split(ORDINAL_STOP)
-    stops = []
-    offset = 0
-    for part in parts[:-1]:
-        offset += len(part)
-        stops.append(offset)
-    return "".join(parts), frozenset(stops)
+def ordinal_stops(line: str) -> Iterator[int]:
+    """In increasing order, the offsets in ``line`` without its ORDINAL_STOP marks of the marked
+    full stops that whitespace follows, the only ones that can end a sentence (see
+    ordinal_continues).
+
+    Read lazily alongside the boundaries, so a long run of marked full stops costs no memory per stop.
+    """
+    removed = last = 0
+    for match in MARKED_STOP.finditer(line):
+        removed += line.count(ORDINAL_STOP, last, match.start())
+        yield match.start() - removed
+        removed += 1
+        last = match.end()
 
 
 def plain_text(text: str) -> str:
@@ -251,11 +258,15 @@ def sentences(text: str) -> list[str]:
     """
     result = []
     marked = ORDINAL_STOP in text
-    ordinals: frozenset[int] = frozenset()
     for line in text.split("\n"):
         line = normalize(hold_citations(line))
-        if marked:
-            line, ordinals = ordinal_stops(line)
+        # The next marked full stop that whitespace follows, at or after the boundary being read.
+        ordinals: Iterator[int] = iter(())
+        ordinal = -1
+        if marked and ORDINAL_STOP in line:
+            ordinals = ordinal_stops(line)
+            ordinal = next(ordinals, -1)
+            line = line.replace(ORDINAL_STOP, "")
         start = 0
         # A label holds no whitespace, so only the line's first boundary can end one.
         label = PARAGRAPH_NUMBER.match(line)
@@ -265,8 +276,10 @@ def sentences(text: str) -> list[str]:
             if label and end == label.end():
                 continue
             # Chinese and Japanese terminators never end an abbreviation, so they always split.
+            while 0 <= ordinal < match.start():
+                ordinal = next(ordinals, -1)
             if match["latin"] and (latin_continues(line, match.start(), end)
-                                   or (match.start() in ordinals and ordinal_continues(line, start, match.start(), end))):
+                                   or (ordinal == match.start() and ordinal_continues(line, start, ordinal, end))):
                 continue
             result.append(line[start: end].strip())
             start = end

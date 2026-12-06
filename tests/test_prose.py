@@ -805,6 +805,10 @@ EXPECTED_167 = {
     "Kapitel 2.3. Absatz 4 gilt.": ["Kapitel 2.3. Absatz 4 gilt."],
     "Im (3. Stock) und „4. Stock“ gilt das.": ["Im (3. Stock) und „4. Stock“ gilt das."],
     "Sonra CCCXCIX. Madde geldi.": ["Sonra CCCXCIX. Madde geldi."],
+    # Any script's decimal digits; Finnish and Swedish open a quotation with ” or ’.
+    "Am ３. Oktober war es.": ["Am ３. Oktober war es."],
+    "Lomakkeessa lukee ”3. SIJA”. Sitten.": ["Lomakkeessa lukee ”3. SIJA”.", "Sitten."],
+    "Det står ’2. Plats’ här.": ["Det står ’2. Plats’ här."],
     "3. Oktober war es.": ["3. Oktober war es."],
     # A sentence's start is a token's start, after a terminator that needs no whitespace; text
     # right after a Latin terminator is no token's start.
@@ -834,7 +838,7 @@ EXPECTED_167 = {
 def ordinal_oracle(text: str) -> list[str]:
     """The unmarked lines, with each line ending in an ordinal's full stop joined to the next line of
     the same text line when that starts with a letter, scanned naively."""
-    ordinal_end = re.compile(r"(?:^|(?<=[\s(\[{\"'“‘„‚«‹»›]))(?:(?:[0-9]{1,3}\.)*[0-9]{1,3}"
+    ordinal_end = re.compile(r"(?:^|(?<=[\s(\[{\"'“‘„‚«‹»›”’]))(?:(?:\d{1,3}\.)*\d{1,3}"
                              r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.\Z")
     result: list[str] = []
     for line in text.split("\n"):
@@ -893,6 +897,24 @@ class OrdinalTests(unittest.TestCase):
         for language in ("", "x-none", "en-US", "fr-FR", "ru-RU", "lt-LT", "nl-NL", "deu", "d", "-de"):
             with self.subTest(language):
                 self.assertFalse(ordinal_language(language))
+
+    def test_marks_cost_no_memory_per_full_stop(self) -> None:
+        # Splitting marked text takes about the memory of the same text with other characters in
+        # place of the marks: no offset is kept per marked full stop.
+        import tracemalloc
+
+        def peak(text: str) -> int:
+            tracemalloc.start()
+            try:
+                sentences(text)
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        for shape in (".", ". ", "1. A ", "Am 3. Oktober. "):
+            with self.subTest(shape=shape):
+                count = 300_000 // len(shape)
+                self.assertLess(peak(ordinal(shape) * count), 1.5 * peak(shape.replace(".", "x.") * count) + 2**20)
 
     def test_long_runs_split_in_linear_time(self) -> None:
         count = 20_000
