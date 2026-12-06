@@ -586,7 +586,9 @@ PUNCTUATION_164 = [mark for mark in PUNCTUATION_147 if "[^endnote]" not in mark]
     sup("4"), " " + sup("4"), ". " + sup("4"), "." + sup("") + "x", "." + sup("4a"), "." + sup("٣"),
     "." + sup("1") + "." + sup("2"), ". »" + sup("1"), "»" + sup("1"), ".»" + sup("1"), " »" + sup("14"),
     "．" + sup("5"), "\uff13．" + sup("50"), "３．" + sup("†"), "5." + sup("5"), "." + sup("1\u20112"),
-    "." + sup("1\t2"), ".”" + sup("1") + "[^footnote]" + sup("2"), "x" + sup(".") + sup("1"), sup(".") + "”" + sup("1")]
+    "." + sup("1\t2"), ".”" + sup("1") + "[^footnote]" + sup("2"), "x" + sup(".") + sup("1"), sup(".") + "”" + sup("1"),
+    ". »" + sup("12"), ".\u00a0»" + sup("3") + " ", ". ›" + sup("4") + "x", "। »" + sup("5"), "。 »" + sup("6"),
+    ". » »" + sup("7"), "." + sup("１"), "。" + sup("２３"), "?" + sup("٣")]
 
 
 def random_text_164(rng: random.Random) -> str:
@@ -598,7 +600,7 @@ def random_text_164(rng: random.Random) -> str:
     return "".join(pieces)
 
 
-CITATION_CHARACTERS = frozenset("0123456789,-–\u2011*†‡§¶ ")
+CITATION_SEPARATORS = frozenset(",-–\u2011 ")
 
 
 def follows_stop(prefix: str) -> bool:
@@ -608,7 +610,8 @@ def follows_stop(prefix: str) -> bool:
         if mark:
             prefix = prefix[:-len(mark)]
         elif prefix[-1] in LATIN_CLOSERS + FULL_WIDTH_CLOSERS:
-            prefix = prefix[:-1]
+            # A guillemet may have whitespace before it.
+            prefix = prefix[:-1].rstrip() if prefix[-1] in "»›" else prefix[:-1]
         else:
             return prefix[-1] in LATIN_STOPS + "。！？．"
     return False
@@ -638,9 +641,13 @@ def citation_sentences(text: str) -> list[str]:
             span = line[index + 1:close]
             core = span.rstrip()
             before = "".join(out)
-            if (core and not core[0].isspace() and follows_stop(before) and set(core) <= CITATION_CHARACTERS
-                    and "  " not in core and any(char not in ",-–\u2011 " for char in core)
-                    and not (re.search(r"\d．$", before) and core[0].isdecimal())):
+            following = line[close + 1:close + 2]
+            if (core and not core[0].isspace() and follows_stop(before)
+                    and all(char.isdecimal() or char in "*†‡§¶" or char in CITATION_SEPARATORS for char in core)
+                    and "  " not in core and any(char not in CITATION_SEPARATORS for char in core)
+                    and not (re.search(r"\d．$", before) and core[0].isdecimal())
+                    # After a spaced guillemet, a citation attached to the next word stays with it.
+                    and not (re.search(r"\s[»›]$", before) and span == core and re.match(r"\w", following))):
                 held.append(core)
                 out.append("[^endnote]" + span[len(core):])
             else:
@@ -711,6 +718,14 @@ EXPECTED_164 = {
     f"価格は３．{sup('50')}ドルです。次。": ["価格は３．50ドルです。", "次。"],
     f"本当３．{sup('†')}次。": ["本当３．†", "次。"],
     f"A finding.{sup('1‑3')} Next.": ["A finding.1‑3", "Next."],
+    # A French closing guillemet with a space before it keeps the citation after it.
+    f"« Les résultats sont probants. »{sup('12')} Une autre étude.": ["« Les résultats sont probants. »12",
+                                                                     "Une autre étude."],
+    f"« Probants. »{sup('12')} une autre.": ["« Probants. »12 une autre."],
+    f"Il dit « oui. »{sup('3')}[^footnote] Puis.": ["Il dit « oui. »3[^footnote]", "Puis."],
+    # Full-width and other decimal digits are digits.
+    f"検証した。{sup('１')}次の試験を行った。": ["検証した。１", "次の試験を行った。"],
+    f"A finding.{sup('٣')} Next.": ["A finding.٣", "Next."],
 }
 
 

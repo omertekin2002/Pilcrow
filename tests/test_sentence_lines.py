@@ -351,6 +351,20 @@ class CitationTests(CommandTests):
         self.assertEqual(self.prose(para(run("本当。"), styled("1", SUP), run("次の文。"))), "本当。1\n次の文。\n")
         self.assertEqual(self.prose(para(run("「本当？」"), styled("1", SUP), run("と言った。"))), "「本当？」1と言った。\n")
 
+    def test_french_spacing_and_full_width_digits(self) -> None:
+        cases = {
+            "spaced closing guillemet": (para(run("« Les résultats sont probants. »"), styled("12", SUP),
+                                              run(" Une autre étude.")),
+                                         "« Les résultats sont probants. »12\nUne autre étude.\n"),
+            "nonbreaking space before the guillemet": (para(run("« Probants.\u00a0»"), styled("3", SUP), run(" Puis.")),
+                                                       "« Probants. »3\nPuis.\n"),
+            "full-width digit": (para(run("検証した。"), styled("１", SUP), run("次の試験を行った。")),
+                                 "検証した。１\n次の試験を行った。\n"),
+        }
+        for name, (body, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(body), expected)
+
     def test_superscripts_that_are_not_citations_read_as_before(self) -> None:
         cases = {
             "letters after a full stop": (para(run("Acme."), styled("TM", SUP), run(" Next sentence.")),

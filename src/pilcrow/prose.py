@@ -39,16 +39,19 @@ NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
 # split, then shown as plain text. XML 1.0 text cannot contain either character, and neither is
 # whitespace to str.split() or to a regular expression's \s.
 CITE_START, CITE_END = "\x03", "\x04"
-# A superscript citation (AMA, Vancouver, Nature, numeric Zotero and EndNote styles): digits,
-# commas, hyphens (also Word's non-breaking hyphen), en dashes and the reference symbols
-# * † ‡ § ¶, single spaces between them, with at least one digit or symbol ("1,2", "3–5", "†").
-# Letters ("TM", "st") make it no citation.
-CITATION_TEXT = re.compile(r"(?=[^0-9*†‡§¶]*[0-9*†‡§¶])[0-9*†‡§¶,\-–\u2011]+(?: [0-9*†‡§¶,\-–\u2011]+)*")
+# A superscript citation (AMA, Vancouver, Nature, numeric Zotero and EndNote styles): digits
+# (any decimal digits, such as full-width ones), commas, hyphens (also Word's non-breaking
+# hyphen), en dashes and the reference symbols * † ‡ § ¶, single spaces between them, with at
+# least one digit or symbol ("1,2", "3–5", "†", "１"). Letters ("TM", "st") make it no citation.
+CITATION_TEXT = re.compile(r"(?=[^\d*†‡§¶]*[\d*†‡§¶])[\d*†‡§¶,\-–\u2011]+(?: [\d*†‡§¶,\-–\u2011]+)*")
 # A marked superscript span, and one held as a citation (see hold_citations).
 HELD_SPAN = re.compile("\x03([^\x03\x04]*)\x04")
 CITATION = "\x03[^\x03\x04]*\x04"
-# What may stand between a terminator and a citation: closers and note references.
+# What may stand between a terminator and a citation: closers and note references, and
+# whitespace before a French closing guillemet ("probants. »¹²").
 CLOSER_CHARS = frozenset("”’\"')]»›」』）】〉》")
+SPACED_GUILLEMET = re.compile(r"\s[»›]")
+WORD_CHAR = re.compile(r"\w")
 STOP_CHARS = frozenset(LATIN_STOPS + "。！？．")
 NOTE_TEXTS = ("[^footnote]", "[^endnote]")
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
@@ -130,7 +133,8 @@ def plain_text(text: str) -> str:
 
 def after_stop(text: str, start: int, end: int, after: bool) -> bool:
     """Whether ``text[start:end]`` ends with a terminator followed only by closers and note
-    references, or holds only those and ``after`` says the same of the text before ``start``.
+    references (a guillemet also by the whitespace before it), or holds only those and
+    ``after`` says the same of the text before ``start``.
 
     Scans back only over that tail, so each character is read once per line.
     """
@@ -140,6 +144,9 @@ def after_stop(text: str, start: int, end: int, after: bool) -> bool:
             index = text.rindex("[^", start, index)
         elif text[index - 1] in CLOSER_CHARS:
             index -= 1
+            if text[index] in "»›":
+                while index > start and text[index - 1].isspace():
+                    index -= 1
         else:
             return text[index - 1] in STOP_CHARS
     return after
@@ -152,7 +159,9 @@ def hold_citations(line: str) -> str:
 
     Neighbouring superscript spans join into one. A citation's whitespace is normalized and the
     whitespace at its end moves out of it, so normalizing the result gives the line's text. A
-    full-width full stop between digits stays a decimal point ("３．" then a superscript "50").
+    full-width full stop between digits stays a decimal point ("３．" then a superscript "50"),
+    and after a guillemet with whitespace before it a citation attached to the next word is not
+    held, so the guillemet still opens that word's quotation ("endet. »¹⁴C").
     """
     if CITE_START not in line:
         return line
@@ -170,7 +179,9 @@ def hold_citations(line: str) -> str:
         span = match[1]
         core = normalize(span)
         parts.append(gap)
-        if (after and core and not span[0].isspace() and CITATION_TEXT.fullmatch(core)
+        attached = (SPACED_GUILLEMET.fullmatch(before) is not None and not span[-1].isspace()
+                    and WORD_CHAR.match(line, match.end()) is not None)
+        if (after and core and not span[0].isspace() and CITATION_TEXT.fullmatch(core) and not attached
                 and not (before[-1:] == "．" and before[:1].isdecimal() and core[0].isdecimal())):
             trailing = span[-1].isspace()
             parts.append(CITE_START + core + CITE_END + (" " if trailing else ""))
