@@ -51,7 +51,6 @@ CITATION = "\x03[^\x03\x04]*\x04"
 # whitespace before a French closing guillemet ("probants. »¹²").
 CLOSER_CHARS = frozenset("”’\"')]»›」』）】〉》")
 SPACED_GUILLEMET = re.compile(r"\s[»›]")
-WORD_CHAR = re.compile(r"\w")
 STOP_CHARS = frozenset(LATIN_STOPS + "。！？．")
 NOTE_TEXTS = ("[^footnote]", "[^endnote]")
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
@@ -160,8 +159,9 @@ def hold_citations(line: str) -> str:
     Neighbouring superscript spans join into one. A citation's whitespace is normalized and the
     whitespace at its end moves out of it, so normalizing the result gives the line's text. A
     full-width full stop between digits stays a decimal point ("３．" then a superscript "50"),
-    and after a guillemet with whitespace before it a citation attached to the next word is not
-    held, so the guillemet still opens that word's quotation ("endet. »¹⁴C").
+    and after a guillemet with whitespace before it a citation is held only where whitespace or
+    the line's end follows it, so a guillemet opening a quotation ("endet. »¹⁴C", "»¹⁴-C")
+    still opens it.
     """
     if CITE_START not in line:
         return line
@@ -180,7 +180,7 @@ def hold_citations(line: str) -> str:
         core = normalize(span)
         parts.append(gap)
         attached = (SPACED_GUILLEMET.fullmatch(before) is not None and not span[-1].isspace()
-                    and WORD_CHAR.match(line, match.end()) is not None)
+                    and match.end() < len(line) and not line[match.end()].isspace())
         if (after and core and not span[0].isspace() and CITATION_TEXT.fullmatch(core) and not attached
                 and not (before[-1:] == "．" and before[:1].isdecimal() and core[0].isdecimal())):
             trailing = span[-1].isspace()

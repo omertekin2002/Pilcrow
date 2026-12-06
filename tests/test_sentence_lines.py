@@ -381,6 +381,9 @@ class CitationTests(CommandTests):
                                    "A finding.[4] Next sentence.\n"),
             "an opening guillemet": (para(run("Der Bericht endet. »"), styled("14", SUP), run("C wurde gemessen.«")),
                                      "Der Bericht endet.\n»14C wurde gemessen.«\n"),
+            "an opening guillemet before a hyphen": (
+                para(run("Der Bericht endet. »"), styled("14", SUP), run("-C wurde gemessen.«")),
+                "Der Bericht endet.\n»14-C wurde gemessen.«\n"),
             "a closer with no terminator": (para(run("See (Smith)"), styled("4", SUP), run(" Next sentence.")),
                                             "See (Smith)4 Next sentence.\n"),
             "a full-width decimal point": (para(run("価格は３．"), styled("50", SUP), run("ドルです。")),

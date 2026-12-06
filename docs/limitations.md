@@ -256,18 +256,18 @@ comparing the work tree's copy, which holds only one side.
   (`1,2`, `3–5`, `†`). Neighbouring superscript runs count as one span, however Word
   splits them. It must follow the terminator directly, or after closers and note
   references (`.”¹`, `.)¹`, `.[^footnote]¹`), with no whitespace between, except
-  before a French closing guillemet (`probants. »¹² Une` is `probants. »12` and
-  `Une`). After a Chinese or Japanese terminator no whitespace is needed after it
-  (`本当。¹次の文。` is two lines); after their closers it is. A full-width `．` between a
-  digit and a raised digit stays a decimal point (`３．⁵⁰ドル`). The rules below still
-  look at the terminator, so `et al.⁵ Then`, `finding.⁵ and more`, `Art.⁵ 12` and
-  `1.² Scope` keep the sentence going. Superscript letters (`Acme.ᵀᴹ Next`, `1ˢᵗ`), a
-  bracketed `[4]`, a superscript after whitespace, one attached to the word an opening
-  guillemet quotes (`endet. »¹⁴C wurde`) or one before the full stop (`effect⁴. Next`)
-  change nothing, and neither does text raised with `w:position` instead of
-  `w:vertAlign`. Documents with a superscript citation right after a terminator report
-  stale companions once after upgrading to this rule; others produce byte-identical
-  companions.
+  before a French closing guillemet when whitespace follows the citation
+  (`probants. »¹² Une` is `probants. »12` and `Une`). After a Chinese or Japanese
+  terminator no whitespace is needed after it (`本当。¹次の文。` is two lines); after their
+  closers it is. A full-width `．` between a digit and a raised digit stays a decimal
+  point (`３．⁵⁰ドル`). The rules below still look at the terminator, so `et al.⁵ Then`,
+  `finding.⁵ and more`, `Art.⁵ 12` and `1.² Scope` keep the sentence going.
+  Superscript letters (`Acme.ᵀᴹ Next`, `1ˢᵗ`), a bracketed `[4]`, a superscript after
+  whitespace, one attached to the word an opening guillemet quotes
+  (`endet. »¹⁴C wurde`) or one before the full stop (`effect⁴. Next`) change nothing,
+  and neither does text raised with `w:position` instead of `w:vertAlign`. Documents
+  with a superscript citation right after a terminator report stale companions once
+  after upgrading to this rule; others produce byte-identical companions.
 - Upgrading from a version without the note-reference rule: documents with a
   footnote or endnote reference right after a sentence's terminator report stale
   companions once, because those paragraphs now split into one line per sentence.
