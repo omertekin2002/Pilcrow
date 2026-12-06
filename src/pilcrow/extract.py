@@ -1038,6 +1038,7 @@ class Reader:
         # Run properties from styles.xml: w:docDefaults, the default paragraph and character
         # styles, and each style's resolved strike, double strike and w:vertAlign, by style ID.
         self.run_defaults: Element | None = None
+        self.default_run_properties: dict[str, Any] | None = None
         self.default_styles: dict[str, str] = {}
         self.style_runs: dict[str, dict[str, Any]] = {}
 
@@ -2048,6 +2049,12 @@ class Reader:
         self.style_runs[style_id] = found
         return found
 
+    def default_run(self) -> dict[str, Any]:
+        """The run properties w:docDefaults sets (run_properties), read once."""
+        if self.default_run_properties is None:
+            self.default_run_properties = run_properties(self.run_defaults)
+        return self.default_run_properties
+
     def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], bool]:
         """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"],
         and whether its language (w:lang/@w:val) is an ordinal-dot language (prose.ORDINAL_LANGUAGES).
@@ -2067,7 +2074,7 @@ class Reader:
         character = self.style_run(style_id if style_id and style_id in self.styles
                                    else self.default_styles.get("character", ""))
         paragraph = self.style_run(self.paragraph_style)
-        defaults = run_properties(self.run_defaults)
+        defaults = self.default_run()
         layers = (own, character, paragraph, defaults)
         double = next((layer["dstrike"] for layer in layers if "dstrike" in layer), False)
         single = own["strike"] if "strike" in own else (

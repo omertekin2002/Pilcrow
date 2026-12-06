@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import re
 import time
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -809,6 +810,11 @@ EXPECTED_167 = {
     "Am ３. Oktober war es.": ["Am ３. Oktober war es."],
     "Lomakkeessa lukee ”3. SIJA”. Sitten.": ["Lomakkeessa lukee ”3. SIJA”.", "Sitten."],
     "Det står ’2. Plats’ här.": ["Det står ’2. Plats’ här."],
+    "Am （３. Oktober） war es kalt.": ["Am （３. Oktober） war es kalt."],
+    "Siehe 〔4. Kapitel〕 und ⟨5. Abschnitt⟩ hier.": ["Siehe 〔4. Kapitel〕 und ⟨5. Abschnitt⟩ hier."],
+    "Siehe 1.22.333. Absatz hier.": ["Siehe 1.22.333. Absatz hier."],
+    "Siehe 1.2222. Absatz hier.": ["Siehe 1.2222.", "Absatz hier."],
+    "Siehe 1..2. Absatz hier.": ["Siehe 1..2.", "Absatz hier."],
     "3. Oktober war es.": ["3. Oktober war es."],
     # A sentence's start is a token's start, after a terminator that needs no whitespace; text
     # right after a Latin terminator is no token's start.
@@ -835,10 +841,15 @@ EXPECTED_167 = {
 }
 
 
+# Every Unicode opening bracket and initial quotation mark, and the quotation marks that open in some languages.
+OPENERS_167 = "".join(chr(code) for code in range(0x110000)
+                      if unicodedata.category(chr(code)) in ("Ps", "Pi")) + "\"'»›”’"
+
+
 def ordinal_oracle(text: str) -> list[str]:
     """The unmarked lines, with each line ending in an ordinal's full stop joined to the next line of
     the same text line when that starts with a letter, scanned naively."""
-    ordinal_end = re.compile(r"(?:^|(?<=[\s(\[{\"'“‘„‚«‹»›”’]))(?:(?:\d{1,3}\.)*\d{1,3}"
+    ordinal_end = re.compile(rf"(?:^|(?<=[\s{re.escape(OPENERS_167)}]))(?:(?:\d{{1,3}}\.)*\d{{1,3}}"
                              r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.\Z")
     result: list[str] = []
     for line in text.split("\n"):
@@ -915,6 +926,10 @@ class OrdinalTests(unittest.TestCase):
             with self.subTest(shape=shape):
                 count = 300_000 // len(shape)
                 self.assertLess(peak(ordinal(shape) * count), 1.5 * peak(shape.replace(".", "x.") * count) + 2**20)
+        # A long dotted number before a marked full stop is read with no memory per group.
+        dotted = "Am " + "1." * 150_000 + " Oktober."
+        self.assertEqual(sentences(ordinal(dotted)), [dotted])
+        self.assertLess(peak(ordinal(dotted)), 1.5 * peak(dotted) + 2**20)
 
     def test_long_runs_split_in_linear_time(self) -> None:
         count = 20_000

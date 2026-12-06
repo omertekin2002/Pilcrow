@@ -6,7 +6,9 @@ numbers with a full stop in languages that write them so ("am 3. Oktober").
 """
 
 import re
+import unicodedata
 from collections.abc import Iterator
+from functools import lru_cache
 
 ABBREVIATIONS = frozenset(
     "mr mrs ms dr prof sr jr st vs etc e.g i.e fig figs eq eqs ref refs vol no pp al cf viz".split()
@@ -100,13 +102,13 @@ ORDINAL_LANGUAGES = frozenset("de da nb nn no fi is fo cs sk pl hu hr sr bs sl e
 ORDINAL_STOP = "\x05"
 # A marked full stop that whitespace follows: the only kind that can end a sentence here.
 MARKED_STOP = re.compile(ORDINAL_STOP + r"\.(?=\s)")
-# An ordinal before a marked full stop: 1-3 decimal digits (any script's, such as full-width
-# ones), optionally in dotted groups ("2.3."), or an upper-case Roman numeral from I to CCCXCIX,
-# as in PARAGRAPH_NUMBER. A four-digit year ("im Jahr 1990.") still ends a sentence.
-ORDINAL = re.compile(r"(?:\d{1,3}\.)*\d{1,3}|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
-# What may stand just before an ordinal token, besides whitespace and the line's start: an
-# opening bracket or quotation mark, including the Finnish and Swedish ”…” and ’…’.
-ORDINAL_OPENERS = frozenset("([{\"'“‘„‚«‹»›”’")
+# An ordinal before a marked full stop is 1-3 decimal digits (any script's, such as full-width
+# ones), optionally in dotted groups ("2.3."; see ordinal_token), or an upper-case Roman numeral
+# from I to CCCXCIX, as in PARAGRAPH_NUMBER. A four-digit year ("im Jahr 1990.") still ends a sentence.
+ROMAN_ORDINAL = re.compile(r"(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+# Quotation marks that open a quotation in some language but are not Unicode opening
+# punctuation: straight quotes, guillemets (German »…«) and the Finnish and Swedish ”…” and ’…’.
+ORDINAL_OPENERS = frozenset("\"'»›”’")
 
 
 def normalize(text: str) -> str:
@@ -144,9 +146,34 @@ def latin_continues(line: str, stop: int, end: int) -> bool:
                     and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
 
 
+@lru_cache(maxsize=256)
 def ordinal_language(language: str) -> bool:
     """Whether a w:lang value ("de-DE", "tr_TR", "NB") names an ordinal-dot language (ORDINAL_LANGUAGES)."""
-    return re.split(r"[-_]", language, maxsplit=1)[0].lower() in ORDINAL_LANGUAGES
+    return language.replace("_", "-").split("-", 1)[0].lower() in ORDINAL_LANGUAGES
+
+
+def opens_token(char: str) -> bool:
+    """Whether ``char`` may stand just before an ordinal: whitespace, an opening bracket or
+    quotation mark (Unicode categories Ps and Pi, such as "(", "（", "„" and "«"), or ORDINAL_OPENERS."""
+    return char.isspace() or char in ORDINAL_OPENERS or unicodedata.category(char) in ("Ps", "Pi")
+
+
+def ordinal_token(line: str, first: int, stop: int) -> bool:
+    """Whether ``line[first:stop]`` is an ordinal: a Roman numeral (ROMAN_ORDINAL), or groups of
+    1-3 decimal digits joined by full stops, read in one pass with no memory per group."""
+    if ROMAN_ORDINAL.fullmatch(line, first, stop):
+        return True
+    digits = 0
+    for index in range(first, stop):
+        if line[index] == ".":
+            if not digits:
+                return False
+            digits = 0
+        elif line[index].isdecimal() and digits < 3:
+            digits += 1
+        else:
+            return False
+    return digits > 0
 
 
 def ordinal_continues(line: str, start: int, stop: int, end: int) -> bool:
@@ -157,8 +184,7 @@ def ordinal_continues(line: str, start: int, stop: int, end: int) -> bool:
     if not line[stop + 1:end].isspace() or not line[end:end + 1].isalpha():
         return False
     first = max(start, stop - len(abbreviation_candidate(line, stop)))
-    return bool(ORDINAL.fullmatch(line, first, stop)
-                and (first == start or line[first - 1].isspace() or line[first - 1] in ORDINAL_OPENERS))
+    return ordinal_token(line, first, stop) and (first == start or opens_token(line[first - 1]))
 
 
 def ordinal_stops(line: str) -> Iterator[int]:

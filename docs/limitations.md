@@ -306,8 +306,9 @@ comparing the work tree's copy, which holds only one side.
   and `w:bidi` are not read, a `w:lang` without `w:val` sets nothing, and `x-none`
   or no language at all keeps the rule off. The text's own words are never used to
   guess its language. An ordinal is a whole token (after whitespace, an opening
-  bracket or quotation mark, the Finnish and Swedish `”` and `’` included, or the
-  sentence's start) of one to three decimal digits of any script (`3.`, `３.`),
+  bracket or quotation mark of any script, such as `(`, `（`, `„` or `«`, the
+  German `»` and the Finnish and Swedish `”` and `’` included, or the sentence's
+  start) of one to three decimal digits of any script (`3.`, `３.`),
   optionally in dotted groups (`2.3.`), or an upper-case Roman numeral from `I` to
   `CCCXCIX`. A four-digit number (`im Jahr 1990. Danach`), a digit after the space
   (`Seite 5. 6 Tage`), a closer or note reference after the full stop, `!`, `?`
