@@ -24,6 +24,16 @@ covers them all.
   effect.4`). Superscript letters, a superscript after whitespace or before the
   full stop, and abbreviations such as `et al.⁴` are unchanged
   ([#164](https://github.com/omertekin2002/Pilcrow/issues/164)).
+- In German, Turkish and the other languages that write ordinal numbers with a
+  full stop (Danish, Norwegian, Finnish, Icelandic, Faroese, Czech, Slovak,
+  Polish, Hungarian, Croatian, Serbian, Bosnian, Slovenian, Estonian and Latvian),
+  an ordinal's full stop no longer ends its sentence: `Yargıtay 17. Hukuk Dairesi`,
+  `16. maddesinin 13. fıkrası`, `am 3. Oktober` and `II. Dünya Savaşı` stay on one
+  prose line instead of splitting after the number. The language is the `w:lang`
+  Word records for the run holding the full stop (direct formatting, styles or
+  document defaults); English text is unchanged, so `The score was 17. Then we
+  left.` is still two lines. Four-digit numbers such as years still end a sentence
+  ([#167](https://github.com/omertekin2002/Pilcrow/issues/167)).
 
 ### Upgrading
 
@@ -31,6 +41,11 @@ covers them all.
   formatting, a character or paragraph style, or a citation field's result): each
   cited sentence now gets its own prose line, so their `.prose.md` goes stale once.
   Metadata is unchanged.
+- Documents whose resolved language is an ordinal-dot language (`de`, `tr`, `da`,
+  `nb`, `nn`, `no`, `fi`, `is`, `fo`, `cs`, `sk`, `pl`, `hu`, `hr`, `sr`, `bs`, `sl`,
+  `et`, `lv`) and which hold an ordinal such as `17.` or `II.` before a capitalised
+  word: those sentences rejoin into one prose line, so their `.prose.md` goes stale
+  once. Metadata is unchanged. Other documents produce byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
 

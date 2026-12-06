@@ -2,7 +2,8 @@
 and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128),
 and whole-word --word-diff marks for words with vowel signs (issue #130),
 and footnote and endnote references after a sentence's full stop (issue #147),
-and superscript citations after a sentence's full stop (issue #164).
+and superscript citations after a sentence's full stop (issue #164),
+and ordinal numbers with a full stop in German, Turkish and other ordinal-dot languages (issue #167).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -24,6 +25,7 @@ try:
         NOTES_RELS,
         NUMBERING_REL,
         PROJECT,
+        W,
         abstract_num,
         code,
         comments_part,
@@ -53,6 +55,7 @@ except ImportError:  # discovered with -s tests: the directory itself is on sys.
         NOTES_RELS,
         NUMBERING_REL,
         PROJECT,
+        W,
         abstract_num,
         code,
         comments_part,
@@ -497,6 +500,179 @@ class TableTests(unittest.TestCase):
     def test_a_cell_with_one_quoted_japanese_sentence_stays_a_row(self) -> None:
         self.assertEqual(self.prose("「こんにちは。」と言った。"),
                          "[Table]\n\n| Head | Note |\n| Plain | 「こんにちは。」と言った。 |\n| Tail | End |\n\n[/Table]\n")
+
+
+def lang(value: str = "", **others: str) -> str:
+    """A w:lang element with w:val ``value`` (left out when empty) and other attributes, such as eastAsia."""
+    attributes = ([f'w:val="{value}"'] if value else []) + [f'w:{name}="{text}"' for name, text in others.items()]
+    return f"<w:lang {' '.join(attributes)}/>"
+
+
+GERMAN = "Am 3. Oktober 1990 wurde Deutschland vereint. Danach kam der 2. Weltkrieg nicht."
+GERMAN_LINES = "Am 3. Oktober 1990 wurde Deutschland vereint.\nDanach kam der 2. Weltkrieg nicht.\n"
+ENGLISH = "The score was 17. Then we left."
+ENGLISH_LINES = "The score was 17.\nThen we left.\n"
+TURKISH = ("Yargıtay 17. Hukuk Dairesi bu kararı verdi.", "Yönetmeliğin 16. Maddesinin 13. Fıkrası uyarınca karar verildi.",
+           "II. Dünya Savaşı bitti.", "ATATÜRK CADDESİ 3. SOKAK")
+
+
+def ordinal_styles(defaults: str = "", *styles: str) -> str:
+    return styles_part(char_style("German", lang("de-DE")), char_style("GermanBased", "<w:b/>", based_on="German"),
+                       char_style("GermanPara", lang("de-DE"), kind="paragraph"),
+                       char_style("EnglishPara", lang("en-US"), kind="paragraph"), *styles, defaults=defaults)
+
+
+class OrdinalTests(CommandTests):
+    """Issue #167: in a run whose language writes ordinals with a full stop, "3. Oktober" stays one sentence."""
+
+    def extract(self, body: str, *, defaults: str = "", styles: str | None = None, extra: dict[str, str] | None = None,
+                relationships: str = "", name: str = "doc.docx") -> tuple[str, dict[str, bytes]]:
+        from pilcrow.extract import extract
+
+        parts = {"word/styles.xml": ordinal_styles(defaults) if styles is None else styles, **(extra or {})}
+        path = self.root / name
+        make_docx(path, body, extra=parts, relationships=relationships + STYLES_REL)
+        result = extract(path)
+        outputs = result.outputs()
+        for name_, data in outputs.items():
+            for mark in (b"\x03", b"\x04", b"\x05", b"\\u0003", b"\\u0004", b"\\u0005"):
+                self.assertNotIn(mark, data, name_)
+        return result.prose, outputs
+
+    def prose(self, body: str, **kwargs: object) -> str:
+        return self.extract(body, **kwargs)[0]  # type: ignore[arg-type]
+
+    def test_german_ordinals_stay_in_their_sentence(self) -> None:
+        de = lang("de-DE")
+        self.assertEqual(self.prose(para(run(GERMAN)), defaults=de), GERMAN_LINES)
+        self.assertEqual(self.prose(para(run("Ludwig XIV. war König.")), defaults=de), "Ludwig XIV. war König.\n")
+        # Runs split around the ordinal and its full stop read as one run does.
+        self.assertEqual(self.prose(para(run("Am 3"), run(". "), run("Oktober 1990 wurde Deutschland vereint."),
+                                         run(" Danach kam der 2."), run(" Weltkrieg nicht.")), defaults=de),
+                         GERMAN_LINES)
+
+    def test_turkish_ordinals_stay_in_their_sentence(self) -> None:
+        body = "".join(para(run(text)) for text in TURKISH)
+        self.assertEqual(self.prose(body, defaults=lang("tr-TR")), "\n\n".join(TURKISH) + "\n")
+        # "II." at the line's start was already a typed paragraph number.
+        self.assertEqual(self.prose(body, defaults=lang("en-US")),
+                         "Yargıtay 17.\nHukuk Dairesi bu kararı verdi.\n\nYönetmeliğin 16.\nMaddesinin 13.\n"
+                         "Fıkrası uyarınca karar verildi.\n\nII. Dünya Savaşı bitti.\n\nATATÜRK CADDESİ 3.\nSOKAK\n")
+
+    def test_still_sentence_ends_in_german(self) -> None:
+        cases = {
+            "four digits": ("Es war im Jahr 1990. Danach kam es.", "Es war im Jahr 1990.\nDanach kam es.\n"),
+            "a digit follows": ("Siehe Seite 5. 6 Tage später.", "Siehe Seite 5.\n6 Tage später.\n"),
+            "the paragraph's end": ("Es waren 5.", "Es waren 5.\n"),
+            "a question mark and an exclamation mark": ("Waren es 5? Ja. Es waren 5! Gut.",
+                                                        "Waren es 5?\nJa.\nEs waren 5!\nGut.\n"),
+            "a typed paragraph number": ("12. Der Kunde zahlt. Dr. Müller kam.",
+                                         "12. Der Kunde zahlt.\nDr. Müller kam.\n"),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(para(run(text)), defaults=lang("de-DE")), expected)
+                self.assertEqual(self.prose(para(run(text)), name="plain.docx"), expected)
+        broken = "<w:p><w:r><w:t>Es waren 5.</w:t><w:br/><w:t>Dann kam es.</w:t></w:r></w:p>"
+        self.assertEqual(self.prose(broken, defaults=lang("de-DE")), "Es waren 5.\nDann kam es.\n")
+
+    def test_language_resolution(self) -> None:
+        german, english = GERMAN_LINES, "Am 3.\nOktober 1990 wurde Deutschland vereint.\nDanach kam der 2.\nWeltkrieg nicht.\n"
+        cases = {
+            "an en-US run in a de-DE document": (para(styled(ENGLISH, lang("en-US"))), lang("de-DE"), ENGLISH_LINES),
+            "a de-DE run in an en-US document": (para(styled(GERMAN, lang("de-DE"))), lang("en-US"), german),
+            "a de-DE character style in an en-US document": (
+                para(styled(GERMAN, '<w:rStyle w:val="German"/>')), lang("en-US"), german),
+            "a style based on a de-DE character style": (
+                para(styled(GERMAN, '<w:rStyle w:val="GermanBased"/>')), lang("en-US"), german),
+            "a de-DE paragraph style in an en-US document": (para(run(GERMAN), style="GermanPara"), lang("en-US"), german),
+            "direct en-US over a de-DE character style": (
+                para(styled(GERMAN, '<w:rStyle w:val="German"/>' + lang("en-US"))), "", english),
+            "a de-DE character style over an en-US paragraph style": (
+                para(styled(GERMAN, '<w:rStyle w:val="German"/>'), style="EnglishPara"), "", german),
+            "an en-US paragraph style in a de-DE document": (para(run(GERMAN), style="EnglishPara"), lang("de-DE"), english),
+            "w:lang with only w:eastAsia": (para(styled(GERMAN, lang(eastAsia="de-DE"))), lang("en-US"), english),
+            "w:eastAsia and w:bidi beside an en-US w:val": (para(run(GERMAN)), lang("en-US", eastAsia="de-DE", bidi="tr-TR"),
+                                                            english),
+            "w:lang without w:val keeps the document's language": (para(styled(GERMAN, lang(bidi="ar-SA"))), lang("de-DE"),
+                                                                   german),
+            "x-none": (para(styled(GERMAN, lang("x-none"))), lang("de-DE"), english),
+            "x-none defaults": (para(run(GERMAN)), lang("x-none"), english),
+            "no w:lang anywhere": (para(run(GERMAN)), "", english),
+            "an unknown paragraph style falls back to the default": (para(run(GERMAN), style="Missing"), lang("de-DE"), german),
+            "tr_TR with an underscore": (para(run(GERMAN)), lang("tr_TR"), german),
+        }
+        for name, (body, defaults, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(body, defaults=defaults), expected)
+        # The default paragraph and character styles carry the language too.
+        for kind, style_id in (("paragraph", "Normal"), ("character", "DefaultParagraphFont")):
+            with self.subTest(f"default {kind} style"):
+                styles = (f'<w:styles xmlns:w="{W}"><w:style w:type="{kind}" w:default="1" w:styleId="{style_id}">'
+                          f"<w:rPr>{lang('de-DE')}</w:rPr></w:style></w:styles>")
+                self.assertEqual(self.prose(para(run(GERMAN)), styles=styles), german)
+
+    def test_the_language_of_the_run_holding_the_stop_decides(self) -> None:
+        body = para(styled("Am 3", lang("en-US")), styled(". Oktober kam es.", lang("de-DE")),
+                    styled(" Er war 17", lang("de-DE")), styled(". Then we left.", lang("en-US")))
+        self.assertEqual(self.prose(body), "Am 3. Oktober kam es.\nEr war 17.\nThen we left.\n")
+
+    def test_ordinals_stay_in_their_sentence_in_every_story(self) -> None:
+        sentence = "Yargıtay 17. Hukuk Dairesi karar verdi."
+        footnotes = notes_part(f'<w:footnote w:id="1">{para(run("Not 3. Daire. "), run(sentence))}</w:footnote>')
+        endnotes = notes_part(f'<w:endnote w:id="2">{para(run(sentence))}</w:endnote>', kind="endnote")
+        header = hf_part("hdr", para(run("Üstbilgi: " + sentence)))
+        box = modern_text_box(para(run("Kutu: " + sentence)))
+        inserted = f'<w:ins w:id="9" w:author="Ada" w:date="2024-01-02T03:04:05Z">{run("Eklenen: " + sentence)}</w:ins>'
+        body = (para(run(sentence), note_ref("1"), run(" Sonra."), note_ref("2", "endnote"))
+                + table(row("Başlık", "Not"), row("Hücre", cell(text="Hücre: " + sentence + " Sonra.")))
+                + para(run("Çapa."), f"<w:r>{box}</w:r>") + para(inserted)
+                + para(start("0"), run("Yorumlu: " + sentence), end("0"))
+                + sect_pr(("header", "default", "header1")))
+        prose, outputs = self.extract(
+            body, defaults=lang("tr-TR"),
+            extra={"word/footnotes.xml": footnotes, "word/endnotes.xml": endnotes, "word/header1.xml": header,
+                   "word/comments.xml": comments_part({"0": "Bkz. 5. Madde uyarınca karar."})},
+            relationships=NOTES_RELS + COMMENTS_REL + rel("header1", "header", "header1.xml"))
+        for expected in (sentence + "[^footnote]\nSonra.[^endnote]", "Not 3. Daire.\n" + sentence, "Üstbilgi: " + sentence,
+                         "Hücre: " + sentence + "\nSonra.", "Kutu: " + sentence, "Eklenen: " + sentence,
+                         "Yorumlu: " + sentence):
+            with self.subTest(expected):
+                self.assertIn(expected, prose)
+        meta = json.loads(outputs[".meta.json"])
+        comment = next(entry for entry in meta["review"] if entry["kind"] == "comment")
+        self.assertEqual((comment["anchor"], comment["text"]), ("Yorumlu: " + sentence, "Bkz. 5. Madde uyarınca karar."))
+
+    def test_an_english_document_matches_the_rule_switched_off(self) -> None:
+        # Companions of a document with no ordinal-dot language are the bytes they were before #167.
+        from unittest.mock import patch
+
+        from pilcrow import extract as extract_module
+
+        body = (para(run(ENGLISH)) + para(run(GERMAN)) + para(run("Ludwig XIV. was king. II. Then.")))
+        for defaults in (lang("en-US"), "", lang("x-none"), lang("fr-FR", eastAsia="de-DE")):
+            with self.subTest(defaults):
+                _, outputs = self.extract(body, defaults=defaults)
+                with patch.object(extract_module, "ordinal_language", lambda language: False):
+                    _, before = self.extract(body, defaults=defaults, name="before.docx")
+                self.assertEqual(outputs, before)
+
+    def test_export_check_and_review_hold_no_marks(self) -> None:
+        styles = ordinal_styles(lang("de-DE"))
+        make_docx(self.root / "old.docx", para(run(GERMAN)), extra={"word/styles.xml": styles}, relationships=STYLES_REL)
+        make_docx(self.root / "new.docx", para(run(GERMAN.replace("vereint", "wiedervereinigt"))),
+                  extra={"word/styles.xml": styles}, relationships=STYLES_REL)
+        self.assertEqual(self.pilcrow("textconv", "old.docx"), GERMAN_LINES)
+        self.pilcrow("export", "old.docx", "new.docx")
+        self.pilcrow("check", "old.docx", "new.docx")
+        for output in (self.root / ".pilcrow").iterdir():
+            self.assertNotIn(b"\x05", output.read_bytes(), output.name)
+            self.assertNotIn(b"\\u0005", output.read_bytes(), output.name)
+        report = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertNotIn("\x05", report)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        changed = [line for line in prose.splitlines()[3:] if line[:1] in "-+~"]
+        self.assertEqual(changed, ["~ Am 3. Oktober 1990 wurde Deutschland [-vereint-]{+wiedervereinigt+}."])
 
 
 def mixed_body() -> str:

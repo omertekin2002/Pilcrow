@@ -1,10 +1,14 @@
 """Deliberately small sentence segmentation, not an NLP model.
 
 English-oriented, plus Chinese and Japanese terminators, `…`, French guillemets, and the
-full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text.
+full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text, and ordinal
+numbers with a full stop in languages that write them so ("am 3. Oktober").
 """
 
 import re
+import unicodedata
+from collections.abc import Iterator
+from functools import lru_cache
 
 ABBREVIATIONS = frozenset(
     "mr mrs ms dr prof sr jr st vs etc e.g i.e fig figs eq eqs ref refs vol no pp al cf viz".split()
@@ -88,6 +92,23 @@ PARAGRAPH_NUMBER = re.compile(
     r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
     r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)"
     rf"{NOTE}*\s+")
+# Languages that write ordinal numbers with a full stop ("am 3. Oktober", "Yargıtay 17. Hukuk
+# Dairesi", "II. Dünya Savaşı"), by primary subtag of the w:lang value of the run holding the
+# stop: German, Danish, Norwegian (Bokmål, Nynorsk), Finnish, Icelandic, Faroese, Czech, Slovak,
+# Polish, Hungarian, Croatian, Serbian, Bosnian, Slovenian, Estonian, Latvian and Turkish.
+ORDINAL_LANGUAGES = frozenset("de da nb nn no fi is fo cs sk pl hu hr sr bs sl et lv tr".split())
+# Put by extract.py before each full stop in a run of an ordinal-dot language and consumed by
+# sentences(), which never returns it. XML 1.0 text cannot contain it, and it is not whitespace.
+ORDINAL_STOP = "\x05"
+# A marked full stop that whitespace follows: the only kind that can end a sentence here.
+MARKED_STOP = re.compile(ORDINAL_STOP + r"\.(?=\s)")
+# An ordinal before a marked full stop is 1-3 decimal digits (any script's, such as full-width
+# ones), optionally in dotted groups ("2.3."; see ordinal_token), or an upper-case Roman numeral
+# from I to CCCXCIX, as in PARAGRAPH_NUMBER. A four-digit year ("im Jahr 1990.") still ends a sentence.
+ROMAN_ORDINAL = re.compile(r"(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+# Quotation marks that open a quotation in some language but are not Unicode opening
+# punctuation: straight quotes, guillemets (German »…«) and the Finnish and Swedish ”…” and ’…’.
+ORDINAL_OPENERS = frozenset("\"'»›”’")
 
 
 def normalize(text: str) -> str:
@@ -125,9 +146,67 @@ def latin_continues(line: str, stop: int, end: int) -> bool:
                     and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
 
 
+@lru_cache(maxsize=256)
+def ordinal_language(language: str) -> bool:
+    """Whether a w:lang value ("de-DE", "tr_TR", "NB") names an ordinal-dot language (ORDINAL_LANGUAGES)."""
+    return language.replace("_", "-").split("-", 1)[0].lower() in ORDINAL_LANGUAGES
+
+
+def opens_token(char: str) -> bool:
+    """Whether ``char`` may stand just before an ordinal: whitespace, an opening bracket or
+    quotation mark (Unicode categories Ps and Pi, such as "(", "（", "„" and "«"), or ORDINAL_OPENERS."""
+    return char.isspace() or char in ORDINAL_OPENERS or unicodedata.category(char) in ("Ps", "Pi")
+
+
+def ordinal_token(line: str, first: int, stop: int) -> bool:
+    """Whether ``line[first:stop]`` is an ordinal: a Roman numeral (ROMAN_ORDINAL), or groups of
+    1-3 decimal digits joined by full stops, read in one pass with no memory per group."""
+    if ROMAN_ORDINAL.fullmatch(line, first, stop):
+        return True
+    digits = 0
+    for index in range(first, stop):
+        if line[index] == ".":
+            if not digits:
+                return False
+            digits = 0
+        elif line[index].isdecimal() and digits < 3:
+            digits += 1
+        else:
+            return False
+    return digits > 0
+
+
+def ordinal_continues(line: str, start: int, stop: int, end: int) -> bool:
+    """Whether the marked full stop at ``stop``, in the sentence that starts at ``start`` and
+    whose boundary ends at ``end``, follows an ordinal and only whitespace then a letter follows
+    it, so the sentence goes on. The ordinal is a whole token: the sentence's start, whitespace or
+    an opening bracket or quotation mark comes before it."""
+    if not line[stop + 1:end].isspace() or not line[end:end + 1].isalpha():
+        return False
+    first = max(start, stop - len(abbreviation_candidate(line, stop)))
+    return ordinal_token(line, first, stop) and (first == start or opens_token(line[first - 1]))
+
+
+def ordinal_stops(line: str) -> Iterator[int]:
+    """In increasing order, the offsets in ``line`` without its ORDINAL_STOP marks of the marked
+    full stops that whitespace follows, the only ones that can end a sentence (see
+    ordinal_continues).
+
+    Read lazily alongside the boundaries, so a long run of marked full stops costs no memory per stop.
+    """
+    removed = last = 0
+    for match in MARKED_STOP.finditer(line):
+        removed += line.count(ORDINAL_STOP, last, match.start())
+        yield match.start() - removed
+        removed += 1
+        last = match.end()
+
+
 def plain_text(text: str) -> str:
-    """``text`` without the marks around superscript text."""
-    return text.replace(CITE_START, "").replace(CITE_END, "") if CITE_START in text else text
+    """``text`` without the marks around superscript text and before ordinal-language full stops."""
+    if CITE_START in text:
+        text = text.replace(CITE_START, "").replace(CITE_END, "")
+    return text.replace(ORDINAL_STOP, "") if ORDINAL_STOP in text else text
 
 
 def after_stop(text: str, start: int, end: int, after: bool) -> bool:
@@ -199,11 +278,21 @@ def sentences(text: str) -> list[str]:
     """Keep explicit Word line breaks; normalize other whitespace after joining runs.
 
     Superscript text marked with CITE_START and CITE_END is a citation where it follows a
-    terminator (see hold_citations); the marks never reach the lines returned.
+    terminator (see hold_citations). A full stop marked with ORDINAL_STOP, from a run in an
+    ordinal-dot language, does not end its sentence after an ordinal (see ordinal_continues).
+    The marks never reach the lines returned.
     """
     result = []
+    marked = ORDINAL_STOP in text
     for line in text.split("\n"):
         line = normalize(hold_citations(line))
+        # The next marked full stop that whitespace follows, at or after the boundary being read.
+        ordinals: Iterator[int] = iter(())
+        ordinal = -1
+        if marked and ORDINAL_STOP in line:
+            ordinals = ordinal_stops(line)
+            ordinal = next(ordinals, -1)
+            line = line.replace(ORDINAL_STOP, "")
         start = 0
         # A label holds no whitespace, so only the line's first boundary can end one.
         label = PARAGRAPH_NUMBER.match(line)
@@ -213,7 +302,10 @@ def sentences(text: str) -> list[str]:
             if label and end == label.end():
                 continue
             # Chinese and Japanese terminators never end an abbreviation, so they always split.
-            if match["latin"] and latin_continues(line, match.start(), end):
+            while 0 <= ordinal < match.start():
+                ordinal = next(ordinals, -1)
+            if match["latin"] and (latin_continues(line, match.start(), end)
+                                   or (ordinal == match.start() and ordinal_continues(line, start, ordinal, end))):
                 continue
             result.append(line[start: end].strip())
             start = end
