@@ -21,7 +21,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from defusedxml import ElementTree as ET
 
-from .prose import normalize, sentences
+from .prose import CITE_END, CITE_START, normalize, plain_text, sentences
 
 if TYPE_CHECKING:
     # Only the node type; all parsing goes through defusedxml.
@@ -369,8 +369,8 @@ def with_guide(base: str, guide: str) -> str:
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text and picture lines."""
-    return text.replace(MATH_START, "").replace(MATH_END, "")
+    """``text`` without the marks around equation text, picture lines and superscript text."""
+    return plain_text(text.replace(MATH_START, "").replace(MATH_END, ""))
 
 
 def math_sentences(text: str) -> list[str]:
@@ -1733,7 +1733,13 @@ class Reader:
                 self.paragraph_style = outer_style
         if tag == w("t"):
             # XML source line wrapping is whitespace, unlike Word's explicit w:br.
-            return self.emit(re.sub(r"\s", " ", node.text or ""))
+            text = self.emit(re.sub(r"\s", " ", node.text or ""))
+            if self.run_kinds[1] == "superscript" and not self.unformatted and text.strip():
+                # Marked, including a field's result, so a superscript citation after a full
+                # stop can end its sentence (prose.hold_citations); prose never shows the marks,
+                # and comment anchors and formatting metadata never get them.
+                return CITE_START + text + CITE_END
+            return text
         if tag == w("delText"):
             return ""
         if tag in {w("br"), w("cr")}:

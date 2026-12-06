@@ -35,6 +35,20 @@ FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
 # A footnote or endnote reference, as extract.py writes it. Placed after a sentence's full stop
 # (``clear.[^footnote] Next``), it belongs to that sentence, like a closing quote.
 NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
+# Superscript text, as extract.py hands it over: held between these marks until sentences are
+# split, then shown as plain text. XML 1.0 text cannot contain either character, and neither is
+# whitespace to str.split() or to a regular expression's \s.
+CITE_START, CITE_END = "\x03", "\x04"
+# A superscript citation (AMA, Vancouver, Nature, numeric Zotero and EndNote styles): digits,
+# commas, hyphens, en dashes and the reference symbols * † ‡ § ¶, spaces between them, with at
+# least one digit or symbol ("1,2", "3–5", "†"). Letters ("TM", "st") make it no citation.
+CITATION_TEXT = re.compile(r"(?=[^0-9*†‡§¶]*[0-9*†‡§¶])[0-9*†‡§¶,\-–]+(?: [0-9*†‡§¶,\-–]+)*")
+# A held superscript span, and one held as a citation (see hold_citations).
+HELD_SPAN = re.compile("\x03([^\x03\x04]*)\x04")
+CITATION = "\x03[^\x03\x04]*\x04"
+# A held citation may start only right after a terminator or one of the closers that may
+# follow one (a note reference ends in "]").
+CITATION_AFTER = frozenset(LATIN_STOPS + "。！？．”’\"')]»›」』）】〉》")
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
 # reference brackets, closing guillemets and note references, in any order, with the sentence.
 # Decimal points have no following space.
@@ -43,13 +57,16 @@ NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
 # closers (and any note references), and only where whitespace follows them. A run that mixes
 # the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
 # starts only at the first terminator of a run, so a long run is scanned once, not once per character.
+# A held superscript citation counts as a note reference here, so "finding.¹ Next" and
+# "本当。¹次" end after it; text with no held citation splits exactly as without this rule.
+NOTE = f"(?:{NOTE_MARK}|{CITATION})"
 BOUNDARY = re.compile(
     rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+'''
-    rf'''(?:[”’"')\]»›]|{NOTE_MARK}|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf'''(?:[”’"')\]»›]|{NOTE}|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
     rf"|(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]*{FULL_WIDTH_STOP}{ANY_STOP}*"
-    rf"(?:(?:{NOTE_MARK})+(?!{FULL_WIDTH_CLOSERS}|{NOTE_MARK})\s*"
-    rf"|(?:{FULL_WIDTH_CLOSERS}|{NOTE_MARK})+\s+"
-    rf"|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP}|{NOTE_MARK})\s*)")
+    rf"(?:{NOTE}+(?!{FULL_WIDTH_CLOSERS}|{NOTE})\s*"
+    rf"|(?:{FULL_WIDTH_CLOSERS}|{NOTE})+\s+"
+    rf"|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP}|{NOTE})\s*)")
 # One character of the token a full stop ends; a boundary ends in whitespace or a
 # full-width terminator, closer or note reference, so a token never reaches back past the
 # previous boundary.
@@ -60,12 +77,13 @@ INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
 # 1-3 digits, so a year such as "2020." still ends a sentence. A Roman numeral is a valid
 # one from I to CCCXCIX, all upper or all lower case; D and M are left out, so words such as
 # "MD." or "CD." are not read as numbers. Single letters already join as initials. Note
-# references after the full stop stay with it ("1.[^footnote] Scope" is one line, as "1. Scope" is).
+# references and superscript citations after the full stop stay with it ("1.[^footnote] Scope" is
+# one line, as "1. Scope" is).
 PARAGRAPH_NUMBER = re.compile(
     r"[(\[]?(?:(?:[0-9]{1,3}\.)+"
     r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
     r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)"
-    rf"(?:{NOTE_MARK})*\s+")
+    rf"{NOTE}*\s+")
 
 
 def normalize(text: str) -> str:
@@ -103,11 +121,43 @@ def latin_continues(line: str, stop: int, end: int) -> bool:
                     and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
 
 
+def plain_text(text: str) -> str:
+    """``text`` without the marks around superscript text."""
+    return text.replace(CITE_START, "").replace(CITE_END, "") if CITE_START in text else text
+
+
+def hold_citations(line: str) -> str:
+    """``line`` keeping the superscript marks only around citations placed right after a
+    terminator or its closers, with nothing between, so the boundaries can end a sentence after
+    them; every other superscript span loses its marks.
+
+    Neighbouring superscript spans join into one. A citation's whitespace is normalized and the
+    whitespace at its end moves out of it, so normalizing the result gives the line's text.
+    """
+    if CITE_START not in line:
+        return line
+
+    def hold(match: re.Match[str]) -> str:
+        span = match[1]
+        core = normalize(span)
+        if (core and not span[0].isspace() and match.start() and line[match.start() - 1] in CITATION_AFTER
+                and CITATION_TEXT.fullmatch(core)):
+            return CITE_START + core + CITE_END + (" " if span[-1].isspace() else "")
+        return span
+
+    line = line.replace(CITE_END + CITE_START, "")
+    return HELD_SPAN.sub(hold, line)
+
+
 def sentences(text: str) -> list[str]:
-    """Keep explicit Word line breaks; normalize other whitespace after joining runs."""
+    """Keep explicit Word line breaks; normalize other whitespace after joining runs.
+
+    Superscript text marked with CITE_START and CITE_END is a citation where it follows a
+    terminator (see hold_citations); the marks never reach the lines returned.
+    """
     result = []
     for line in text.split("\n"):
-        line = normalize(line)
+        line = normalize(hold_citations(line))
         start = 0
         # A label holds no whitespace, so only the line's first boundary can end one.
         label = PARAGRAPH_NUMBER.match(line)
@@ -123,4 +173,4 @@ def sentences(text: str) -> list[str]:
             start = end
         if line[start:]:
             result.append(line[start:])
-    return result
+    return [plain_text(line) for line in result] if CITE_START in text else result

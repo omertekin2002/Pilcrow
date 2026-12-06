@@ -1,7 +1,8 @@
 """Sentence lines in exported prose for Chinese and Japanese, ellipses and French quotes (issue #122),
 and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issue #128),
 and whole-word --word-diff marks for words with vowel signs (issue #130),
-and footnote and endnote references after a sentence's full stop (issue #147).
+and footnote and endnote references after a sentence's full stop (issue #147),
+and superscript citations after a sentence's full stop (issue #164).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -9,6 +10,7 @@ Run with ``python -m unittest discover -s tests -v`` from the project root.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -18,35 +20,61 @@ from pathlib import Path
 
 try:
     from .test_cli import (
+        COMMENTS_REL,
+        NOTES_RELS,
         NUMBERING_REL,
         PROJECT,
         abstract_num,
+        code,
+        comments_part,
+        complex_field,
+        end,
+        hf_part,
         level,
         list_item,
         make_docx,
+        modern_text_box,
         note_ref,
         noted_docx,
+        notes_part,
         num,
         numbering,
         paragraph,
+        rel,
         run,
+        sect_pr,
+        start,
     )
+    from .test_formatting import STYLES_REL, SUP, char_style, para, styled, styles_part
     from .test_tables import cell, prose_of, row, table
 except ImportError:  # discovered with -s tests: the directory itself is on sys.path
     from test_cli import (  # type: ignore[no-redef]
+        COMMENTS_REL,
+        NOTES_RELS,
         NUMBERING_REL,
         PROJECT,
         abstract_num,
+        code,
+        comments_part,
+        complex_field,
+        end,
+        hf_part,
         level,
         list_item,
         make_docx,
+        modern_text_box,
         note_ref,
         noted_docx,
+        notes_part,
         num,
         numbering,
         paragraph,
+        rel,
         run,
+        sect_pr,
+        start,
     )
+    from test_formatting import STYLES_REL, SUP, char_style, para, styled, styles_part  # type: ignore[no-redef]
     from test_tables import cell, prose_of, row, table  # type: ignore[no-redef]
 
 OLD_JAPANESE = "日本語の最初の文です。真ん中の文は短いです。最後の文もあります。"
@@ -57,6 +85,16 @@ FOOTNOTED = ("Smith argued that markets clear.", " Jones disagreed.", " The deba
 FOOTNOTED_LINES = ("Smith argued that markets clear.[^{kind}]\nJones disagreed.[^{kind}]\n"
                    "The debate continued for a decade.[^{kind}]\n\"Nothing was settled.\"[^{kind}]\n"
                    "Later work (Lee 2001) reopened it.[^{kind}]\nWe follow Lee.\n")
+# Issue #164: superscript citations after the full stop, as AMA, Vancouver, Nature and numeric
+# Zotero and EndNote styles place them, as direct formatting and as a Zotero field's result.
+CITED = (("Sentence number 0 reports a finding.", "1,2"), (" Sentence number 1 reports a finding.", "3–5"),
+         (" Sentence number 2 reports a finding.", "6"))
+ZOTERO = (("Zotero sentence 0 cites a source.", "1"), (" Zotero sentence 1 cites a source.", "2"),
+          (" Zotero sentence 2 cites a source.", "3"))
+CITED_LINES = ("Sentence number 0 reports a finding.1,2\nSentence number 1 reports a finding.3–5\n"
+               "Sentence number 2 reports a finding.6\n\n"
+               "Zotero sentence 0 cites a source.1\nZotero sentence 1 cites a source.2\n"
+               "Zotero sentence 2 cites a source.3\n")
 OLD_HINDI = "यह पहला वाक्य है। बीच का वाक्य छोटा है। यह अंतिम वाक्य है।"
 NEW_HINDI = "यह पहला वाक्य है। बीच का वाक्य लंबा है। यह अंतिम वाक्य है।"
 
@@ -182,6 +220,207 @@ class NoteReferenceTests(CommandTests):
                                                         f"+Jones strongly disagreed.[^{kind}]"])
 
 
+def zotero(number: str) -> str:
+    """A Zotero citation field whose result is the superscript ``number``."""
+    return complex_field(code(' ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"a1"} '), styled(number, SUP))
+
+
+def cited_body(verb: str = "reports") -> str:
+    """The issue's two paragraphs: direct superscript runs, then superscript Zotero field results."""
+    direct = para(*(run(text.replace("reports", verb)) + styled(number, SUP) for text, number in CITED))
+    fields = para(*(run(text) + zotero(number) for text, number in ZOTERO))
+    return direct + fields
+
+
+def cited(text: str, number: str, properties: str = SUP) -> str:
+    """A paragraph: ``text``, the superscript ``number``, then " Next sentence." """
+    return para(run(text), styled(number, properties), run(" Next sentence."))
+
+
+CITED_STYLES = styles_part(char_style("Cite", SUP), char_style("CiteBased", "<w:b/>", based_on="Cite"),
+                           char_style("CitePara", SUP, kind="paragraph"))
+
+
+class CitationTests(CommandTests):
+    """Issue #164: a superscript citation after a full stop stays with its sentence, which ends after it."""
+
+    def extract(self, body: str, *, styles: str | None = None, extra: dict[str, str] | None = None,
+                relationships: str = "", name: str = "doc.docx") -> tuple[str, dict[str, bytes]]:
+        from pilcrow.extract import extract
+
+        parts = dict(extra or {})
+        if styles is not None:
+            parts["word/styles.xml"] = styles
+            relationships += STYLES_REL
+        path = self.root / name
+        make_docx(path, body, extra=parts, relationships=relationships)
+        result = extract(path)
+        outputs = result.outputs()
+        for name_, data in outputs.items():
+            self.assertNotIn(b"\x03", data, name_)
+            self.assertNotIn(b"\x04", data, name_)
+        return result.prose, outputs
+
+    def prose(self, body: str, **kwargs: object) -> str:
+        return self.extract(body, **kwargs)[0]  # type: ignore[arg-type]
+
+    def test_the_issue_paragraphs_are_six_sentence_lines(self) -> None:
+        make_docx(self.root / "cited.docx", cited_body())
+        self.assertEqual(self.pilcrow("textconv", "cited.docx"), CITED_LINES)
+        self.pilcrow("export", "cited.docx")
+        self.assertEqual((self.root / ".pilcrow" / "cited.docx.prose.md").read_text(encoding="utf-8"), CITED_LINES)
+
+    def test_a_one_word_edit_is_one_changed_sentence(self) -> None:
+        body = paragraph("Introduction.") + cited_body() + paragraph("Methods.") + paragraph("Results.")
+        make_docx(self.root / "old.docx", paragraph("Introduction.") + cited_body() + paragraph("Methods.")
+                  + paragraph("Results."))
+        make_docx(self.root / "new.docx", body.replace("Sentence number 1 reports", "Sentence number 1 claims"))
+        report = self.pilcrow("review", "old.docx", "new.docx", code=1)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        self.assertEqual(changed_lines(prose), ["-Sentence number 1 reports a finding.3–5",
+                                                "+Sentence number 1 claims a finding.3–5"])
+        report = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        changed = [line for line in prose.splitlines()[3:] if line[:1] in "-+~"]
+        self.assertEqual(changed, ["~ Sentence number 1 [-reports-]{+claims+} a finding.3–5"])
+        self.pilcrow("export", "old.docx", "new.docx")
+        old, new = (self.root / ".pilcrow" / f"{name}.docx.prose.md" for name in ("old", "new"))
+        diff = self.run_tool("git", "diff", "--no-index", "--no-color", "--", str(old), str(new), code=1)
+        self.assertEqual(changed_lines(diff), ["-Sentence number 1 reports a finding.3–5",
+                                               "+Sentence number 1 claims a finding.3–5"])
+
+    def test_superscript_from_styles_splits_like_direct_formatting(self) -> None:
+        split = "A finding.4\nNext sentence.\n"
+        cases = {
+            "direct": (cited("A finding.", "4"), split),
+            "character style": (cited("A finding.", "4", '<w:rStyle w:val="Cite"/>'), split),
+            "based-on character style": (cited("A finding.", "4", '<w:rStyle w:val="CiteBased"/>'), split),
+            "paragraph style": (para(styled("A finding.", '<w:vertAlign w:val="baseline"/>'), run("4"),
+                                     styled(" Next sentence.", '<w:vertAlign w:val="baseline"/>'), style="CitePara"),
+                                split),
+            "baseline over a superscript character style": (
+                cited("A finding.", "4", '<w:rStyle w:val="Cite"/><w:vertAlign w:val="baseline"/>'),
+                "A finding.4 Next sentence.\n"),
+            "subscript": (cited("A finding.", "4", '<w:vertAlign w:val="subscript"/>'), "A finding.4 Next sentence.\n"),
+            "raised position": (cited("A finding.", "4", '<w:position w:val="6"/>'), "A finding.4 Next sentence.\n"),
+        }
+        for name, (body, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.prose(body, styles=CITED_STYLES), expected)
+
+    def test_doc_defaults_make_every_run_superscript(self) -> None:
+        # The whole paragraph is one superscript span, which is no citation.
+        self.assertEqual(self.prose(cited("A finding.", "4", ""), styles=styles_part(defaults=SUP)),
+                         "A finding.4 Next sentence.\n")
+
+    def test_after_a_full_width_terminator_no_whitespace_is_needed(self) -> None:
+        self.assertEqual(self.prose(para(run("本当。"), styled("1", SUP), run("次の文。"))), "本当。1\n次の文。\n")
+        self.assertEqual(self.prose(para(run("「本当？」"), styled("1", SUP), run("と言った。"))), "「本当？」1と言った。\n")
+
+    def test_superscripts_that_are_not_citations_read_as_before(self) -> None:
+        cases = {
+            "letters after a full stop": (para(run("Acme."), styled("TM", SUP), run(" Next sentence.")),
+                                          "Acme.TM Next sentence.\n"),
+            "an ordinal": (para(run("The 1"), styled("st", SUP), run(" one. Next sentence.")),
+                           "The 1st one.\nNext sentence.\n"),
+            "after whitespace": (para(run("A finding. "), styled("4", SUP), run(" Next one.")),
+                                 "A finding.\n4 Next one.\n"),
+            "before the full stop": (para(run("An effect"), styled("4", SUP), run(". Next sentence.")),
+                                     "An effect4.\nNext sentence.\n"),
+            "a power of ten": (para(run("A dose of 10"), styled("5", SUP), run(" units. Next sentence.")),
+                               "A dose of 105 units.\nNext sentence.\n"),
+            "a bracketed number": (para(run("A finding."), styled("[4]", SUP), run(" Next sentence.")),
+                                   "A finding.[4] Next sentence.\n"),
+            "an equation's superscript": (para(run("Energy."), '<m:oMath xmlns:m="http://schemas.openxmlformats.org/'
+                                               'officeDocument/2006/math"><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e>'
+                                               '<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>',
+                                               run(" Next sentence.")), None),
+        }
+        for name, (body, expected) in cases.items():
+            with self.subTest(name):
+                bare = body.replace(f"<w:rPr>{SUP}</w:rPr>", "")
+                found = self.prose(body)
+                self.assertEqual(found, self.prose(bare, name="bare.docx"))
+                if expected is not None:
+                    self.assertEqual(found, expected)
+
+    def test_abbreviation_and_lowercase_rules_still_look_at_the_stop(self) -> None:
+        cases = {
+            "et al. then lowercase": (para(run("Smith et al."), styled("5", SUP), run(" reported it.")),
+                                      "Smith et al.5 reported it.\n"),
+            "et al. then a capital": (para(run("As shown by et al."), styled("5", SUP), run(" Then more.")),
+                                      "As shown by et al.5 Then more.\n"),
+            "lowercase": (para(run("A finding."), styled("5", SUP), run(" and more.")), "A finding.5 and more.\n"),
+            "a typed paragraph number": (para(run("1."), styled("2", SUP), run(" Scope of work.")),
+                                         "1.2 Scope of work.\n"),
+            "after a closing quote": (para(run('He said "stop."'), styled("2", SUP), run(" Then left.")),
+                                      'He said "stop."2\nThen left.\n'),
+            "with a footnote reference": (para(run("A finding."), styled("2", SUP), note_ref("1"),
+                                               run(" Next sentence.")), None),
+        }
+        notes = {"word/footnotes.xml": notes_part('<w:footnote w:id="1"><w:p><w:r><w:t>Note.</w:t></w:r></w:p></w:footnote>'),
+                 "word/endnotes.xml": notes_part(kind="endnote")}
+        for name, (body, expected) in cases.items():
+            with self.subTest(name):
+                found = (self.prose(body) if expected is not None
+                         else self.prose(body, extra=notes, relationships=NOTES_RELS))
+                if expected is None:
+                    self.assertTrue(found.startswith("A finding.2[^footnote]\nNext sentence.\n"), found)
+                else:
+                    self.assertEqual(found, expected)
+
+    def test_citations_split_in_every_story(self) -> None:
+        sentence = para(run("A finding."), styled("1", SUP), run(" Next sentence."))
+        footnotes = notes_part(f'<w:footnote w:id="1"><w:p>{run("Noted.")}{styled("2", SUP)}{run(" Then.")}</w:p></w:footnote>')
+        endnotes = notes_part(f'<w:endnote w:id="2"><w:p>{run("Ended.")}{styled("3", SUP)}{run(" Then.")}</w:p></w:endnote>',
+                              kind="endnote")
+        header = hf_part("hdr", para(run("Header text."), styled("4", SUP), run(" Then.")))
+        table_xml = table(row("Head", "Note"), row("Plain", cell(text="x")))
+        table_xml = table_xml.replace(run("x"), run("Cell text.") + styled("5", SUP) + run(" Then."))
+        box = modern_text_box(para(run("Boxed text."), styled("6", SUP), run(" Then.")))
+        noteref = (f'<w:fldSimple w:instr=" NOTEREF n1 \\f \\h "><w:r><w:rPr>{SUP}</w:rPr><w:t>7</w:t></w:r>'
+                   "</w:fldSimple>")
+        endnote_cite = complex_field(code(" ADDIN EN.CITE <EndNote/> "), styled("8", SUP))
+        body = (sentence + para(run("Body."), note_ref("1"), run(" More."), note_ref("2", "endnote"))
+                + table_xml + para(run("Anchor."), f"<w:r>{box}</w:r>")
+                + para(run("Simple field."), noteref, run(" Then."))
+                + para(run("EndNote field."), endnote_cite, run(" Then."))
+                + sect_pr(("header", "default", "header1")))
+        prose = self.prose(body, extra={"word/footnotes.xml": footnotes, "word/endnotes.xml": endnotes,
+                                        "word/header1.xml": header},
+                           relationships=NOTES_RELS + rel("header1", "header", "header1.xml"))
+        for expected in ("A finding.1\nNext sentence.", "Noted.2\nThen.", "Ended.3\nThen.", "Header text.4\nThen.",
+                         "Cell text.5\nThen.", "Boxed text.6\nThen.", "Simple field.7\nThen.", "EndNote field.8\nThen."):
+            with self.subTest(expected):
+                self.assertIn(expected, prose)
+
+    def test_no_marks_reach_anchors_links_or_formatting(self) -> None:
+        link = rel("link", "hyperlink", "https://example.invalid/", external=True)
+        body = (para(run("A finding."), start("0"), styled("1,2", SUP), run(" Next"), end("0"), run(" sentence."))
+                + para(run("See "), f'<w:hyperlink r:id="link">{run("a source.")}{styled("3", SUP)}</w:hyperlink>',
+                       run(" Next sentence.")))
+        prose, outputs = self.extract(body, extra={"word/comments.xml": comments_part({"0": "Check."})},
+                                      relationships=COMMENTS_REL + link)
+        self.assertEqual(prose, "A finding.1,2\nNext sentence.\n\nSee a source.3\nNext sentence.\n")
+        meta = json.loads(outputs[".meta.json"])
+        self.assertEqual([entry["anchor"] for entry in meta["review"] if entry["kind"] == "comment"], ["1,2 Next"])
+        self.assertEqual([entry["text"] for entry in meta["hyperlinks"]], ["a source.3"])
+        self.assertEqual([(entry["text"], entry["before"]) for entry in meta["formatting"]],
+                         [("1,2", "A finding."), ("3", "See a source.")])
+
+    def test_a_document_with_superscripts_elsewhere_matches_v0_1_15(self) -> None:
+        # Hashes of the companions v0.1.15 (d70d9a8) writes for this document: no superscript
+        # citation sits right after a terminator, so nothing changes.
+        body = (para(run("A dose of 10"), styled("5", SUP), run(" units. Water is H"), styled("2", '<w:vertAlign w:val="subscript"/>'),
+                     run("O. Acme."), styled("TM", SUP), run(" Next. The 1"), styled("st", SUP), run(" one."))
+                + para(run("An effect"), styled("4", SUP), run(". Cited. "), styled("5", SUP), run(" Next."))
+                + para(run("Claim."), zotero("[6]"), run(" Next. Then"), zotero("7"), run(" here.")))
+        _, outputs = self.extract(mixed_body() + body, styles=CITED_STYLES,
+                                  extra={"word/numbering.xml": numbering(abstract_num("0", level()), num("1", "0"))},
+                                  relationships=NUMBERING_REL)
+        self.assertEqual({key: hashlib.sha256(data).hexdigest() for key, data in outputs.items()}, SUPERSCRIPTS_V0_1_15)
+
+
 class TableTests(unittest.TestCase):
     """A cell now split into two sentence lines leaves the `| … |` row form for the block form."""
 
@@ -277,6 +516,12 @@ MIXED_V0_1_12 = {
 SCRIPTS_V0_1_12 = {
     ".prose.md": "682ca4e12494f4088a4ee1bf85296bba1537f7f60f3a3f0c0ea6a8e0ea7dbe3f",
     ".meta.json": "d437119570dd9999c6c1108d3eec26d1b00e8843e343ea58d7e40210b98982f3",
+}
+
+# Recorded from v0.1.15 (d70d9a8); see test_a_document_with_superscripts_elsewhere_matches_v0_1_15.
+SUPERSCRIPTS_V0_1_15 = {
+    ".prose.md": "3e92417be4007009d6697a39eb5bb8ace0f394e20b9219aad5636409e6aae603",
+    ".meta.json": "87ee4e6da740d527664db690f85a91fe6d7c62bc6a7dbe08814f196f9e2f23df",
 }
 
 
