@@ -21,7 +21,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from defusedxml import ElementTree as ET
 
-from .prose import normalize, sentences
+from .prose import CITE_END, CITE_START, normalize, plain_text, sentences
 
 if TYPE_CHECKING:
     # Only the node type; all parsing goes through defusedxml.
@@ -365,12 +365,12 @@ def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
 def with_guide(base: str, guide: str) -> str:
     """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
     (empty, or only spaces or breaks) shows nothing."""
-    return f"{base}({guide})" if guide.strip() else base
+    return f"{base}({guide})" if plain_text(guide).strip() else base
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text and picture lines."""
-    return text.replace(MATH_START, "").replace(MATH_END, "")
+    """``text`` without the marks around equation text, picture lines and superscript text."""
+    return plain_text(text.replace(MATH_START, "").replace(MATH_END, ""))
 
 
 def math_sentences(text: str) -> list[str]:
@@ -1465,7 +1465,9 @@ class Reader:
     def emit(self, text: str, anchored: str | None = None) -> str:
         """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
 
-        Text inside a field nested in another field's code gives neither.
+        Text inside a field nested in another field's code gives neither. Superscript text
+        comes back between CITE_START and CITE_END, so a superscript citation after a full stop
+        can end its sentence (prose.hold_citations); the story never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1477,6 +1479,11 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
+        if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
+            # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
+            # splits into runs ("1,", " ", "2") is still one span; note references, equations,
+            # pictures and line breaks do not.
+            return CITE_START + text + CITE_END
         return text
 
     def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
@@ -1893,13 +1900,14 @@ class Reader:
             base = "".join(self.inline(child) for child in base_children)
         finally:
             closes, self.ruby_closes = self.ruby_closes, outer
+        shown = bool(plain_text(guide).strip())
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
-            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if shown else [])
             # The paragraph's fragments, in the same reading order.
             guide_parts, base_parts = fragments[fragment_start:fragment_middle], fragments[fragment_middle:]
             fragments[fragment_start:] = base_parts + ([("(", None, None), *guide_parts, (")", None, None)]
-                                                       if guide.strip() else [])
+                                                       if shown else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start

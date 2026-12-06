@@ -35,6 +35,24 @@ FULL_WIDTH_CLOSERS = r'''[」』）】〉》”’"')\]»›]'''
 # A footnote or endnote reference, as extract.py writes it. Placed after a sentence's full stop
 # (``clear.[^footnote] Next``), it belongs to that sentence, like a closing quote.
 NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
+# Superscript text, as extract.py hands it over: held between these marks until sentences are
+# split, then shown as plain text. XML 1.0 text cannot contain either character, and neither is
+# whitespace to str.split() or to a regular expression's \s.
+CITE_START, CITE_END = "\x03", "\x04"
+# A superscript citation (AMA, Vancouver, Nature, numeric Zotero and EndNote styles): digits
+# (any decimal digits, such as full-width ones), commas, hyphens (also Word's non-breaking
+# hyphen), en dashes and the reference symbols * † ‡ § ¶, single spaces between them, with at
+# least one digit or symbol ("1,2", "3–5", "†", "１"). Letters ("TM", "st") make it no citation.
+CITATION_TEXT = re.compile(r"(?=[^\d*†‡§¶]*[\d*†‡§¶])[\d*†‡§¶,\-–\u2011]+(?: [\d*†‡§¶,\-–\u2011]+)*")
+# A marked superscript span, and one held as a citation (see hold_citations).
+HELD_SPAN = re.compile("\x03([^\x03\x04]*)\x04")
+CITATION = "\x03[^\x03\x04]*\x04"
+# What may stand between a terminator and a citation: closers and note references, and
+# whitespace before a French closing guillemet ("probants. »¹²").
+CLOSER_CHARS = frozenset("”’\"')]»›」』）】〉》")
+SPACED_GUILLEMET = re.compile(r"\s[»›]")
+STOP_CHARS = frozenset(LATIN_STOPS + "。！？．")
+NOTE_TEXTS = ("[^footnote]", "[^endnote]")
 # Split after terminal punctuation (LATIN_STOPS) followed by whitespace. Keep closing quotes,
 # reference brackets, closing guillemets and note references, in any order, with the sentence.
 # Decimal points have no following space.
@@ -43,13 +61,16 @@ NOTE_MARK = r"\[\^(?:footnote|endnote)\]"
 # closers (and any note references), and only where whitespace follows them. A run that mixes
 # the two kinds ("本当？!", "？…") follows the Chinese and Japanese rule as a whole. A boundary
 # starts only at the first terminator of a run, so a long run is scanned once, not once per character.
+# A held superscript citation counts as a note reference here, so "finding.¹ Next" and
+# "本当。¹次" end after it; text with no held citation splits exactly as without this rule.
+NOTE = f"(?:{NOTE_MARK}|{CITATION})"
 BOUNDARY = re.compile(
     rf'''(?P<latin>(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]+'''
-    rf'''(?:[”’"')\]»›]|{NOTE_MARK}|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
+    rf'''(?:[”’"')\]»›]|{NOTE}|\s+(?={CLOSING_GUILLEMET}))*\s+(?!\s|{CLOSING_GUILLEMET}))'''
     rf"|(?<![{LATIN_STOPS}。！？．])[{LATIN_STOPS}]*{FULL_WIDTH_STOP}{ANY_STOP}*"
-    rf"(?:(?:{NOTE_MARK})+(?!{FULL_WIDTH_CLOSERS}|{NOTE_MARK})\s*"
-    rf"|(?:{FULL_WIDTH_CLOSERS}|{NOTE_MARK})+\s+"
-    rf"|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP}|{NOTE_MARK})\s*)")
+    rf"(?:{NOTE}+(?!{FULL_WIDTH_CLOSERS}|{NOTE})\s*"
+    rf"|(?:{FULL_WIDTH_CLOSERS}|{NOTE})+\s+"
+    rf"|(?!{FULL_WIDTH_CLOSERS}|{ANY_STOP}|{NOTE})\s*)")
 # One character of the token a full stop ends; a boundary ends in whitespace or a
 # full-width terminator, closer or note reference, so a token never reaches back past the
 # previous boundary.
@@ -60,12 +81,13 @@ INITIALISM = re.compile(r"(?:[A-Za-z]\.)*[A-Za-z]")
 # 1-3 digits, so a year such as "2020." still ends a sentence. A Roman numeral is a valid
 # one from I to CCCXCIX, all upper or all lower case; D and M are left out, so words such as
 # "MD." or "CD." are not read as numbers. Single letters already join as initials. Note
-# references after the full stop stay with it ("1.[^footnote] Scope" is one line, as "1. Scope" is).
+# references and superscript citations after the full stop stay with it ("1.[^footnote] Scope" is
+# one line, as "1. Scope" is).
 PARAGRAPH_NUMBER = re.compile(
     r"[(\[]?(?:(?:[0-9]{1,3}\.)+"
     r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
     r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)"
-    rf"(?:{NOTE_MARK})*\s+")
+    rf"{NOTE}*\s+")
 
 
 def normalize(text: str) -> str:
@@ -103,11 +125,85 @@ def latin_continues(line: str, stop: int, end: int) -> bool:
                     and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
 
 
+def plain_text(text: str) -> str:
+    """``text`` without the marks around superscript text."""
+    return text.replace(CITE_START, "").replace(CITE_END, "") if CITE_START in text else text
+
+
+def after_stop(text: str, start: int, end: int, after: bool) -> bool:
+    """Whether ``text[start:end]`` ends with a terminator followed only by closers and note
+    references (a guillemet also by the whitespace before it), or holds only those and
+    ``after`` says the same of the text before ``start``.
+
+    Scans back only over that tail, so each character is read once per line.
+    """
+    index = end
+    while index > start:
+        if text.endswith(NOTE_TEXTS, start, index):
+            index = text.rindex("[^", start, index)
+        elif text[index - 1] in CLOSER_CHARS:
+            index -= 1
+            if text[index] in "»›":
+                while index > start and text[index - 1].isspace():
+                    index -= 1
+        else:
+            return text[index - 1] in STOP_CHARS
+    return after
+
+
+def hold_citations(line: str) -> str:
+    """``line`` keeping the superscript marks only around citations that follow a terminator,
+    with only closers, note references and other citations between and no whitespace, so the
+    boundaries can end a sentence after them; every other superscript span loses its marks.
+
+    Neighbouring superscript spans join into one. A citation's whitespace is normalized and the
+    whitespace at its end moves out of it, so normalizing the result gives the line's text. A
+    full-width full stop between digits stays a decimal point ("３．" then a superscript "50"),
+    and after a guillemet with whitespace before it a citation is held only where whitespace or
+    the line's end follows it, so a guillemet opening a quotation ("endet. »¹⁴C", "»¹⁴-C")
+    still opens it.
+    """
+    if CITE_START not in line:
+        return line
+    line = line.replace(CITE_END + CITE_START, "")
+    parts = []
+    last = 0
+    # Whether the text read so far ends after a terminator and only closers, notes and citations,
+    # and its last character as it will be split (a span that is no citation loses its marks).
+    after, tail = False, ""
+    for match in HELD_SPAN.finditer(line):
+        begin = match.start()
+        gap = line[last:begin]
+        after = after_stop(line, last, begin, after)
+        before = (tail + gap)[-2:]
+        span = match[1]
+        core = normalize(span)
+        parts.append(gap)
+        attached = (SPACED_GUILLEMET.fullmatch(before) is not None and not span[-1].isspace()
+                    and match.end() < len(line) and not line[match.end()].isspace())
+        if (after and core and not span[0].isspace() and CITATION_TEXT.fullmatch(core) and not attached
+                and not (before[-1:] == "．" and before[:1].isdecimal() and core[0].isdecimal())):
+            trailing = span[-1].isspace()
+            parts.append(CITE_START + core + CITE_END + (" " if trailing else ""))
+            after = not trailing
+        else:
+            parts.append(span)
+            after = after_stop(span, 0, len(span), after)
+        tail = (tail + gap + parts[-1])[-2:]
+        last = match.end()
+    parts.append(line[last:])
+    return "".join(parts)
+
+
 def sentences(text: str) -> list[str]:
-    """Keep explicit Word line breaks; normalize other whitespace after joining runs."""
+    """Keep explicit Word line breaks; normalize other whitespace after joining runs.
+
+    Superscript text marked with CITE_START and CITE_END is a citation where it follows a
+    terminator (see hold_citations); the marks never reach the lines returned.
+    """
     result = []
     for line in text.split("\n"):
-        line = normalize(line)
+        line = normalize(hold_citations(line))
         start = 0
         # A label holds no whitespace, so only the line's first boundary can end one.
         label = PARAGRAPH_NUMBER.match(line)
@@ -123,4 +219,4 @@ def sentences(text: str) -> list[str]:
             start = end
         if line[start:]:
             result.append(line[start:])
-    return result
+    return [plain_text(line) for line in result] if CITE_START in text else result

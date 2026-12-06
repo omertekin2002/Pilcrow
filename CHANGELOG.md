@@ -13,6 +13,25 @@ covers them all.
 
 ## Unreleased
 
+### Changed
+
+- A superscript citation right after a sentence's full stop, as AMA, Vancouver,
+  Nature and numeric Zotero or EndNote styles place it (`…a 12% effect.⁴ Later
+  trials…`), now stays with that sentence, which ends after it, like a footnote
+  reference. A paragraph cited this way gets one prose line per sentence, so a
+  one-word edit shows as one changed sentence in `git diff` and `pilcrow review`
+  instead of the whole paragraph. The citation stays plain text (`a 12%
+  effect.4`). Superscript letters, a superscript after whitespace or before the
+  full stop, and abbreviations such as `et al.⁴` are unchanged
+  ([#164](https://github.com/omertekin2002/Pilcrow/issues/164)).
+
+### Upgrading
+
+- Documents with a superscript citation right after a full stop (direct
+  formatting, a character or paragraph style, or a citation field's result): each
+  cited sentence now gets its own prose line, so their `.prose.md` goes stale once.
+  Metadata is unchanged.
+
 ## v0.1.16 — 2026-12-10
 
 No user-facing changes.
