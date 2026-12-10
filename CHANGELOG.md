@@ -13,6 +13,10 @@ covers them all.
 
 ## Unreleased
 
+## v0.1.16 — 2026-12-10
+
+No user-facing changes.
+
 ## v0.1.15 — 2026-12-05
 
 ### Added
