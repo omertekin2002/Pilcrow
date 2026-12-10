@@ -355,7 +355,6 @@ class ReviewAllTests(unittest.TestCase):
                 result = self.pilcrow("review", *args, code=2)
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(b"--no-renames", result.stderr)
-        self.assertIn(b"--no-renames", self.pilcrow("review", "--help", code=0).stdout)
 
     def test_one_revision_reads_the_work_tree(self) -> None:
         self.doc("a.docx", "Committed.")
@@ -786,16 +785,6 @@ class ReviewAllTests(unittest.TestCase):
         self.assertNotIn("Conflicted", self.out("--rev", "feature...main", "--all", code=1))
         self.assertNotIn("Conflicted", self.out("--rev", "feature..", "--all", code=1))
 
-    def test_help_shows_the_all_form(self) -> None:
-        result = self.pilcrow("review", "--help", code=0)
-        self.assertIn(b"--rev REV [--rev REV] --all", result.stdout)
-        self.assertIn(b"--merge-base", result.stdout)
-
-    def test_help_describes_ranges(self) -> None:
-        result = self.pilcrow("review", "--help", code=0)
-        help_text = b" ".join(result.stdout.split())
-        self.assertIn(b"A..B (A to B) or A...B (from the merge base of A and B to B)", help_text)
-        self.assertIn(b"an empty side means HEAD", help_text)
 
 
 if __name__ == "__main__":

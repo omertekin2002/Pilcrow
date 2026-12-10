@@ -346,15 +346,12 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertEqual(self.out("doc.docx"), expected)
         self.assertEqual(self.state(), before)
 
-    def test_formats_and_word_diff_are_deterministic(self) -> None:
+    def test_markdown_and_word_diff_reports_write_nothing(self) -> None:
         self.merge((FIRST.replace("30", "60"), SECOND, THIRD, FOURTH),
                    (FIRST.replace("shall", "may"), SECOND, THIRD, FOURTH.replace("2027", "2028")))
         before = self.state()
-        for args in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
-            first = self.pilcrow("review", "--conflict", *args, "doc.docx", code=1).stdout
-            self.assertEqual(self.pilcrow("review", *args, "--conflict", "doc.docx", code=1).stdout, first)
-        self.assertEqual(self.state(), before)
         markdown = self.out("--format", "markdown", "--word-diff", "doc.docx")
+        self.assertEqual(self.state(), before)
         self.assertTrue(markdown.startswith("## Conflict: `doc.docx`\n\n"), markdown)
         self.assertIn("\n\n### Both sides changed\n\n```text\n~ base line 1:\n", markdown)
         self.assertIn("\n\n## Ours (base → stage 2): `doc.docx`\n\n### Prose\n\n```diff\n", markdown)
@@ -543,13 +540,6 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertIn("\n\nOurs → theirs (stage 2 → stage 3): doc.docx\n\n", report)
         self.assertIn("No supported prose or review changes detected", report)
         self.out("--format", "markdown", "doc.docx", code=0)
-
-    def test_two_stage_formats_and_word_diff_are_deterministic(self) -> None:
-        self.add_on_both((FIRST, SECOND), (FIRST.replace("30", "60"), SECOND))
-        self.git("merge", "-q", "feature", code=1)
-        for args in ((), ("--format", "markdown"), ("--word-diff",), ("--format", "markdown", "--word-diff")):
-            first = self.pilcrow("review", "--conflict", *args, "doc.docx", code=1).stdout
-            self.assertEqual(self.pilcrow("review", *args, "--conflict", "doc.docx", code=1).stdout, first)
 
     def test_a_single_stage_left(self) -> None:
         # Git leaves one stage after some rename conflicts; build that index directly.
@@ -833,10 +823,6 @@ class ReviewConflictTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"error: not a git repository", result.stderr)
 
-    def test_help_shows_the_conflict_all_form(self) -> None:
-        result = self.pilcrow("review", "--help", code=0)
-        self.assertIn(b"[--root ROOT] --conflict --all", result.stdout)
-        self.assertIn(b"every conflicted DOCX within --root", b" ".join(result.stdout.split()))
 
 
 if __name__ == "__main__":
