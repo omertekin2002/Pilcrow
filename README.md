@@ -1207,8 +1207,9 @@ that alters what Pilcrow writes for existing documents also adds a line under
 `### Upgrading` naming the documents affected and what changed in their prose or
 metadata. The release workflow dates that section with the new version.
 
-Every pull request runs `.github/workflows/ci.yml`: the test suite on Linux, macOS
-and Windows with Python 3.10 and 3.14 (plus 3.11–3.13 on Linux), a lint job that
+Every pull request runs `.github/workflows/ci.yml`: the test suite on Linux with
+Python 3.10 and 3.14 and on Windows with Python 3.14, in parallel with
+`pytest -n auto` (`pytest-xdist`), a lint job that
 runs `ruff check .` and strict `mypy`, and a packaging check that builds the sdist
 and wheel, runs `twine check`, and runs the installed wheel. An `enforce` job
 builds a fixture document repository with `scripts/make_fixture_repo.py` and checks

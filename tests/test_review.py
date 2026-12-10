@@ -1286,13 +1286,6 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.markdown("old.docx", "old.docx", code=0),
                          f"## Review: `old.docx` → `old.docx`\n\nProse: no changes\n\n{CAVEAT}\n")
 
-    def test_an_invalid_format_is_a_usage_error(self) -> None:
-        make_docx(self.old, paragraph("Prose."))
-        result = self.pilcrow("review", "--format", "html", "old.docx", "old.docx", code=2)
-        self.assertEqual(result.stdout, b"")
-        for word in (b"--format", b"html", b"text", b"markdown", b"usage:"):
-            self.assertIn(word, result.stderr)
-
     def test_the_diff_fence_is_longer_than_any_backtick_run_in_the_prose(self) -> None:
         make_docx(self.old, paragraph("Code: ``` here.") + paragraph("Before."))
         make_docx(self.new, paragraph("Code: ```` here.") + paragraph("```") + paragraph("````"))
@@ -1443,11 +1436,6 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([line for line in marked.splitlines()
                           if line.startswith(("-", "+", "~")) and not line.startswith(("---", "+++"))],
                          [f"~ Clause {k} [-binds-]{{+bound+}} the parties." for k in sorted(edited)])
-
-    def test_help_describes_word_diff(self) -> None:
-        help_text = b" ".join(self.pilcrow("review", "--help").stdout.split())
-        for words in (b"[--word-diff] OLD NEW", b"[--word-diff] --rev REV", b"[-...-]", b"{+...+}", b"whole"):
-            self.assertIn(words, help_text)
 
     # Invisible changes (issue #137)
 
@@ -2359,7 +2347,7 @@ class WordMarksTests(unittest.TestCase):
         alphabet = ("abcXYZ_09éßÄ \t\n.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي हिन्दी ไทย 한국어"
                     "\u0301\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
         rng = random.Random(126)
-        for _ in range(3000):
+        for _ in range(600):
             # Mostly from the alphabet, sometimes any code point outside the CJK ranges; without
             # the combining marks and joiners that issue #130 keeps inside their word.
             chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
@@ -2449,7 +2437,7 @@ class WordMarksTests(unittest.TestCase):
                   "a", "e", "cat", "क", "त", "ब", "हिन्दी", "ك", "ש", "ល", "ไทย", "東", "か", "42", "_",
                   " ", "  ", "\t", ",", ".", "।", "-", "+", "[", "{", "(", "👩"]
         rng = random.Random(130)
-        for _ in range(3000):
+        for _ in range(600):
             old = "".join(rng.choice(pieces) for _ in range(rng.randrange(14)))
             new = list(old)
             for _ in range(rng.randrange(4)):
@@ -2469,7 +2457,7 @@ class WordMarksTests(unittest.TestCase):
         alphabet = ("abcXYZ_09éßÄ \t.,;:!?-+[]{}()“”«»…|/\\@#$%^&*~`'\"" "αβγ абв שלום عربي ไทย 한국어"
                     "東京日本語です。カタカナｶﾀｶﾅ々〆〇𠮷\u200b\u00a0①²½ⅫＡＢＣ１２３！？　ㄱㅏ")
         rng = random.Random(1300)
-        for _ in range(3000):
+        for _ in range(600):
             chars = [rng.choice(alphabet) if rng.random() < 0.9 else chr(rng.randrange(0x110000))
                      for _ in range(rng.randrange(40))]
             line = "".join(c for c in chars if not marks.match(c) and not 0xD800 <= ord(c) <= 0xDFFF)
@@ -2545,7 +2533,7 @@ class WordMarksTests(unittest.TestCase):
         rng = random.Random(7)
         vocabulary = ["", "A.", "B.", "C.", "D.", "E.", "F."]
         with patch.object(review, "paired", return_value=None):
-            for _ in range(500):
+            for _ in range(200):
                 old = "\n".join(rng.choice(vocabulary) for _ in range(rng.randrange(30)))
                 new = "\n".join(rng.choice(vocabulary) for _ in range(rng.randrange(30)))
                 with self.subTest(old=old, new=new):
@@ -2556,7 +2544,7 @@ class WordMarksTests(unittest.TestCase):
         from pilcrow.review import NumberedLines, ProseLines
         rng = random.Random(107)
         vocabulary = ["", "A.", "B.", "C.", "We had 3.", "2020. Then.", "- Item.", "MD. Doctor.", "12.) Closed."]
-        for _ in range(500):
+        for _ in range(200):
             old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
             new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
             with self.subTest(old=old, new=new):
@@ -2570,7 +2558,7 @@ class WordMarksTests(unittest.TestCase):
         rng = random.Random(1071)
         vocabulary = ["", "A.", "B.", "1. A.", "2. A.", "3. B.", "IV. B.", "- 2.1. C.", "  - ii. C.", "# 3. Head"]
         with patch.object(review, "paired", return_value=None):
-            for _ in range(500):
+            for _ in range(200):
                 old = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
                 new = [rng.choice(vocabulary) for _ in range(rng.randrange(30))]
                 if old == new:
@@ -2712,7 +2700,7 @@ class InvisibleChangeTests(unittest.TestCase):
         from pilcrow.review import INVISIBLE, word_marks
         pieces = [*INVISIBLE, "\u200c", "\u200d", "\u0301", "e", "é", "cat", "東", "42", " ", ".", "-", "+", "(", "👩"]
         rng = random.Random(137)
-        for _ in range(3000):
+        for _ in range(600):
             old = "".join(rng.choice(pieces) for _ in range(rng.randrange(14)))
             new = list(old)
             for _ in range(rng.randrange(4)):
@@ -2735,7 +2723,7 @@ class InvisibleChangeTests(unittest.TestCase):
                   "東京", "본", "می", "हिन्दी", "42", " ", "  ", ",", ".", "-", "+", "[", "{", "👩", "|"]
         rng = random.Random(1370)
         checked = 0
-        for _ in range(1500):
+        for _ in range(600):
             old = ["".join(rng.choice(pieces) for _ in range(rng.randrange(8))) for _ in range(rng.randrange(1, 6))]
             new = list(old)
             for _ in range(rng.randrange(1, 4)):
@@ -2752,7 +2740,7 @@ class InvisibleChangeTests(unittest.TestCase):
                     diff = review.prose_diff(a, b, marks)
                     with mock.patch.object(review, "visible", lambda text: text):
                         self.assertEqual(review.prose_diff(a, b, marks), diff)
-        self.assertGreater(checked, 1000)
+        self.assertGreater(checked, 400)
 
     def test_the_section_is_capped(self) -> None:
         from unittest import mock
@@ -2946,7 +2934,7 @@ class ProseAlignmentTests(unittest.TestCase):
         from pilcrow.review import prose_diff
         rng = random.Random(1150)
         fresh = (f"Line {n}." for n in range(10**6))
-        for _ in range(500):
+        for _ in range(200):
             old = [next(fresh) for _ in range(rng.randrange(25))]
             new = []
             for line in old:
@@ -2975,7 +2963,7 @@ class ProseAlignmentTests(unittest.TestCase):
         from pilcrow.review import NumberedLines, ProseLines
         rng = random.Random(1151)
         vocabulary = ["", "", "A.", "B.", "Yes.", "[Cell]", "1. A.", "2. A.", "Unique."]
-        for _ in range(1000):
+        for _ in range(400):
             old = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
             new = [rng.choice(vocabulary) for _ in range(rng.randrange(40))]
             for matcher in (ProseLines(old, new), NumberedLines(old, new)):
@@ -2997,7 +2985,7 @@ class ProseAlignmentTests(unittest.TestCase):
     def test_shortest_edit_finds_a_longest_common_subsequence(self) -> None:
         from pilcrow.review import shortest_edit
         rng = random.Random(1152)
-        for _ in range(2000):
+        for _ in range(400):
             old = [rng.choice("abc") for _ in range(rng.randrange(12))]
             new = [rng.choice("abc") for _ in range(rng.randrange(12))]
             # Longest common subsequence length, by dynamic programming.

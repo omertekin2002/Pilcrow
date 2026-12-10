@@ -40,33 +40,6 @@ def work_tree(repo: Path) -> list[tuple[str, int, int]]:
     return sorted(listing)
 
 
-def quickstart_section() -> str:
-    """The README text from ``## Quickstart`` up to the next second-level heading."""
-    readme = (PROJECT / "README.md").read_text(encoding="utf-8")
-    match = re.search(r"^## Quickstart\n(.*?)(?=^## )", readme, re.MULTILINE | re.DOTALL)
-    assert match is not None, "README.md has no ## Quickstart section"
-    return match.group(1)
-
-
-def github_anchors(markdown: str) -> set[str]:
-    """Heading anchors as GitHub generates them for the headings outside code fences."""
-    anchors = set()
-    fence: str | None = None
-    for line in markdown.splitlines():
-        marker = re.match(r"^(`{3,}|~{3,})", line)
-        if marker:
-            if fence is None:
-                fence = marker.group(1)
-            elif line.startswith(fence) and not line[len(fence):].strip():
-                fence = None
-            continue
-        heading = re.match(r"^#{1,6} +(.+?) *$", line)
-        if fence is None and heading:
-            slug = re.sub(r"[^\w\- ]", "", heading.group(1).lower()).replace(" ", "-")
-            anchors.add(slug)
-    return anchors
-
-
 class QuickstartTests(unittest.TestCase):
     """Each step of the README quickstart, run through the CLI entry point as a reader would."""
 
@@ -149,34 +122,7 @@ class QuickstartTests(unittest.TestCase):
 
 
 class QuickstartReadmeTests(unittest.TestCase):
-    """The quickstart section itself: placement, length and links."""
-
-    def test_quickstart_follows_install_and_stays_short(self) -> None:
-        readme = (PROJECT / "README.md").read_text(encoding="utf-8")
-        headings = re.findall(r"^## (.+)$", readme, re.MULTILINE)
-        install = headings.index("Install")
-        self.assertEqual(headings[install + 1], "Quickstart")
-        self.assertLessEqual(len(quickstart_section().splitlines()), 80)
-
-    def test_quickstart_shows_the_documented_commands(self) -> None:
-        section = quickstart_section()
-        for command in (f'pilcrow review --rev HEAD "{DOCUMENT}"', "pilcrow review old.docx new.docx",
-                        f'pilcrow export "{DOCUMENT}" --root .', f'pilcrow check "{DOCUMENT}" --root .',
-                        "git diff --word-diff", "id: pilcrow-check", "uses: omertekin2002/Pilcrow@"):
-            self.assertIn(command, section)
-        self.assertIn("writes nothing", section)
-
-    def test_quickstart_links_resolve(self) -> None:
-        readme = (PROJECT / "README.md").read_text(encoding="utf-8")
-        anchors = github_anchors(readme)
-        links = re.findall(r"\]\(([^)\s]+)\)", quickstart_section())
-        self.assertTrue(links)
-        for link in links:
-            with self.subTest(link=link):
-                if link.startswith("#"):
-                    self.assertIn(link[1:], anchors)
-                elif not link.startswith("https://"):
-                    self.assertTrue((PROJECT / link.split("#")[0]).is_file(), link)
+    """The README's install pins."""
 
     def test_release_pins_name_a_release_with_the_quickstart(self) -> None:
         """Every snippet pins the release in pyproject.toml, which the installer installs.

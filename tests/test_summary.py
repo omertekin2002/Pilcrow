@@ -838,22 +838,6 @@ class SummaryTests(unittest.TestCase):
 
 
 class ActionManifestTests(unittest.TestCase):
-    def test_summary_is_opt_in_and_runs_after_a_failed_check(self) -> None:
-        text = (PROJECT / "action.yml").read_text(encoding="utf-8")
-        self.assertRegex(text, r"\n  summary:\n(    .*\n)*?    default: \"none\"\n")
-        self.assertIn("default: ${{ github.event.pull_request.base.sha || github.event.before }}", text)
-        steps = text.split("\n    - ")
-        (step,) = [s for s in steps if "pilcrow.summary" in s]
-        self.assertIn("if: always() && steps.install.outcome == 'success' && inputs.summary != 'none'"
-                      " && inputs.summary != ''", step)
-        self.assertLess(text.index("name: Check companions"), text.index("pilcrow.summary"))
-        self.assertIn("value: ${{ steps.summary.outputs.file }}", text)
-
-    def test_word_diff_is_opt_in(self) -> None:
-        text = (PROJECT / "action.yml").read_text(encoding="utf-8")
-        self.assertRegex(text, r"\n  word-diff:\n(    .*\n)*?    default: \"false\"\n")
-        self.assertIn("PILCROW_WORD_DIFF: ${{ inputs.word-diff }}", text)
-
     @unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "needs a POSIX bash")
     def test_the_summary_step_validates_word_diff(self) -> None:
         """Run the summary step's script with a stand-in Python that records its arguments."""

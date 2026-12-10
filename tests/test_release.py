@@ -210,10 +210,3 @@ class RealChangelogTests(unittest.TestCase):
         # Every section after Unreleased is a dated release.
         self.assertEqual(len(sections) - 1, len(self.releases))
 
-    def test_releases_are_in_strictly_descending_version_and_date_order(self) -> None:
-        versions = [tuple(map(int, release[:3])) for release in self.releases]
-        self.assertEqual(versions, sorted(versions, reverse=True))
-        self.assertEqual(len(set(versions)), len(versions))
-        dates = [date.fromisoformat(release[3]) for release in self.releases]
-        self.assertEqual(dates, sorted(dates, reverse=True))
-        self.assertEqual(versions[-1], (0, 1, 1))

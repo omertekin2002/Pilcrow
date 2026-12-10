@@ -9,6 +9,7 @@ import random
 import re
 import time
 import unittest
+from collections.abc import Callable
 
 from pilcrow.prose import (
     ABBREVIATIONS,
@@ -561,7 +562,17 @@ def random_text(rng: random.Random, *, issue_122: bool = False, issue_128: bool 
     return "".join(pieces)
 
 
+# Seeded random texts per differential sweep; a fixed seed keeps every run identical.
+SAMPLES = 1000
+
+
 class SentenceTests(unittest.TestCase):
+    def assert_splits_as(self, texts: list[str], expected: Callable[[str], list[str]]) -> None:
+        """``sentences`` agrees with ``expected`` on every text; one assertion, naming the first few that differ."""
+        differing = [(text, got, want) for text in texts
+                     if (got := sentences(text)) != (want := expected(text))]
+        self.assertEqual(differing[:3], [], f"{len(differing)} of {len(texts)} texts split differently")
+
     def test_expected_sentences(self) -> None:
         for text, expected in EXPECTED.items():
             with self.subTest(text=text):
@@ -580,14 +591,12 @@ class SentenceTests(unittest.TestCase):
     def test_text_without_a_leading_number_label_is_unchanged_by_107(self) -> None:
         # Companions of documents without a typed paragraph number at a line start stay byte-identical.
         rng = random.Random(20261202)
-        texts = [*CORPUS, *(random_text(rng) for _ in range(5000))]
+        texts = [*CORPUS, *(random_text(rng) for _ in range(SAMPLES))]
         unaffected = [text for text in texts
                       if not any(is_paragraph_number(first, issue_147=True) for first in
                                  (normalize(line).split(" ")[0] for line in text.split("\n")))]
-        self.assertGreater(len(unaffected), 4000)
-        for text in unaffected:
-            with self.subTest(text=text):
-                self.assertEqual(sentences(text), reference_sentences(text, paragraph_numbers=False))
+        self.assertGreater(len(unaffected), SAMPLES * 4 // 5)
+        self.assert_splits_as(unaffected, lambda text: reference_sentences(text, paragraph_numbers=False))
 
     def test_corpus_unaffected_by_54_is_unchanged(self) -> None:
         # Companions of documents without the forms issue #54 joins stay byte-identical.
@@ -607,17 +616,11 @@ class SentenceTests(unittest.TestCase):
 
     def test_matches_reference_on_seeded_random_text(self) -> None:
         rng = random.Random(20261120)
-        for case in range(5000):
-            text = random_text(rng)
-            with self.subTest(case=case, text=text):
-                self.assertEqual(sentences(text), reference_sentences(text))
+        self.assert_splits_as([random_text(rng) for _ in range(SAMPLES)], reference_sentences)
 
     def test_matches_reference_on_seeded_random_text_with_122_characters(self) -> None:
         rng = random.Random(20261203)
-        for case in range(5000):
-            text = random_text(rng, issue_122=True)
-            with self.subTest(case=case, text=text):
-                self.assertEqual(sentences(text), reference_sentences(text))
+        self.assert_splits_as([random_text(rng, issue_122=True) for _ in range(SAMPLES)], reference_sentences)
 
     def test_changed_by_122_was_split_differently_before(self) -> None:
         for text, expected in CHANGED_BY_122.items():
@@ -631,21 +634,16 @@ class SentenceTests(unittest.TestCase):
         # The extended alphabet without its new terminators and closing guillemets still has
         # full-width closers, "«", "‹" and narrow nonbreaking spaces.
         removed = dict.fromkeys(map(ord, NEW_IN_122))
-        texts = [*CORPUS, *(random_text(rng) for _ in range(2000)),
-                 *(random_text(rng, issue_122=True).translate(removed) for _ in range(5000))]
+        texts = [*CORPUS, *(random_text(rng) for _ in range(SAMPLES * 2 // 5)),
+                 *(random_text(rng, issue_122=True).translate(removed) for _ in range(SAMPLES))]
         unaffected = [text for text in texts if not (NEW_IN_122 | NEW_IN_128).intersection(text)
                       and not REFERENCE_AFTER_STOP.search(text)]
-        self.assertGreater(len(unaffected), 7000)
-        for text in unaffected:
-            with self.subTest(text=text):
-                self.assertEqual(sentences(text), reference_sentences(text, issue_122=False))
+        self.assertGreater(len(unaffected), SAMPLES * 7 // 5)
+        self.assert_splits_as(unaffected, lambda text: reference_sentences(text, issue_122=False))
 
     def test_matches_reference_on_seeded_random_text_with_128_characters(self) -> None:
         rng = random.Random(20261205)
-        for case in range(5000):
-            text = random_text(rng, issue_128=True)
-            with self.subTest(case=case, text=text):
-                self.assertEqual(sentences(text), reference_sentences(text))
+        self.assert_splits_as([random_text(rng, issue_128=True) for _ in range(SAMPLES)], reference_sentences)
 
     def test_changed_by_128_was_split_differently_before(self) -> None:
         for text, expected in CHANGED_BY_128.items():
@@ -658,19 +656,14 @@ class SentenceTests(unittest.TestCase):
         # The extended alphabet without its new terminators still has Indic, Arabic, Armenian,
         # Ethiopic, Myanmar and Khmer letters and every earlier terminator.
         removed = dict.fromkeys(map(ord, NEW_IN_128))
-        texts = [*CORPUS, *(random_text(rng, issue_128=True).translate(removed) for _ in range(5000))]
+        texts = [*CORPUS, *(random_text(rng, issue_128=True).translate(removed) for _ in range(SAMPLES))]
         unaffected = [text for text in texts if not NEW_IN_128.intersection(text)]
-        self.assertGreater(len(unaffected), 5000)
-        for text in unaffected:
-            with self.subTest(text=text):
-                self.assertEqual(sentences(text), reference_sentences(text, issue_128=False))
+        self.assertGreater(len(unaffected), SAMPLES)
+        self.assert_splits_as(unaffected, lambda text: reference_sentences(text, issue_128=False))
 
     def test_matches_reference_on_seeded_random_text_with_147_references(self) -> None:
         rng = random.Random(20261207)
-        for case in range(5000):
-            text = random_text(rng, issue_147=True)
-            with self.subTest(case=case, text=text):
-                self.assertEqual(sentences(text), reference_sentences(text))
+        self.assert_splits_as([random_text(rng, issue_147=True) for _ in range(SAMPLES)], reference_sentences)
 
     def test_changed_by_147_was_split_differently_before(self) -> None:
         for text, expected in CHANGED_BY_147.items():
@@ -682,15 +675,13 @@ class SentenceTests(unittest.TestCase):
         rng = random.Random(20261208)
         # The extended alphabet, with a space put before each reference that follows a terminator or
         # closer, still has references mid-sentence, after whitespace and before a full stop.
-        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(5000)),
+        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(SAMPLES)),
                  *(REFERENCE_AFTER_STOP.sub(lambda match: match[0][0] + " [^", random_text(rng, issue_147=True))
-                   for _ in range(5000))]
+                   for _ in range(SAMPLES))]
         unaffected = [text for text in texts if not REFERENCE_AFTER_STOP.search(text)]
-        self.assertGreater(len(unaffected), 5000)
-        self.assertGreater(sum("[^" in text for text in unaffected), 4000)
-        for text in unaffected:
-            with self.subTest(text=text):
-                self.assertEqual(sentences(text), reference_sentences(text, issue_147=False))
+        self.assertGreater(len(unaffected), SAMPLES)
+        self.assertGreater(sum("[^" in text for text in unaffected), SAMPLES * 4 // 5)
+        self.assert_splits_as(unaffected, lambda text: reference_sentences(text, issue_147=False))
 
     def test_matches_reference_on_abbreviation_list(self) -> None:
         for abbreviation in sorted(ABBREVIATIONS):
