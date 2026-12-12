@@ -702,6 +702,10 @@ FOUR_SHAPES = {
     "horizontal line": (anchored("Rule:", VML_HR), "Rule:[Shape]\n"),
     "line": (leading(VML_LINE, " Line."), "[Shape] Line.\n"),
 }
+WPC = "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
+# Ink as Word writes it (a w14:contentPart pointing at an ink part), here with no part behind it.
+INK = ('<w14:contentPart xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" bwMode="auto" r:id="rId8">'
+       '<w14:nvContentPartPr><w14:cNvContentPartPr/></w14:nvContentPartPr></w14:contentPart>')
 TEXT_BOX_SHAPE = wps_shape(content=f'<wps:txbx><w:txbxContent>{paragraph("Boxed.")}</w:txbxContent></wps:txbx>')
 # Shapes and drawings that keep their placeholder and warnings: pinned at 3a04edd, before shape lines.
 NOT_SHAPES: dict[str, str] = {
@@ -731,6 +735,11 @@ NOT_SHAPES: dict[str, str] = {
     "shape and text in one run": (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
                                   f'<w:r><w:t>Caption</w:t>{shape()}</w:r></mc:Choice>'
                                   f'<mc:Fallback>{in_run(VML_HR)}</mc:Fallback></mc:AlternateContent></w:p>'),
+    "canvas": anchored("Canvas:", shape(f'<wpc:wpc xmlns:wpc="{WPC}"><wpc:bg/><wpc:whole/>{wps_shape()}</wpc:wpc>')
+                       .replace(f'uri="{WPS}"', f'uri="{WPC}"')),
+    "ink": anchored("Ink:", shape(INK).replace(f'uri="{WPS}"', 'uri="http://schemas.microsoft.com/office/word/2010/wordprocessingInk"')),
+    "ink beside a shape": anchored("Ink:", shape(wps_shape() + INK)),
+    "ink in a shape": anchored("Ink:", shape(wps_shape(content=INK))),
     "shape and picture in one copy": (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
                                       f'{in_run(shape())}{in_run(figure())}</mc:Choice>'
                                       f'<mc:Fallback>{in_run(VML_HR)}</mc:Fallback></mc:AlternateContent></w:p>'),
@@ -848,6 +857,19 @@ class ShapeLineTests(PictureCase):
         prose, meta = self.export(anchored("Shape:", empty))
         self.assertEqual(prose, "Shape:[Shape]\n")
         self.assert_shape_warnings(meta)
+
+    def test_a_shape_in_a_comment_keeps_its_warnings(self) -> None:
+        """Comment text is read as raw text, with no [Shape] line, so the shape markup still warns."""
+        comments = (f'<w:comments xmlns:w="{W}" xmlns:r="{R}"><w:comment w:id="1" w:author="Ada">'
+                    f'{anchored("Note", shape())}</w:comment></w:comments>')
+        body = (f'<w:p><w:commentRangeStart w:id="1"/>{run("Text.")}<w:commentRangeEnd w:id="1"/>'
+                '<w:r><w:commentReference w:id="1"/></w:r></w:p>')
+        prose, meta = self.export(body, extra={"word/comments.xml": comments}, media={},
+                                  relationships=f'<Relationship Id="comments" Type="{R}/comments" Target="comments.xml"/>')
+        self.assertNotIn("[Shape", prose)
+        self.assertNotIn(SHAPE_NOTE, meta["warnings"])
+        self.assertIn("Unsupported Word construct drawing; its semantics are not fully compared.", meta["warnings"])
+        self.assertIn("Unsupported XML construct wsp; content may be omitted or approximate.", meta["warnings"])
 
     def test_metadata_has_no_new_keys(self) -> None:
         _, meta = self.export(paragraph("Plain."))
@@ -1051,6 +1073,22 @@ PINNED_NOT_SHAPES: dict[str, dict[str, str]] = {
     "shape and text in one run": {
         ".prose.md": "286108c755c5c12dd547be415d48c8b38585771e8ebf1661a4bdd2b0bd84b84f",
         ".meta.json": "a4326f5967de8820ddc910eb32ffb01fc5b521f17325f5dfad6df1be66c6cdb4",
+    },
+    "canvas": {
+        ".prose.md": "5abdaf00920ad61e66d21594e61006f679cc3fc02f0caa99869e24e10aeadb2f",
+        ".meta.json": "285ee63485f3c3c1a02fa1d66ab6eb22f8c4afb2026f349cba7cd80ca036414f",
+    },
+    "ink": {
+        ".prose.md": "c09c14d84b281b34dfb776c85200d351a52d615e823b2f53afaa179f4be531b9",
+        ".meta.json": "e2b52356252bc0fc10f4ce1898e402054e909e6f3a84954c79bbc4af355cbc28",
+    },
+    "ink beside a shape": {
+        ".prose.md": "c09c14d84b281b34dfb776c85200d351a52d615e823b2f53afaa179f4be531b9",
+        ".meta.json": "f61baa952a62e626c75504c8da3bd895f1b591bf0949fad1668b3076b9de8951",
+    },
+    "ink in a shape": {
+        ".prose.md": "c09c14d84b281b34dfb776c85200d351a52d615e823b2f53afaa179f4be531b9",
+        ".meta.json": "f61baa952a62e626c75504c8da3bd895f1b591bf0949fad1668b3076b9de8951",
     },
     "shape and picture in one copy": {
         ".prose.md": "286108c755c5c12dd547be415d48c8b38585771e8ebf1661a4bdd2b0bd84b84f",

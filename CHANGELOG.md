@@ -75,8 +75,9 @@ covers them all.
   ([#174](https://github.com/omertekin2002/Pilcrow/issues/174)).
 - A shape that holds no text now shows in prose as `[Shape: <alt text>]`, or
   `[Shape]` without alt text, instead of `[Unsupported drawing]`,
-  `[Unsupported pict]` or `[Unsupported AlternateContent]` and one
-  `Unsupported XML construct …` warning for each element of its markup. This
+  `[Unsupported pict]` or `[Unsupported AlternateContent]` and the warnings its
+  markup gave (`Unsupported drawing`, `Unsupported Word construct drawing`, and an
+  `Unsupported XML construct …` warning for each kind of element in it). This
   covers the empty rectangle Word pastes for an image it could not fetch (its alt
   text is the image URL), arrows and connectors, plain rectangles, ovals and lines,
   and Word's horizontal line. One coverage warning says their kind, size, position
@@ -84,7 +85,8 @@ covers them all.
   LibreOffice save without edits, which turns it into a DrawingML rectangle and
   writes the shape's markup differently, no longer changes the prose or the
   warnings. Groups, canvases, WordArt, ink, ActiveX controls and shapes mixed with
-  a picture, chart or text box keep their placeholder
+  a picture, chart or text box keep their placeholder, and a shape in a comment,
+  whose text is read without it, keeps its warnings
   ([#176](https://github.com/omertekin2002/Pilcrow/issues/176)).
 
 ### Upgrading

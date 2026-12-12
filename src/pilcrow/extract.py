@@ -2659,7 +2659,11 @@ class Reader:
             visible = self.deleted_content(child) or visible
         return visible
 
-    def audit(self, tree: Element) -> None:
+    def audit(self, tree: Element, rendered: bool = True) -> None:
+        """Warn for markup in ``tree`` that prose and metadata do not represent. ``rendered`` is
+        False for a part whose prose is never rendered (comments, read as raw text), where shapes
+        without text show no [Shape] line and so keep their warnings."""
+        shape_wrappers = frozenset({w("drawing"), w("pict")}) if rendered else frozenset()
         # This small allowlist is intentionally conservative: unknown constructs warn.
         known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText delInstrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
@@ -2701,13 +2705,14 @@ class Reader:
                     return  # the copy whose images and objects are recorded holds only recognised graphics
                 if (drawings := branch_drawings(copy)) is not None and (
                         all(picture_only(drawing) for drawing in drawings)
-                        or all(textless_shape(drawing) for drawing in drawings)):
+                        or (rendered and all(textless_shape(drawing) for drawing in drawings))):
                     for child in copy:
                         if child.tag == w("r"):
                             for prop in child.findall("w:rPr", NS):
                                 visit(prop, math)
                     return  # a picture-only or shape-only copy (including such runs) shows its lines in prose
-            if self.recognised_drawing(node) or ((picture_pict(node) or textless_shape(node)) and not placeholder):
+            if self.recognised_drawing(node) or (
+                    (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))) and not placeholder):
                 return  # inline() notes the picture, chart, diagram or shape; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
                 # A rendered text box: audit its Word content, not the shape markup around it.
@@ -2959,7 +2964,7 @@ class Reader:
             supported.add(part)
             tree = note_trees[part] if part in note_trees else self.xml(part)
             if kind == "comments":
-                self.audit(tree)
+                self.audit(tree, rendered=False)
                 for comment in tree:
                     entry: dict[str, str | int | bool | None] = {
                         "kind": "comment", "author": attr(comment, "author"),
