@@ -179,6 +179,9 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
                      **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
+# The general format switches that only keep a field result's manual formatting when Word
+# updates it, never changing its text: left out of field fingerprints.
+MERGEFORMAT_SWITCHES = frozenset({"mergeformat", "mergeformatinet"})
 # HYPERLINK field switches that take an argument: \l anchor, \o tooltip, \t target frame, and
 # the general \* format switch (with \@ and \# for completeness).
 HYPERLINK_ARGUMENT_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*", "\\@", "\\#"})
@@ -236,6 +239,8 @@ NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuation
 NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
 # Stands in for the header and footer blocks at a section boundary until they are read.
 SECTION_PLACEHOLDER = re.compile("\x00s([0-9]+)\x00")
+# A placeholder with the block separator before it, if any.
+SECTION_BOUNDARY = re.compile("(\n\n)?\x00s([0-9]+)\x00")
 # Header and footer reference types in the order a section's blocks show them.
 HEADER_FOOTER_TYPES = ("default", "first", "even")
 # Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
@@ -341,6 +346,33 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
             return ""
         return None if locked or any(re.fullmatch(r"\\r[0-9]*", switch) for switch in switches) else "[SEQ]"
     return f"[{command}]" if command in VOLATILE_FIELDS else None
+
+
+def field_fingerprint(instruction: str) -> str:
+    """A normalized field instruction as its fingerprint counts it: without any unquoted
+    \\* MERGEFORMAT or \\* MERGEFORMATINET switch (any case, with or without a space after
+    \\*), which never changes the result's text. Other instructions are returned unchanged."""
+    words = list(FIELD_WORD.finditer(instruction))
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(words):
+        word = words[index][0]
+        if word.startswith("\\*") and word[2:].casefold() in MERGEFORMAT_SWITCHES:
+            spans.append((words[index].start(), words[index].end()))
+        elif (word == "\\*" and index + 1 < len(words)
+              and words[index + 1][0].casefold() in MERGEFORMAT_SWITCHES):
+            index += 1
+            spans.append((words[index - 1].start(), words[index].end()))
+        index += 1
+    if not spans:
+        return instruction
+    kept: list[str] = []
+    start = 0
+    for begin, end in spans:
+        kept.append(instruction[start:begin])
+        start = end
+    kept.append(instruction[start:])
+    return normalize(" ".join(kept))
 
 
 def field_argument(word: str) -> str:
@@ -1982,7 +2014,8 @@ class Reader:
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
         entry: dict[str, Any] = {"command": field_command(value),
-                                 "sha256": hashlib.sha256(value.encode()).hexdigest(), "part": self.part}
+                                 "sha256": hashlib.sha256(field_fingerprint(value).encode()).hexdigest(),
+                                 "part": self.part}
         if form is not None:
             # Only for checkbox and dropdown form fields, so other fields keep their metadata.
             entry["form"] = form
@@ -2554,6 +2587,13 @@ class Reader:
         return bool(frames) and all(len(frame) and all(item.tag in RECOGNISED_GRAPHICS for item in frame)
                                     for frame in frames)
 
+    def recorded(self) -> tuple[int, ...]:
+        """How much metadata has been recorded so far, to tell whether reading a part added any."""
+        return (len(self.warnings), len(self.review), len(self.links), len(self.fields), len(self.lists),
+                len(self.list_runs), len(self.images), len(self.media), len(self.objects), len(self.formatting),
+                len(self.comment_ranges), len(self.comment_refs), len(self.note_refs), len(self.unshown_notes),
+                len(self.chart_hashes), self.block_items, sum(self.features.values()))
+
     def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
         """Render a story part; metadata records ``label`` as its location when given."""
         self.part, self.rels = label or part, self.relationships(part)
@@ -2572,14 +2612,17 @@ class Reader:
             while len(self.field_stack) > base:
                 self.close_field()
 
-    def header_footer_plan(self, body: Element, main_rels: Relationships) -> list[list[tuple[str, str]]]:
-        """The header and footer blocks at each section boundary, as (label, part) in order.
+    def header_footer_plan(self, body: Element,
+                           main_rels: Relationships) -> list[list[tuple[str, str, str | None]]]:
+        """The header and footer blocks at each section boundary, as (label, part, inherited)
+        in order.
 
         Boundary 0 is the start of the body, boundary k the end of section k - 1 and the start
         of section k, and the last boundary the end of the body. Only what Word shows counts: a
         first-page reference needs w:titlePg, an even-page one w:evenAndOddHeaders; a section
         without a reference of a type inherits the previous section's; and a part shows once,
-        where it first shows.
+        where it first shows. ``inherited`` is the part the section would show without its own
+        reference of that type (the previous section's), or None when there is none.
         """
         targets = {rid: target for rid, (kind, target, external) in main_rels.items()
                    if kind in {"header", "footer"} and not external}
@@ -2591,10 +2634,11 @@ class Reader:
         sections.append(body.find("w:sectPr", NS))
         for paragraph, _ in breaks:
             self.section_ends[paragraph] = ""
-        plan: list[list[tuple[str, str]]] = [[] for _ in range(len(sections) + 1)]
+        plan: list[list[tuple[str, str, str | None]]] = [[] for _ in range(len(sections) + 1)]
         current: dict[tuple[str, str], str | None] = {}
         shown: set[str] = set()
         for index, sect in enumerate(sections):
+            previous = dict(current)
             if sect is not None:
                 for kind in ("header", "footer"):
                     for ref in sect.findall(f"w:{kind}Reference", NS):
@@ -2608,7 +2652,8 @@ class Reader:
                     part = current.get((kind, ref_type))
                     if active[ref_type] and part is not None and part not in shown:
                         shown.add(part)
-                        plan[boundary].append((header_footer_label(kind, ref_type), part))
+                        plan[boundary].append((header_footer_label(kind, ref_type), part,
+                                               previous.get((kind, ref_type))))
         for boundary, (paragraph, _) in enumerate(breaks, start=1):
             if plan[boundary]:
                 self.section_ends[paragraph] = f"\x00s{boundary}\x00"
@@ -2771,12 +2816,21 @@ class Reader:
                         note_texts[note] = singular, self.render_part(part, note)
                     finally:
                         self.in_note = False
-        # Header and footer blocks, read in prose order once the body and notes are read.
+        # Header and footer blocks, read in prose order once the body and notes are read. An
+        # empty part (no prose, nothing recorded) shows no block where the part it replaces is
+        # missing or empty too, since the pages look the same with no reference at all; one that
+        # blanks out an inherited part with content keeps its (empty) block. A replaced part
+        # that was never read (not shown before) counts as having content.
         sections: list[str] = []
+        empty: dict[str, bool] = {}
         for boundary in plan:
             rendered: list[str] = []
-            for label, part in boundary:
+            for label, part, inherited in boundary:
+                before = self.recorded()
                 text = self.render_part(part, self.xml(part), label)
+                empty[part] = not text and self.recorded() == before
+                if empty[part] and (inherited is None or empty.get(inherited, False)):
+                    continue
                 marker = label[0].upper() + label[1:]
                 rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
             sections.append("\n\n".join(rendered))
@@ -2803,7 +2857,7 @@ class Reader:
         supported.update(self.chart_hashes)
         # Parts only a header or footer Word does not show relates to (its images, charts, …)
         # are left out with it, so they neither warn nor name their parts.
-        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part, _ in boundary}
         if unshown:
             kept = self.reachable(["word/document.xml"], unshown)
             supported.update(self.reachable(unshown, set()) - kept)
@@ -2842,7 +2896,13 @@ class Reader:
         if self.formatting:
             # Likewise only when present, so documents using none of these properties keep theirs.
             metadata["formatting"] = self.formatting
-        text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
+        joined = "\n\n".join(p for p in prose if p)
+        # A boundary whose blocks are all left out goes with the separator before it (after it,
+        # at the start), as if it had never had a placeholder.
+        text = SECTION_BOUNDARY.sub(
+            lambda match: (match[1] or "") + sections[int(match[2])] if sections[int(match[2])] else "", joined)
+        if (first := SECTION_PLACEHOLDER.match(joined)) and not sections[int(first[1])]:
+            text = text.removeprefix("\n\n")
         text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
         return Extraction(text.rstrip() + "\n", metadata)
 

@@ -5140,6 +5140,34 @@ class VolatileFieldTests(unittest.TestCase):
         # Metadata keeps the command as written.
         self.assertEqual([field["command"] for field in meta["fields"]], ["page", "Page", "date"])
 
+    def test_mergeformat_does_not_change_a_fields_fingerprint(self) -> None:
+        # #172: LibreOffice drops Word's default \* MERGEFORMAT switch, which only keeps the
+        # result's manual formatting on update; the fingerprint ignores it, nothing else does.
+        def fields(*instructions: str) -> list[dict[str, Any]]:
+            body = "".join("<w:p>" + complex_field(code(f" {instruction} "), run("1")) + "</w:p>"
+                           for instruction in instructions)
+            return self.extract(body)[1]["fields"]
+
+        same = ("PAGE", r"PAGE \* MERGEFORMAT", r"PAGE \*MERGEFORMAT", r"PAGE \* mergeformat",
+                r"PAGE \* MERGEFORMATINET", r"PAGE  \*   MERGEFORMAT  ", r"\* MERGEFORMAT PAGE")
+        recorded = fields(*same)
+        self.assertEqual({entry["sha256"] for entry in recorded}, {field_entry("PAGE")["sha256"]})
+        # The recorded command is still the instruction's first word.
+        self.assertEqual([entry["command"] for entry in recorded], ["PAGE"] * 6 + ["\\*"])
+        # Other format switches can change the shown result, so they still count.
+        for instruction in (r"PAGE \* roman", r"PAGE \* CHARFORMAT", r"PAGE \* Upper", r"PAGE \# 0"):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(fields(instruction), [field_entry(instruction)])
+        # Only the switch goes: a later switch keeps its place, and a quoted argument holding
+        # the switch's text keeps it.
+        self.assertEqual(fields(r'DATE \* MERGEFORMAT \@ "d MMMM"')[0]["sha256"],
+                         field_entry(r'DATE \@ "d MMMM"')["sha256"])
+        quoted = r'HYPERLINK "https://example.invalid/a\* MERGEFORMAT"'
+        self.assertEqual(fields(quoted), [field_entry(quoted)])
+        self.assertNotEqual(field_entry(quoted)["sha256"], field_entry('HYPERLINK "https://example.invalid/a"')["sha256"])
+        # A \* switch whose argument is something else is not the MERGEFORMAT switch.
+        self.assertEqual(fields(r"PAGE \* MERGEFORMATX"), [field_entry(r"PAGE \* MERGEFORMATX")])
+
     def test_non_volatile_results_still_render(self) -> None:
         body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
                 "<w:p>" + run("Note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("3")) + "</w:p>"
@@ -6546,6 +6574,95 @@ class HeaderFooterTests(unittest.TestCase):
         self.assertEqual(prose, "Section one.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
                                 "[Header]\n\nHead two\n\n[/Header]\n\nSection two.\n")
         self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def page_field(self, instruction: str) -> str:
+        """A footer-style paragraph: "Page " and a complex PAGE field with ``instruction``."""
+        return f'<w:p>{run("Page ")}{complex_field(code(instruction), run("1"))}</w:p>'
+
+    def test_a_libreoffice_empty_first_page_header_and_dropped_mergeformat_change_nothing(self) -> None:
+        # The #172 reproduction. Word: Different First Page with no first-page reference, so the
+        # first page shows no header, and a default header holding PAGE \* MERGEFORMAT.
+        # LibreOffice: an explicit empty first-page header part, and the field without the switch.
+        from pilcrow.review import review
+
+        body = paragraph("Body text.")
+        word = self.extraction(
+            body + sect_pr(("header", "default", "header1"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(r" PAGE   \* MERGEFORMAT "))}, name="word.docx")
+        libreoffice = self.extraction(
+            body + sect_pr(("header", "default", "header1"), ("header", "first", "header2"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(" PAGE ")),
+             "word/header2.xml": hf_part("hdr", '<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr></w:p>')},
+            name="lo.docx")
+        self.assertEqual(word.prose, "[Header]\n\nPage [PAGE]\n\n[/Header]\n\nBody text.\n")
+        self.assertEqual(libreoffice.outputs(), word.outputs())
+        report, changed = review(word, libreoffice)
+        self.assertFalse(changed, report)
+        self.assertTrue(report.startswith("Prose: no changes\n"), report)
+
+    def test_an_empty_part_shows_no_block_where_no_reference_would_show_nothing(self) -> None:
+        # #172: an empty header or footer part (no prose, nothing recorded) in the first section,
+        # where a missing reference would also show nothing, reads like that missing reference.
+        empty = {"word/header9.xml": hf_part("hdr", "<w:p/>", paragraph(" ")),
+                 "word/footer9.xml": hf_part("ftr", "<w:p><w:r><w:tab/></w:r></w:p>")}
+        settings_part = {"word/settings.xml": settings("")}
+        for kind, ref_type, rid in (("header", "default", "header9"), ("footer", "default", "footer9"),
+                                    ("header", "first", "header9"), ("footer", "first", "footer9"),
+                                    ("header", "even", "header9"), ("footer", "even", "footer9")):
+            with self.subTest(kind=kind, ref_type=ref_type):
+                with_part = self.extraction(paragraph("Body.") + sect_pr((kind, ref_type, rid), title=True),
+                                            empty, extra=settings_part, relationships=SETTINGS_REL, name="with.docx")
+                without = self.extraction(paragraph("Body.") + sect_pr(title=True), empty,
+                                          extra=settings_part, relationships=SETTINGS_REL, name="without.docx")
+                self.assertEqual(with_part.prose, "Body.\n")
+                self.assertEqual(with_part.outputs(), without.outputs())
+        # In a later section too, when the part it replaces is missing or itself empty: section 2's
+        # empty header replaces none, section 3's replaces section 2's empty one.
+        parts = {**empty, "word/header8.xml": hf_part("hdr", "<w:p/>"),
+                 "word/footer1.xml": hf_part("ftr", paragraph("Foot"))}
+        body = (section_end("One.", ("footer", "default", "footer1")) + section_end("Two.", ("header", "default", "header9"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header8")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "One.\n\n[Footer]\n\nFoot\n\n[/Footer]\n\nTwo.\n\nThree.\n")
+        # Section breaks whose blocks are all left out leave no gap, at the start or in the middle.
+        body = (section_end("One.", ("header", "default", "header9")) + section_end("", ("header", "default", "header8"))
+                + paragraph("Three.") + sect_pr())
+        self.assertEqual(self.extract(body, parts)[0], "One.\n\nThree.\n")
+        body = "<w:p><w:pPr>" + sect_pr(("header", "default", "header9")) + "</w:pPr></w:p>" + paragraph("Two.") + sect_pr()
+        self.assertEqual(self.extract(body, parts)[0], "Two.\n")
+
+    def test_an_empty_part_that_blanks_out_an_inherited_header_keeps_its_block(self) -> None:
+        # #172: the header text on those pages changes, so prose still shows it.
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Running head")),
+                 "word/header2.xml": hf_part("hdr", "<w:p/>"),
+                 "word/header3.xml": hf_part("hdr", "<w:p/>")}
+        body = (section_end("One.", ("header", "default", "header1")) + section_end("Two.", ("header", "default", "header2"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header3")))
+        prose, _ = self.extract(body, parts)
+        # Section 3's empty header replaces section 2's empty one, so it shows no block.
+        self.assertEqual(prose, "[Header]\n\nRunning head\n\n[/Header]\n\nOne.\n\n"
+                                "[Header]\n\n(empty)\n\n[/Header]\n\nTwo.\n\nThree.\n")
+        # An inherited first-page header Word never showed before (no Different First Page in
+        # section 1) is not read, so an empty part replacing it keeps its block.
+        body = (section_end("One.", ("header", "first", "header1")) + paragraph("Two.")
+                + sect_pr(("header", "first", "header2"), title=True))
+        self.assertEqual(self.extract(body, parts)[0],
+                         "One.\n\n[First-page header]\n\n(empty)\n\n[/First-page header]\n\nTwo.\n")
+
+    def test_a_part_with_only_an_image_a_field_or_a_text_box_is_not_empty(self) -> None:
+        image_rels = {"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                      f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>'}
+        for name, content, extra, shown in (
+                ("image", f"<w:p><w:r>{picture('logo')}</w:r></w:p>", image_rels, "[Image"),
+                ("field", f'<w:p>{complex_field(code(" PAGE "), run("1"))}</w:p>', {}, "[PAGE]"),
+                # A field with no saved result still records its fingerprint, so its block stays.
+                ("empty field", f'<w:p>{complex_field(code(" REF _Ref1 "), "")}</w:p>', {}, "(empty)"),
+                ("text box", f"<w:p><w:r>{vml_text_box(paragraph('Boxed.'))}</w:r></w:p>", {}, "[Text box]")):
+            with self.subTest(name=name):
+                prose, _ = self.extract(paragraph("Body.") + sect_pr(("header", "default", "header1")),
+                                        {"word/header1.xml": hf_part("hdr", content)}, extra=extra)
+                self.assertTrue(prose.startswith("[Header]\n\n"), prose)
+                self.assertIn(shown, prose)
 
     def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
         # The NoteTests pin's document without its header, with section breaks: unchanged by #98.
