@@ -537,7 +537,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, images in groups, shapes or OLE object previews, WordArt text, dropdown
+comments, list formats, images in groups, shapes or OLE object previews, WordArt text, form control state, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -1027,7 +1027,12 @@ shapes with an image fill, and OLE object previews, keep their placeholder. A sh
 that holds no text, such as an arrow, a line, Word's horizontal line or the empty
 rectangle Word pastes for an image it could not fetch, shows where it sits as
 `[Shape: <alt text>]`, or just `[Shape]`; its kind, size, position, and formatting
-are not compared. Every image is also recorded in
+are not compared. An ActiveX form control, as Word keeps each field of a web form
+pasted into a document, shows where it sits as `[Form control]`; its kind, value,
+size and preview picture are not shown or compared, but its state (class ID,
+properties and the binary part Word stores its value in) is fingerprinted in
+metadata, so ticking a pasted checkbox or changing a pasted text field's value makes
+companions stale. Every image is also recorded in
 metadata by content hash, with its alt text, so swapping, adding, removing, or
 reordering one, or editing its alt text, makes companions stale. Embedded objects
 are not rendered. Legacy VML WordArt is not rendered either; its text is recorded

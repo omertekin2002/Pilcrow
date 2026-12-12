@@ -88,6 +88,20 @@ covers them all.
   a picture, chart or text box keep their placeholder, and a shape in a comment,
   whose text is read without it, keeps its warnings
   ([#176](https://github.com/omertekin2002/Pilcrow/issues/176)).
+- An ActiveX form control, as Word keeps each field of a web form pasted into a
+  document, now shows in prose as `[Form control]` instead of
+  `[Unsupported object]`, and its state is fingerprinted in `.meta.json`
+  `objects` as a `form control` entry with its class ID. Before, changing a
+  pasted checkbox or text field's value left `pilcrow check` fresh and
+  `pilcrow review` silent, because nothing compared the part Word keeps the
+  value in; now it makes `check` stale and `review` reports
+  `~ form control 3 (word/document.xml) changed`. The control's kind, value,
+  size and preview picture are not shown or compared, and renumbered parts with
+  identical bytes change nothing. One coverage warning replaces the
+  `Unsupported object` warning, the warnings for the control's own markup and
+  the two `Unrendered package part` warnings per control (its `activeX` part and
+  binary part), and its preview picture no longer warns as an unrendered part
+  ([#178](https://github.com/omertekin2002/Pilcrow/issues/178)).
 
 ### Upgrading
 
@@ -120,6 +134,12 @@ covers them all.
 - Documents with a shape that holds no text: its placeholder becomes a `[Shape]`
   line, and the `.meta.json` `warnings` list loses its `Unsupported …` entries and
   gains the shape coverage warning, so their companions go stale once. Other
+  documents produce byte-identical companions.
+- Documents with ActiveX form controls, such as web forms pasted into Word: each
+  control's placeholder becomes a `[Form control]` line, `.meta.json` gains a
+  `form control` entry per control in `objects`, and the `warnings` list loses
+  the controls' `Unsupported …` and `Unrendered package part` entries and gains
+  the form control coverage warning, so their companions go stale once. Other
   documents produce byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
