@@ -45,6 +45,21 @@ covers them all.
   compared is unchanged
   ([#170](https://github.com/omertekin2002/Pilcrow/issues/170)).
 
+### Fixed
+
+- Re-saving a Word document in LibreOffice without edits no longer changes its
+  companions through two common rewrites. An empty header or footer part (one that
+  shows no text and holds no image, field, text box or other content) no longer
+  shows an `(empty)` block where no reference would show anything either: in the
+  first section, or where the part it replaces is missing or empty too. So the
+  empty first-page header LibreOffice writes for Different First Page reads like
+  Word's missing one. An empty part that blanks out an inherited header or footer
+  with text still shows `(empty)`. And a field's fingerprint now ignores the
+  `\* MERGEFORMAT` (or `\* MERGEFORMATINET`) switch, which Word adds to fields
+  inserted through Insert ▸ Field and LibreOffice drops; it only keeps the result's
+  manual formatting when the field updates. Other format switches still count
+  ([#172](https://github.com/omertekin2002/Pilcrow/issues/172)).
+
 ### Upgrading
 
 - Documents with a superscript citation right after a full stop (direct
@@ -61,6 +76,12 @@ covers them all.
   `.meta.json` `warnings` list loses those `Unrendered package part` entries, so
   their companions go stale once. Prose is unchanged. Other documents produce
   byte-identical companions.
+- Documents with a field whose instruction has a `\* MERGEFORMAT` or
+  `\* MERGEFORMATINET` switch, which covers many Word documents with fields
+  (page numbers, cross-references, dates): that field's `sha256` in `.meta.json`
+  changes, so their companions go stale once. Prose is unchanged.
+- Documents with an empty header or footer block that no longer shows (see
+  Fixed): their `.prose.md` loses that `(empty)` block and goes stale once.
 
 ## v0.1.16 — 2026-12-10
 
