@@ -64,7 +64,13 @@ Hidden text is included and triggers a visibility warning; formatting is not use
 to decide what Word would display. Unknown Word/XML constructs trigger conservative warnings; a comment's `w:annotationRef` mark is known and does not, nor do ruby (`w:ruby`, `w:rt`, `w:rubyBase`, `w:rubyPr`), positional tabs (`w:ptab`), bidirectional runs (`w:dir`, `w:bdo`), a table row's property exceptions (`w:tblPrEx`), which hold properties only, like `w:trPr`, a tracked deletion's field code (`w:delInstrText`), which is not part of the accepted view and is not recorded in field metadata, or a tracked row insertion or deletion (`w:ins`, `w:del` in `w:trPr`); tracked row formatting (`w:trPrChange`) and tracked cell insertions, deletions and merges (`w:cellIns`, `w:cellDel`, `w:cellMerge`) still warn. Extra package parts
 are listed as unrendered; their bytes are not hashed. Media parts hashed as images
 (see below) are not listed; media nothing references still is. Some save-only parts
-(`docProps`, settings, font tables, theme) are deliberately ignored. Numbering
+that hold no document content are deliberately ignored: `docProps`, settings, web
+settings, font tables, themes, Word 2010's copy of the styles (`stylesWithEffects.xml`),
+comment authors' co-authoring identities (`people.xml`), and a glossary's own support
+parts (its settings, fonts, styles and theme); the glossary document itself is still
+listed. An empty Word bibliography store (a `customXml` item whose `b:Sources` holds no
+`b:Source`) and its item properties are not listed; a filled or unreadable one, and
+any other `customXml` item, still is. Numbering
 definitions are read only for the list levels that list items (not headings) use, so edits to
 unused definitions and renumbered list IDs do not change companions. Counter
 values (which number an item shows, every numbered item reads `1.`) and list layout

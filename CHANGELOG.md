@@ -34,6 +34,16 @@ covers them all.
   document defaults); English text is unchanged, so `The score was 17. Then we
   left.` is still two lines. Four-digit numbers such as years still end a sentence
   ([#167](https://github.com/omertekin2002/Pilcrow/issues/167)).
+- Coverage warnings no longer list package parts that hold no document content,
+  which Word writes into nearly every document: Word 2010's copy of the styles
+  (`word/stylesWithEffects.xml`), comment authors' co-authoring identities
+  (`word/people.xml`), a glossary's own settings, fonts, styles and theme, and an
+  empty bibliography store (a `customXml` item whose `b:Sources` holds no
+  `b:Source`) with its item properties. The warnings that matter, such as a
+  glossary document, a filled bibliography, other `customXml` data, macros or
+  ActiveX controls, are no longer buried; they still warn as before. What is
+  compared is unchanged
+  ([#170](https://github.com/omertekin2002/Pilcrow/issues/170)).
 
 ### Upgrading
 
@@ -45,7 +55,12 @@ covers them all.
   `nb`, `nn`, `no`, `fi`, `is`, `fo`, `cs`, `sk`, `pl`, `hu`, `hr`, `sr`, `bs`, `sl`,
   `et`, `lv`) and which hold an ordinal such as `17.` or `II.` before a capitalised
   word: those sentences rejoin into one prose line, so their `.prose.md` goes stale
-  once. Metadata is unchanged. Other documents produce byte-identical companions.
+  once. Metadata is unchanged.
+- Word-saved documents with `stylesWithEffects.xml`, an empty bibliography store,
+  `people.xml` or a glossary, which covers most documents Word saves: their
+  `.meta.json` `warnings` list loses those `Unrendered package part` entries, so
+  their companions go stale once. Prose is unchanged. Other documents produce
+  byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
 
