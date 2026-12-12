@@ -21,7 +21,15 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from defusedxml import ElementTree as ET
 
-from .prose import normalize, sentences
+from .prose import (
+    CITE_END,
+    CITE_START,
+    ORDINAL_STOP,
+    normalize,
+    ordinal_language,
+    plain_text,
+    sentences,
+)
 
 if TYPE_CHECKING:
     # Only the node type; all parsing goes through defusedxml.
@@ -36,6 +44,18 @@ M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
 W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
 NS = {"w": W}
+# Word's bibliography store, a customXml item Word writes into every document; empty unless the
+# document cites sources (b:Source entries).
+BIBLIOGRAPHY = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+# Package parts that hold no document content, so they are neither rendered nor warned about:
+# settings, fonts and themes, Word 2010's compatibility copy of the styles, and the co-authoring
+# identities of comment authors (whose names each comment already records).
+QUIET_PARTS = frozenset({"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml",
+                         "word/stylesWithEffects.xml", "word/people.xml"})
+QUIET_RELATIONSHIPS = frozenset({"stylesWithEffects", "people"})
+# A glossary (building blocks) document's own support parts; the glossary document itself holds
+# content and still warns.
+GLOSSARY_SUPPORT = frozenset({"settings", "webSettings", "fontTable", "styles", "stylesWithEffects", "theme"})
 # Image references: DrawingML blips (r:embed internal, r:link external), the SVG copy
 # Word stores in a blip's extension list, and legacy VML image data.
 BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
@@ -159,6 +179,9 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
                      **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
+# The general format switches that only keep a field result's manual formatting when Word
+# updates it, never changing its text: left out of field fingerprints.
+MERGEFORMAT_SWITCHES = frozenset({"mergeformat", "mergeformatinet"})
 # HYPERLINK field switches that take an argument: \l anchor, \o tooltip, \t target frame, and
 # the general \* format switch (with \@ and \# for completeness).
 HYPERLINK_ARGUMENT_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*", "\\@", "\\#"})
@@ -216,6 +239,8 @@ NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuation
 NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
 # Stands in for the header and footer blocks at a section boundary until they are read.
 SECTION_PLACEHOLDER = re.compile("\x00s([0-9]+)\x00")
+# A placeholder with the block separator before it, if any.
+SECTION_BOUNDARY = re.compile("(\n\n)?\x00s([0-9]+)\x00")
 # Header and footer reference types in the order a section's blocks show them.
 HEADER_FOOTER_TYPES = ("default", "first", "even")
 # Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
@@ -323,6 +348,33 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
     return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
+def field_fingerprint(instruction: str) -> str:
+    """A normalized field instruction as its fingerprint counts it: without any unquoted
+    \\* MERGEFORMAT or \\* MERGEFORMATINET switch (any case, with or without a space after
+    \\*), which never changes the result's text. Other instructions are returned unchanged."""
+    words = list(FIELD_WORD.finditer(instruction))
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(words):
+        word = words[index][0]
+        if word.startswith("\\*") and word[2:].casefold() in MERGEFORMAT_SWITCHES:
+            spans.append((words[index].start(), words[index].end()))
+        elif (word == "\\*" and index + 1 < len(words)
+              and words[index + 1][0].casefold() in MERGEFORMAT_SWITCHES):
+            index += 1
+            spans.append((words[index - 1].start(), words[index].end()))
+        index += 1
+    if not spans:
+        return instruction
+    kept: list[str] = []
+    start = 0
+    for begin, end in spans:
+        kept.append(instruction[start:begin])
+        start = end
+    kept.append(instruction[start:])
+    return normalize(" ".join(kept))
+
+
 def field_argument(word: str) -> str:
     """A field instruction word as an argument: a quoted one without its quotes, with \\" and
     \\\\ unescaped; an unquoted one as written."""
@@ -365,12 +417,12 @@ def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
 def with_guide(base: str, guide: str) -> str:
     """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
     (empty, or only spaces or breaks) shows nothing."""
-    return f"{base}({guide})" if guide.strip() else base
+    return f"{base}({guide})" if plain_text(guide).strip() else base
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text and picture lines."""
-    return text.replace(MATH_START, "").replace(MATH_END, "")
+    """``text`` without the marks around equation text, picture lines and superscript text."""
+    return plain_text(text.replace(MATH_START, "").replace(MATH_END, ""))
 
 
 def math_sentences(text: str) -> list[str]:
@@ -858,7 +910,9 @@ def picture_line(entry: dict[str, Any]) -> str:
 
 
 def run_properties(properties: Element | None) -> dict[str, Any]:
-    """The strike and double strike (bool) and w:vertAlign value (str) a w:rPr sets directly."""
+    """The strike and double strike (bool), w:vertAlign value (str) and w:lang/@w:val (str,
+    "lang") a w:rPr sets directly. A w:lang without w:val (only w:eastAsia or w:bidi) sets no
+    language."""
     found: dict[str, Any] = {}
     if properties is None:
         return found
@@ -869,6 +923,9 @@ def run_properties(properties: Element | None) -> dict[str, Any]:
     vertical = properties.find("w:vertAlign", NS)
     if vertical is not None:
         found["vertAlign"] = attr(vertical, "val").strip()
+    language = properties.find("w:lang", NS)
+    if language is not None and (value := attr(language, "val").strip()):
+        found["lang"] = value
     return found
 
 
@@ -1016,6 +1073,8 @@ class Reader:
         # The kinds of the run being read, and the paragraph style its paragraph applies.
         self.run_kinds: tuple[str | None, str | None] = (None, None)
         self.paragraph_style = ""
+        # Whether the run being read is in an ordinal-dot language (prose.ORDINAL_LANGUAGES).
+        self.run_ordinal = False
         # Inside text whose run formatting is not recorded: note references and equations.
         self.unformatted = 0
         # Inside a w:fldSimple, whose result, like a complex field's, is not recorded either.
@@ -1023,6 +1082,7 @@ class Reader:
         # Run properties from styles.xml: w:docDefaults, the default paragraph and character
         # styles, and each style's resolved strike, double strike and w:vertAlign, by style ID.
         self.run_defaults: Element | None = None
+        self.default_run_properties: dict[str, Any] | None = None
         self.default_styles: dict[str, str] = {}
         self.style_runs: dict[str, dict[str, Any]] = {}
 
@@ -1465,7 +1525,11 @@ class Reader:
     def emit(self, text: str, anchored: str | None = None) -> str:
         """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
 
-        Text inside a field nested in another field's code gives neither.
+        Text inside a field nested in another field's code gives neither. Superscript text
+        comes back between CITE_START and CITE_END, so a superscript citation after a full stop
+        can end its sentence (prose.hold_citations), and each full stop in a run of an
+        ordinal-dot language comes after ORDINAL_STOP (prose.ordinal_continues); the story
+        never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1477,6 +1541,15 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
+        if self.run_ordinal and not self.unformatted and "." in text:
+            # A full stop in an ordinal-dot language may follow an ordinal ("am 3. Oktober"),
+            # which does not end its sentence (prose.ordinal_continues).
+            text = text.replace(".", ORDINAL_STOP + ".")
+        if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
+            # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
+            # splits into runs ("1,", " ", "2") is still one span; note references, equations,
+            # pictures and line breaks do not.
+            return CITE_START + text + CITE_END
         return text
 
     def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
@@ -1720,11 +1793,12 @@ class Reader:
             self.comment_marker(node)
             return ""
         if tag == w("r"):
-            outer_kinds, self.run_kinds = self.run_kinds, self.run_formatting(node)
+            outer_kinds, outer_ordinal = self.run_kinds, self.run_ordinal
+            self.run_kinds, self.run_ordinal = self.run_formatting(node)
             try:
                 return "".join(self.inline(child) for child in node)
             finally:
-                self.run_kinds = outer_kinds
+                self.run_kinds, self.run_ordinal = outer_kinds, outer_ordinal
         if tag == w("p"):
             outer_style, self.paragraph_style = self.paragraph_style, self.paragraph_style_id(node)
             try:
@@ -1893,13 +1967,14 @@ class Reader:
             base = "".join(self.inline(child) for child in base_children)
         finally:
             closes, self.ruby_closes = self.ruby_closes, outer
+        shown = bool(plain_text(guide).strip())
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
-            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if shown else [])
             # The paragraph's fragments, in the same reading order.
             guide_parts, base_parts = fragments[fragment_start:fragment_middle], fragments[fragment_middle:]
             fragments[fragment_start:] = base_parts + ([("(", None, None), *guide_parts, (")", None, None)]
-                                                       if guide.strip() else [])
+                                                       if shown else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start
@@ -1939,7 +2014,8 @@ class Reader:
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
         entry: dict[str, Any] = {"command": field_command(value),
-                                 "sha256": hashlib.sha256(value.encode()).hexdigest(), "part": self.part}
+                                 "sha256": hashlib.sha256(field_fingerprint(value).encode()).hexdigest(),
+                                 "part": self.part}
         if form is not None:
             # Only for checkbox and dropdown form fields, so other fields keep their metadata.
             entry["form"] = form
@@ -1998,8 +2074,8 @@ class Reader:
     def style_run(self, style_id: str) -> dict[str, Any]:
         """A style's run properties through its w:basedOn chain: "strike" is whether the styles
         in the chain that turn strike on toggle it on (an odd number of them), as for any toggle
-        property; double strike (bool) and w:vertAlign (str) come from the nearest style that
-        sets them, and are absent when none does."""
+        property; double strike (bool), w:vertAlign (str) and the language ("lang", str) come
+        from the nearest style that sets them, and are absent when none does."""
         if style_id in self.style_runs:
             return self.style_runs[style_id]
         found: dict[str, Any] = {}
@@ -2018,8 +2094,15 @@ class Reader:
         self.style_runs[style_id] = found
         return found
 
-    def run_formatting(self, run: Element) -> tuple[str | None, str | None]:
-        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"].
+    def default_run(self) -> dict[str, Any]:
+        """The run properties w:docDefaults sets (run_properties), read once."""
+        if self.default_run_properties is None:
+            self.default_run_properties = run_properties(self.run_defaults)
+        return self.default_run_properties
+
+    def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], bool]:
+        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"],
+        and whether its language (w:lang/@w:val) is an ordinal-dot language (prose.ORDINAL_LANGUAGES).
 
         Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
         and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
@@ -2027,7 +2110,7 @@ class Reader:
         paragraph and character style chains) toggles the state, so a strike in both the
         paragraph and the character style, or in a style and the style it is based on, cancels
         out. Double strike is not a toggle property, so the nearest setting wins, as for
-        w:vertAlign. Table styles are not read.
+        w:vertAlign and the language ("x-none" names none). Table styles are not read.
         """
         direct = run.find("w:rPr", NS)
         own = run_properties(direct)
@@ -2036,14 +2119,15 @@ class Reader:
         character = self.style_run(style_id if style_id and style_id in self.styles
                                    else self.default_styles.get("character", ""))
         paragraph = self.style_run(self.paragraph_style)
-        defaults = run_properties(self.run_defaults)
+        defaults = self.default_run()
         layers = (own, character, paragraph, defaults)
         double = next((layer["dstrike"] for layer in layers if "dstrike" in layer), False)
         single = own["strike"] if "strike" in own else (
             bool(defaults.get("strike")) ^ paragraph["strike"] ^ character["strike"])
         strike = "double strikethrough" if double else "strikethrough" if single else None
         vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
-        return strike, VERTICAL.get(vertical)
+        language = next((layer["lang"] for layer in layers if "lang" in layer), "")
+        return (strike, VERTICAL.get(vertical)), ordinal_language(language)
 
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:
         direct = paragraph.find("w:pPr", NS)
@@ -2074,8 +2158,8 @@ class Reader:
         """
         texts: list[str] = []
         boxes: list[Element | str] = []
-        outer = self.run_kinds, self.paragraph_style
-        self.run_kinds = (None, None)
+        outer = self.run_kinds, self.run_ordinal, self.paragraph_style
+        self.run_kinds, self.run_ordinal = (None, None), False
         self.fragments.append([])
         try:
             for node in nodes:
@@ -2087,7 +2171,7 @@ class Reader:
                     self.comment_marker(node)
         finally:
             fragments = self.fragments.pop()
-            self.run_kinds, self.paragraph_style = outer
+            self.run_kinds, self.run_ordinal, self.paragraph_style = outer
         self.record_formatting(fragments)
         self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.
@@ -2503,6 +2587,13 @@ class Reader:
         return bool(frames) and all(len(frame) and all(item.tag in RECOGNISED_GRAPHICS for item in frame)
                                     for frame in frames)
 
+    def recorded(self) -> tuple[int, ...]:
+        """How much metadata has been recorded so far, to tell whether reading a part added any."""
+        return (len(self.warnings), len(self.review), len(self.links), len(self.fields), len(self.lists),
+                len(self.list_runs), len(self.images), len(self.media), len(self.objects), len(self.formatting),
+                len(self.comment_ranges), len(self.comment_refs), len(self.note_refs), len(self.unshown_notes),
+                len(self.chart_hashes), self.block_items, sum(self.features.values()))
+
     def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
         """Render a story part; metadata records ``label`` as its location when given."""
         self.part, self.rels = label or part, self.relationships(part)
@@ -2521,14 +2612,17 @@ class Reader:
             while len(self.field_stack) > base:
                 self.close_field()
 
-    def header_footer_plan(self, body: Element, main_rels: Relationships) -> list[list[tuple[str, str]]]:
-        """The header and footer blocks at each section boundary, as (label, part) in order.
+    def header_footer_plan(self, body: Element,
+                           main_rels: Relationships) -> list[list[tuple[str, str, str | None]]]:
+        """The header and footer blocks at each section boundary, as (label, part, inherited)
+        in order.
 
         Boundary 0 is the start of the body, boundary k the end of section k - 1 and the start
         of section k, and the last boundary the end of the body. Only what Word shows counts: a
         first-page reference needs w:titlePg, an even-page one w:evenAndOddHeaders; a section
         without a reference of a type inherits the previous section's; and a part shows once,
-        where it first shows.
+        where it first shows. ``inherited`` is the part the section would show without its own
+        reference of that type (the previous section's), or None when there is none.
         """
         targets = {rid: target for rid, (kind, target, external) in main_rels.items()
                    if kind in {"header", "footer"} and not external}
@@ -2540,10 +2634,11 @@ class Reader:
         sections.append(body.find("w:sectPr", NS))
         for paragraph, _ in breaks:
             self.section_ends[paragraph] = ""
-        plan: list[list[tuple[str, str]]] = [[] for _ in range(len(sections) + 1)]
+        plan: list[list[tuple[str, str, str | None]]] = [[] for _ in range(len(sections) + 1)]
         current: dict[tuple[str, str], str | None] = {}
         shown: set[str] = set()
         for index, sect in enumerate(sections):
+            previous = dict(current)
             if sect is not None:
                 for kind in ("header", "footer"):
                     for ref in sect.findall(f"w:{kind}Reference", NS):
@@ -2557,7 +2652,8 @@ class Reader:
                     part = current.get((kind, ref_type))
                     if active[ref_type] and part is not None and part not in shown:
                         shown.add(part)
-                        plan[boundary].append((header_footer_label(kind, ref_type), part))
+                        plan[boundary].append((header_footer_label(kind, ref_type), part,
+                                               previous.get((kind, ref_type))))
         for boundary, (paragraph, _) in enumerate(breaks, start=1):
             if plan[boundary]:
                 self.section_ends[paragraph] = f"\x00s{boundary}\x00"
@@ -2568,8 +2664,13 @@ class Reader:
     def linked_parts(self, part: str) -> list[str]:
         """The package parts ``part`` relates to, without failing on relationships no rendered
         story reads: an unreadable or escaping relationship simply links nowhere here."""
+        return [target for _, target in self.typed_links(part)]
+
+    def typed_links(self, part: str) -> list[tuple[str, str]]:
+        """(relationship type, target part) for each package part ``part`` relates to, read as
+        leniently as ``linked_parts``."""
         if part in self.part_rels:
-            return [target for _, target, external in self.part_rels[part].values() if not external]
+            return [(kind, target) for kind, target, external in self.part_rels[part].values() if not external]
         path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
         if path not in self.names:
             return []
@@ -2577,13 +2678,38 @@ class Reader:
             rels = self.xml(path)
         except DocumentError:
             return []
-        targets = []
+        links = []
         for rel in rels:
             if rel.get("TargetMode") != "External":
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
                 if not target.startswith("../"):
-                    targets.append(target)
-        return targets
+                    links.append((rel.get("Type", "").rsplit("/", 1)[-1], target))
+        return links
+
+    def quiet_parts(self, main_rels: Relationships) -> set[str]:
+        """Parts that hold no document content beyond the always-quiet ``QUIET_PARTS``: those
+        ``word/document.xml`` relates to as Word 2010 styles or people, a glossary document's
+        own support parts, and empty Word bibliography stores with their item properties."""
+        quiet = {target for kind, target, external in main_rels.values()
+                 if kind in QUIET_RELATIONSHIPS and not external}
+        glossaries = {target for kind, target, external in main_rels.values()
+                      if kind == "glossaryDocument" and not external}
+        for glossary in glossaries | ({"word/glossary/document.xml"} & self.names):
+            quiet.update(target for kind, target in self.typed_links(glossary) if kind in GLOSSARY_SUPPORT)
+        quiet.update(name for name in self.names if name.startswith("word/glossary/theme/")
+                     or (posixpath.dirname(name) == "word/glossary"
+                         and posixpath.splitext(posixpath.basename(name))[0] in GLOSSARY_SUPPORT))
+        quiet -= glossaries
+        for name in sorted(self.names):
+            if posixpath.dirname(name) == "customXml" and re.fullmatch(r"item\d+\.xml", posixpath.basename(name)):
+                try:
+                    root = self.xml(name)
+                except DocumentError:
+                    continue  # an unreadable store may hold sources, so it still warns
+                if root.tag == f"{{{BIBLIOGRAPHY}}}Sources" and root.find(f"{{{BIBLIOGRAPHY}}}Source") is None:
+                    quiet.add(name)
+                    quiet.update(target for kind, target in self.typed_links(name) if kind == "customXmlProps")
+        return quiet
 
     def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
         """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
@@ -2690,12 +2816,21 @@ class Reader:
                         note_texts[note] = singular, self.render_part(part, note)
                     finally:
                         self.in_note = False
-        # Header and footer blocks, read in prose order once the body and notes are read.
+        # Header and footer blocks, read in prose order once the body and notes are read. An
+        # empty part (no prose, nothing recorded) shows no block where the part it replaces is
+        # missing or empty too, since the pages look the same with no reference at all; one that
+        # blanks out an inherited part with content keeps its (empty) block. A replaced part
+        # that was never read (not shown before) counts as having content.
         sections: list[str] = []
+        empty: dict[str, bool] = {}
         for boundary in plan:
             rendered: list[str] = []
-            for label, part in boundary:
+            for label, part, inherited in boundary:
+                before = self.recorded()
                 text = self.render_part(part, self.xml(part), label)
+                empty[part] = not text and self.recorded() == before
+                if empty[part] and (inherited is None or empty.get(inherited, False)):
+                    continue
                 marker = label[0].upper() + label[1:]
                 rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
             sections.append("\n\n".join(rendered))
@@ -2722,14 +2857,15 @@ class Reader:
         supported.update(self.chart_hashes)
         # Parts only a header or footer Word does not show relates to (its images, charts, …)
         # are left out with it, so they neither warn nor name their parts.
-        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part, _ in boundary}
         if unshown:
             kept = self.reachable(["word/document.xml"], unshown)
             supported.update(self.reachable(unshown, set()) - kept)
+        quiet = self.quiet_parts(main_rels)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
-            if name in {"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml"} or name.startswith("word/theme/"):
+            if name in QUIET_PARTS or name in quiet or name.startswith("word/theme/"):
                 continue
             self.warn(f"Unrendered package part: {name}; changes to its content are not compared.")
         # A note no shown reference uses (a later note with the same ID never is) still shows,
@@ -2760,7 +2896,13 @@ class Reader:
         if self.formatting:
             # Likewise only when present, so documents using none of these properties keep theirs.
             metadata["formatting"] = self.formatting
-        text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
+        joined = "\n\n".join(p for p in prose if p)
+        # A boundary whose blocks are all left out goes with the separator before it (after it,
+        # at the start), as if it had never had a placeholder.
+        text = SECTION_BOUNDARY.sub(
+            lambda match: (match[1] or "") + sections[int(match[2])] if sections[int(match[2])] else "", joined)
+        if (first := SECTION_PLACEHOLDER.match(joined)) and not sections[int(first[1])]:
+            text = text.removeprefix("\n\n")
         text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
         return Extraction(text.rstrip() + "\n", metadata)
 

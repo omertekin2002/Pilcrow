@@ -1545,6 +1545,76 @@ class CLITests(unittest.TestCase):
         self.assertIn("Unrendered package part: word/numbering.xml", result.stderr)
         self.assertIn(UNKNOWN_LIST_NOTE, result.stderr)
 
+    def unrendered_parts(self, extra: dict[str, str], relationships: str = "") -> list[str]:
+        """Export a one-paragraph document with ``extra`` parts; the parts it warns are unrendered."""
+        make_docx(self.root / "essay.docx", paragraph("Hello."), extra=extra, relationships=relationships)
+        self.cli("export", "essay.docx")
+        prose, meta = self.exported()
+        self.assertEqual(prose, b"Hello.\n")
+        prefix, suffix = "Unrendered package part: ", "; changes to its content are not compared."
+        warned = [wn for wn in json.loads(meta)["warnings"] if wn.startswith(prefix)]
+        for warning in warned:
+            self.assertTrue(warning.endswith(suffix), warning)
+        return sorted(wn.removeprefix(prefix).removesuffix(suffix) for wn in warned)
+
+    def test_package_parts_without_document_content_are_not_warned(self) -> None:
+        # Word writes these into nearly every document: Word 2010's copy of the styles, comment
+        # authors' identities, an empty bibliography store, and a glossary's support parts.
+        microsoft = "http://schemas.microsoft.com/office"
+        support = {name: f"<{name}/>" for name in ("settings", "webSettings", "fontTable", "styles", "stylesWithEffects")}
+        glossary_rels = "".join(rel(f"g{name}", name, f"{name}.xml") for name in support) + rel("gtheme", "theme", "theme/theme1.xml")
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        parts = {
+            "word/stylesWithEffects.xml": f'<w:styles xmlns:w="{W}"/>',
+            "word/people.xml": f'<w15:people xmlns:w15="{microsoft}/word/2012/wordml"/>',
+            "word/glossary/document.xml": f'<w:glossaryDocument xmlns:w="{W}"><w:docParts/></w:glossaryDocument>',
+            "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{glossary_rels}</Relationships>',
+            "word/glossary/theme/theme1.xml": "<theme/>",
+            **{f"word/glossary/{name}.xml": xml for name, xml in support.items()},
+            "customXml/item1.xml": ('<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography" '
+                                    'SelectedStyle="\\APASixthEditionOfficeOnline.xsl" StyleName="APA"/>'),
+            "customXml/itemProps1.xml": '<ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"/>',
+            "customXml/_rels/item1.xml.rels": props_rels,
+        }
+        related = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="stylesWithEffects.xml"/>'
+                   f'<Relationship Id="people" Type="{microsoft}/2011/relationships/people" Target="people.xml"/>'
+                   + rel("glossary", "glossaryDocument", "glossary/document.xml")
+                   + rel("custom", "customXml", "../customXml/item1.xml"))
+        # Found by relationship, and by part name where Word's usual relationships are missing.
+        for relationships in (related, ""):
+            with self.subTest(related=bool(relationships)):
+                self.assertEqual(self.unrendered_parts(parts, relationships), ["word/glossary/document.xml"])
+        # Parts found by relationship are quiet under any name; the glossary document still warns.
+        renamed = {"word/swe.xml": parts["word/stylesWithEffects.xml"], "word/glossary/document.xml": parts["word/glossary/document.xml"],
+                   "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{rel("s", "styles", "glossaryStyles.xml")}</Relationships>',
+                   "word/glossary/glossaryStyles.xml": "<styles/>"}
+        relationships = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="swe.xml"/>'
+                         + rel("glossary", "glossaryDocument", "glossary/document.xml"))
+        self.assertEqual(self.unrendered_parts(renamed, relationships), ["word/glossary/document.xml"])
+
+    def test_customxml_items_that_may_hold_content_still_warn(self) -> None:
+        bibliography = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        source = "<b:Source><b:Tag>Ada43</b:Tag><b:SourceType>Book</b:SourceType><b:Title>Notes</b:Title></b:Source>"
+        items = {
+            "a filled bibliography": f'<b:Sources xmlns:b="{bibliography}">{source}</b:Sources>',
+            "another data store": '<p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties"/>',
+            "a Sources root in another namespace": '<b:Sources xmlns:b="urn:example:sources"/>',
+            "an unparseable store": f'<b:Sources xmlns:b="{bibliography}">',
+        }
+        for case, item in items.items():
+            with self.subTest(case=case):
+                extra = {"customXml/item1.xml": item, "customXml/_rels/item1.xml.rels": props_rels,
+                         "customXml/itemProps1.xml": "<ds:datastoreItem xmlns:ds='urn:example:ds'/>"}
+                self.assertEqual(self.unrendered_parts(extra), ["customXml/item1.xml", "customXml/itemProps1.xml"])
+        # An empty bibliography store's item properties are quiet only through its relationship.
+        unrelated = {"customXml/item1.xml": f'<b:Sources xmlns:b="{bibliography}"/>', "customXml/itemProps2.xml": "<props/>"}
+        self.assertEqual(self.unrendered_parts(unrelated), ["customXml/itemProps2.xml"])
+        # Other parts Word does not render keep warning.
+        kept = {"word/customizations.xml": "<customizations/>", "word/vbaProject.bin": "macros",
+                "word/activeX/activeX1.xml": "<ax/>", "word/ink/ink1.xml": "<ink/>", "word/media/image1.png": "png"}
+        self.assertEqual(self.unrendered_parts(kept), sorted(kept))
+
     def test_unresolvable_lists_are_unknown_with_a_warning(self) -> None:
         unknown = {"level": 0, "format": "unknown", "text": "", "start": 0}
         cases = {
@@ -5070,6 +5140,34 @@ class VolatileFieldTests(unittest.TestCase):
         # Metadata keeps the command as written.
         self.assertEqual([field["command"] for field in meta["fields"]], ["page", "Page", "date"])
 
+    def test_mergeformat_does_not_change_a_fields_fingerprint(self) -> None:
+        # #172: LibreOffice drops Word's default \* MERGEFORMAT switch, which only keeps the
+        # result's manual formatting on update; the fingerprint ignores it, nothing else does.
+        def fields(*instructions: str) -> list[dict[str, Any]]:
+            body = "".join("<w:p>" + complex_field(code(f" {instruction} "), run("1")) + "</w:p>"
+                           for instruction in instructions)
+            return self.extract(body)[1]["fields"]
+
+        same = ("PAGE", r"PAGE \* MERGEFORMAT", r"PAGE \*MERGEFORMAT", r"PAGE \* mergeformat",
+                r"PAGE \* MERGEFORMATINET", r"PAGE  \*   MERGEFORMAT  ", r"\* MERGEFORMAT PAGE")
+        recorded = fields(*same)
+        self.assertEqual({entry["sha256"] for entry in recorded}, {field_entry("PAGE")["sha256"]})
+        # The recorded command is still the instruction's first word.
+        self.assertEqual([entry["command"] for entry in recorded], ["PAGE"] * 6 + ["\\*"])
+        # Other format switches can change the shown result, so they still count.
+        for instruction in (r"PAGE \* roman", r"PAGE \* CHARFORMAT", r"PAGE \* Upper", r"PAGE \# 0"):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(fields(instruction), [field_entry(instruction)])
+        # Only the switch goes: a later switch keeps its place, and a quoted argument holding
+        # the switch's text keeps it.
+        self.assertEqual(fields(r'DATE \* MERGEFORMAT \@ "d MMMM"')[0]["sha256"],
+                         field_entry(r'DATE \@ "d MMMM"')["sha256"])
+        quoted = r'HYPERLINK "https://example.invalid/a\* MERGEFORMAT"'
+        self.assertEqual(fields(quoted), [field_entry(quoted)])
+        self.assertNotEqual(field_entry(quoted)["sha256"], field_entry('HYPERLINK "https://example.invalid/a"')["sha256"])
+        # A \* switch whose argument is something else is not the MERGEFORMAT switch.
+        self.assertEqual(fields(r"PAGE \* MERGEFORMATX"), [field_entry(r"PAGE \* MERGEFORMATX")])
+
     def test_non_volatile_results_still_render(self) -> None:
         body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
                 "<w:p>" + run("Note ") + complex_field(code(r" NOTEREF _Ref2 \h "), run("3")) + "</w:p>"
@@ -6476,6 +6574,95 @@ class HeaderFooterTests(unittest.TestCase):
         self.assertEqual(prose, "Section one.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
                                 "[Header]\n\nHead two\n\n[/Header]\n\nSection two.\n")
         self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def page_field(self, instruction: str) -> str:
+        """A footer-style paragraph: "Page " and a complex PAGE field with ``instruction``."""
+        return f'<w:p>{run("Page ")}{complex_field(code(instruction), run("1"))}</w:p>'
+
+    def test_a_libreoffice_empty_first_page_header_and_dropped_mergeformat_change_nothing(self) -> None:
+        # The #172 reproduction. Word: Different First Page with no first-page reference, so the
+        # first page shows no header, and a default header holding PAGE \* MERGEFORMAT.
+        # LibreOffice: an explicit empty first-page header part, and the field without the switch.
+        from pilcrow.review import review
+
+        body = paragraph("Body text.")
+        word = self.extraction(
+            body + sect_pr(("header", "default", "header1"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(r" PAGE   \* MERGEFORMAT "))}, name="word.docx")
+        libreoffice = self.extraction(
+            body + sect_pr(("header", "default", "header1"), ("header", "first", "header2"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(" PAGE ")),
+             "word/header2.xml": hf_part("hdr", '<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr></w:p>')},
+            name="lo.docx")
+        self.assertEqual(word.prose, "[Header]\n\nPage [PAGE]\n\n[/Header]\n\nBody text.\n")
+        self.assertEqual(libreoffice.outputs(), word.outputs())
+        report, changed = review(word, libreoffice)
+        self.assertFalse(changed, report)
+        self.assertTrue(report.startswith("Prose: no changes\n"), report)
+
+    def test_an_empty_part_shows_no_block_where_no_reference_would_show_nothing(self) -> None:
+        # #172: an empty header or footer part (no prose, nothing recorded) in the first section,
+        # where a missing reference would also show nothing, reads like that missing reference.
+        empty = {"word/header9.xml": hf_part("hdr", "<w:p/>", paragraph(" ")),
+                 "word/footer9.xml": hf_part("ftr", "<w:p><w:r><w:tab/></w:r></w:p>")}
+        settings_part = {"word/settings.xml": settings("")}
+        for kind, ref_type, rid in (("header", "default", "header9"), ("footer", "default", "footer9"),
+                                    ("header", "first", "header9"), ("footer", "first", "footer9"),
+                                    ("header", "even", "header9"), ("footer", "even", "footer9")):
+            with self.subTest(kind=kind, ref_type=ref_type):
+                with_part = self.extraction(paragraph("Body.") + sect_pr((kind, ref_type, rid), title=True),
+                                            empty, extra=settings_part, relationships=SETTINGS_REL, name="with.docx")
+                without = self.extraction(paragraph("Body.") + sect_pr(title=True), empty,
+                                          extra=settings_part, relationships=SETTINGS_REL, name="without.docx")
+                self.assertEqual(with_part.prose, "Body.\n")
+                self.assertEqual(with_part.outputs(), without.outputs())
+        # In a later section too, when the part it replaces is missing or itself empty: section 2's
+        # empty header replaces none, section 3's replaces section 2's empty one.
+        parts = {**empty, "word/header8.xml": hf_part("hdr", "<w:p/>"),
+                 "word/footer1.xml": hf_part("ftr", paragraph("Foot"))}
+        body = (section_end("One.", ("footer", "default", "footer1")) + section_end("Two.", ("header", "default", "header9"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header8")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "One.\n\n[Footer]\n\nFoot\n\n[/Footer]\n\nTwo.\n\nThree.\n")
+        # Section breaks whose blocks are all left out leave no gap, at the start or in the middle.
+        body = (section_end("One.", ("header", "default", "header9")) + section_end("", ("header", "default", "header8"))
+                + paragraph("Three.") + sect_pr())
+        self.assertEqual(self.extract(body, parts)[0], "One.\n\nThree.\n")
+        body = "<w:p><w:pPr>" + sect_pr(("header", "default", "header9")) + "</w:pPr></w:p>" + paragraph("Two.") + sect_pr()
+        self.assertEqual(self.extract(body, parts)[0], "Two.\n")
+
+    def test_an_empty_part_that_blanks_out_an_inherited_header_keeps_its_block(self) -> None:
+        # #172: the header text on those pages changes, so prose still shows it.
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Running head")),
+                 "word/header2.xml": hf_part("hdr", "<w:p/>"),
+                 "word/header3.xml": hf_part("hdr", "<w:p/>")}
+        body = (section_end("One.", ("header", "default", "header1")) + section_end("Two.", ("header", "default", "header2"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header3")))
+        prose, _ = self.extract(body, parts)
+        # Section 3's empty header replaces section 2's empty one, so it shows no block.
+        self.assertEqual(prose, "[Header]\n\nRunning head\n\n[/Header]\n\nOne.\n\n"
+                                "[Header]\n\n(empty)\n\n[/Header]\n\nTwo.\n\nThree.\n")
+        # An inherited first-page header Word never showed before (no Different First Page in
+        # section 1) is not read, so an empty part replacing it keeps its block.
+        body = (section_end("One.", ("header", "first", "header1")) + paragraph("Two.")
+                + sect_pr(("header", "first", "header2"), title=True))
+        self.assertEqual(self.extract(body, parts)[0],
+                         "One.\n\n[First-page header]\n\n(empty)\n\n[/First-page header]\n\nTwo.\n")
+
+    def test_a_part_with_only_an_image_a_field_or_a_text_box_is_not_empty(self) -> None:
+        image_rels = {"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                      f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>'}
+        for name, content, extra, shown in (
+                ("image", f"<w:p><w:r>{picture('logo')}</w:r></w:p>", image_rels, "[Image"),
+                ("field", f'<w:p>{complex_field(code(" PAGE "), run("1"))}</w:p>', {}, "[PAGE]"),
+                # A field with no saved result still records its fingerprint, so its block stays.
+                ("empty field", f'<w:p>{complex_field(code(" REF _Ref1 "), "")}</w:p>', {}, "(empty)"),
+                ("text box", f"<w:p><w:r>{vml_text_box(paragraph('Boxed.'))}</w:r></w:p>", {}, "[Text box]")):
+            with self.subTest(name=name):
+                prose, _ = self.extract(paragraph("Body.") + sect_pr(("header", "default", "header1")),
+                                        {"word/header1.xml": hf_part("hdr", content)}, extra=extra)
+                self.assertTrue(prose.startswith("[Header]\n\n"), prose)
+                self.assertIn(shown, prose)
 
     def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
         # The NoteTests pin's document without its header, with section breaks: unchanged by #98.

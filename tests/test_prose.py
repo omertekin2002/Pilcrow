@@ -8,13 +8,22 @@ from __future__ import annotations
 import random
 import re
 import time
+import unicodedata
 import unittest
 from collections.abc import Callable
+from unittest.mock import patch
 
+from pilcrow import prose
 from pilcrow.prose import (
     ABBREVIATIONS,
+    CITE_END,
+    CITE_START,
+    FULL_WIDTH_STOP,
+    NOTE_MARK,
     NUMBER_ABBREVIATIONS,
+    ORDINAL_STOP,
     normalize,
+    ordinal_language,
     sentences,
 )
 
@@ -564,6 +573,380 @@ def random_text(rng: random.Random, *, issue_122: bool = False, issue_128: bool 
 
 # Seeded random texts per differential sweep; a fixed seed keeps every run identical.
 SAMPLES = 1000
+
+
+def sup(text: str) -> str:
+    """``text`` marked as superscript, as extract.py hands it to sentences()."""
+    return CITE_START + text + CITE_END
+
+
+# Issue #164: superscript spans, cited and not, alone and after terminators, closers and note references.
+# "[^endnote]" is left out, because the oracle below stands it in for a held citation.
+FRAGMENTS_164 = [fragment for fragment in FRAGMENTS_147 if "[^endnote]" not in fragment] + [
+    sup("TM"), sup("st"), sup("5"), "10" + sup("5"), "x" + sup("2"), sup("[4]")]
+PUNCTUATION_164 = [mark for mark in PUNCTUATION_147 if "[^endnote]" not in mark] + [
+    "." + sup("1"), "." + sup("1,2"), "." + sup("3–5"), "." + sup("3-5"), "." + sup("1, 4"), "." + sup("*"),
+    "." + sup("†‡"), "." + sup("¶ §"), "." + sup("12 "), "." + sup(" 7"), "." + sup("TM"), "." + sup("st"),
+    "." + sup("-"), "." + sup(","), "." + sup("1") + sup(",2"), "." + sup("1") + " " + sup("2"),
+    '."' + sup("4"), ".”" + sup("4"), ".)" + sup("4"), ".[^footnote]" + sup("4"), "." + sup("4") + "[^footnote]",
+    "." + sup("4") + '"', "?" + sup("2"), "!" + sup("2"), "…" + sup("2"), "।" + sup("2"), "。" + sup("1"),
+    "。" + sup("1") + "」", "。」" + sup("1"), "？" + sup("2") + sup("3"), "．" + sup("1"), sup("4") + ".",
+    sup("4"), " " + sup("4"), ". " + sup("4"), "." + sup("") + "x", "." + sup("4a"), "." + sup("٣"),
+    "." + sup("1") + "." + sup("2"), ". »" + sup("1"), "»" + sup("1"), ".»" + sup("1"), " »" + sup("14"),
+    "．" + sup("5"), "\uff13．" + sup("50"), "３．" + sup("†"), "5." + sup("5"), "." + sup("1\u20112"),
+    "." + sup("1\t2"), ".”" + sup("1") + "[^footnote]" + sup("2"), "x" + sup(".") + sup("1"), sup(".") + "”" + sup("1"),
+    ". »" + sup("12"), ".\u00a0»" + sup("3") + " ", ". ›" + sup("4") + "x", "। »" + sup("5"), "。 »" + sup("6"),
+    ". » »" + sup("7"), "." + sup("１"), "。" + sup("２３"), "?" + sup("٣"), ". »" + sup("4") + "-", ". »" + sup("4") + "”"]
+
+
+def random_text_164(rng: random.Random) -> str:
+    pieces = []
+    for _ in range(rng.randrange(0, 40)):
+        pieces.append(rng.choice(FRAGMENTS_164))
+        pieces.append(rng.choice(PUNCTUATION_164))
+        pieces.append(rng.choice(WHITESPACE_122))
+    return "".join(pieces)
+
+
+CITATION_SEPARATORS = frozenset(",-–\u2011 ")
+
+
+def follows_stop(prefix: str) -> bool:
+    """Whether ``prefix`` ends with a terminator, then only closers and note references, scanned naively."""
+    while prefix:
+        mark = next((mark for mark in NOTE_MARKS if prefix.endswith(mark)), "")
+        if mark:
+            prefix = prefix[:-len(mark)]
+        elif prefix[-1] in LATIN_CLOSERS + FULL_WIDTH_CLOSERS:
+            # A guillemet may have whitespace before it.
+            prefix = prefix[:-1].rstrip() if prefix[-1] in "»›" else prefix[:-1]
+        else:
+            return prefix[-1] in LATIN_STOPS + "。！？．"
+    return False
+
+
+def citation_sentences(text: str) -> list[str]:
+    """Issue #164's rule, written naively as an oracle: a superscript span made only of digits,
+    commas, hyphens, en dashes, reference symbols and single spaces between them, with a digit or
+    symbol, that follows a terminator with only closers and note references (cited ones too)
+    between splits like a note reference; after a full-width full stop between digits it does not.
+
+    Each such citation is stood in for by "[^endnote]" (which the text must not hold), split by
+    ``reference_sentences``, then put back; every other superscript span is plain text.
+    """
+    held: list[str] = []
+    lines = []
+    for line in text.split("\n"):
+        line = normalize(line).replace(CITE_END + CITE_START, "")
+        out = []
+        index = 0
+        while index < len(line):
+            if line[index] != CITE_START:
+                out.append(line[index])
+                index += 1
+                continue
+            close = line.index(CITE_END, index)
+            span = line[index + 1:close]
+            core = span.rstrip()
+            before = "".join(out)
+            following = line[close + 1:close + 2]
+            if (core and not core[0].isspace() and follows_stop(before)
+                    and all(char.isdecimal() or char in "*†‡§¶" or char in CITATION_SEPARATORS for char in core)
+                    and "  " not in core and any(char not in CITATION_SEPARATORS for char in core)
+                    and not (re.search(r"\d．$", before) and core[0].isdecimal())
+                    # After a spaced guillemet, only a citation with whitespace or the line's end after it.
+                    and not (re.search(r"\s[»›]$", before) and span == core and following.strip())):
+                held.append(core)
+                out.append("[^endnote]" + span[len(core):])
+            else:
+                out.append(span)
+            index = close + 1
+        lines.append("".join(out))
+    result = reference_sentences("\n".join(lines))
+    parts = iter(held)
+    return [re.sub(r"\[\^endnote\]", lambda _: next(parts), line) for line in result]
+
+
+# The boundary and typed paragraph number before issue #164, kept verbatim from v0.1.15.
+CLOSING_GUILLEMET_164 = r"[»›](?!\w)"
+STOPS_164 = ".!?…\u0964\u0965\u061f\u06d4\u0589\u1362\u1367\u104b\u17d4"
+ANY_STOP_164 = rf"(?:[{STOPS_164}。！？]|(?!(?<=\d)．\d)．)"
+CLOSERS_164 = r'''[」』）】〉》”’"')\]»›]'''
+BOUNDARY_BEFORE_164 = re.compile(
+    rf'''(?P<latin>(?<![{STOPS_164}。！？．])[{STOPS_164}]+'''
+    rf'''(?:[”’"')\]»›]|{NOTE_MARK}|\s+(?={CLOSING_GUILLEMET_164}))*\s+(?!\s|{CLOSING_GUILLEMET_164}))'''
+    rf"|(?<![{STOPS_164}。！？．])[{STOPS_164}]*{FULL_WIDTH_STOP}{ANY_STOP_164}*"
+    rf"(?:(?:{NOTE_MARK})+(?!{CLOSERS_164}|{NOTE_MARK})\s*"
+    rf"|(?:{CLOSERS_164}|{NOTE_MARK})+\s+"
+    rf"|(?!{CLOSERS_164}|{ANY_STOP_164}|{NOTE_MARK})\s*)")
+PARAGRAPH_NUMBER_BEFORE_164 = re.compile(
+    r"[(\[]?(?:(?:[0-9]{1,3}\.)+"
+    r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\."
+    r"|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})\.)"
+    rf"(?:{NOTE_MARK})*\s+")
+
+
+def sentences_before_164(text: str) -> list[str]:
+    with patch.object(prose, "BOUNDARY", BOUNDARY_BEFORE_164), \
+            patch.object(prose, "PARAGRAPH_NUMBER", PARAGRAPH_NUMBER_BEFORE_164):
+        return sentences(text)
+
+
+# Issue #164: superscript citations after the full stop, and superscripts that are not citations.
+EXPECTED_164 = {
+    f"Sentence 0 reports a finding.{sup('1,2')} Sentence 1 reports a finding.{sup('3–5')} Sentence 2.{sup('6')}":
+        ["Sentence 0 reports a finding.1,2", "Sentence 1 reports a finding.3–5", "Sentence 2.6"],
+    f"本当。{sup('1')}次の文。": ["本当。1", "次の文。"],
+    f"本当。{sup('1')} 次の文。": ["本当。1", "次の文。"],
+    f"「本当？」{sup('1')}と言った。": ["「本当？」1と言った。"],
+    f"「本当？」{sup('1')} 次。": ["「本当？」1", "次。"],
+    f"Acme.{sup('TM')} Next.": ["Acme.TM Next."],
+    f"The 1{sup('st')} one. Next.": ["The 1st one.", "Next."],
+    f"Cited. {sup('4')} Next.": ["Cited.", "4 Next."],
+    f"An effect{sup('4')}. Next.": ["An effect4.", "Next."],
+    f"Dose 10{sup('5')} units. Next.": ["Dose 105 units.", "Next."],
+    f"Smith et al.{sup('5')} reported it. Then more.": ["Smith et al.5 reported it.", "Then more."],
+    f"See et al.{sup('5')} Then more.": ["See et al.5 Then more."],
+    f"A finding.{sup('5')} and more.": ["A finding.5 and more."],
+    f"See Art.{sup('5')} 12 here.": ["See Art.5 12 here."],
+    f"1.{sup('2')} Scope of work.": ["1.2 Scope of work."],
+    f'He said "stop."{sup("2")} Then left.': ['He said "stop."2', "Then left."],
+    f"Clear.{sup('1')}[^footnote] Next.": ["Clear.1[^footnote]", "Next."],
+    f"Clear.[^footnote]{sup('1')} Next.": ["Clear.[^footnote]1", "Next."],
+    f"A claim.{sup('1')}{sup(', 2')} Next.": ["A claim.1, 2", "Next."],
+    f"A claim.{sup('12 ')}Next.": ["A claim.12", "Next."],
+    f"A claim.{sup('†')} Next.": ["A claim.†", "Next."],
+    f"A claim.{sup('[4]')} Next.": ["A claim.[4] Next."],
+    f"A claim.{sup('4a')} Next.": ["A claim.4a Next."],
+    f"Line one.{sup('1')}\nLine two.{sup('2')} Three.": ["Line one.1", "Line two.2", "Three."],
+    # An opening guillemet or a closer with no terminator before it holds no citation.
+    f"Der Bericht endet. »{sup('14')}C wurde gemessen.« Dann.": ["Der Bericht endet.", "»14C wurde gemessen.« Dann."],
+    f"See (Smith){sup('4')} Next.": ["See (Smith)4 Next."],
+    # A full-width full stop between digits is a decimal point, raised or not.
+    f"価格は３．{sup('50')}ドルです。次。": ["価格は３．50ドルです。", "次。"],
+    f"本当３．{sup('†')}次。": ["本当３．†", "次。"],
+    f"A finding.{sup('1‑3')} Next.": ["A finding.1‑3", "Next."],
+    # A French closing guillemet with a space before it keeps the citation after it.
+    f"« Les résultats sont probants. »{sup('12')} Une autre étude.": ["« Les résultats sont probants. »12",
+                                                                     "Une autre étude."],
+    f"« Probants. »{sup('12')} une autre.": ["« Probants. »12 une autre."],
+    f"Il dit « oui. »{sup('3')}[^footnote] Puis.": ["Il dit « oui.", "»3[^footnote] Puis."],
+    f"Der Bericht endet. »{sup('14')}-C wurde gemessen.«": ["Der Bericht endet.", "»14-C wurde gemessen.«"],
+    f"Ok. »{sup('12')}. Puis.": ["Ok.", "»12.", "Puis."],
+    f"Fin. »{sup('12')}": ["Fin. »12"],
+    # Full-width and other decimal digits are digits.
+    f"検証した。{sup('１')}次の試験を行った。": ["検証した。１", "次の試験を行った。"],
+    f"A finding.{sup('٣')} Next.": ["A finding.٣", "Next."],
+}
+
+
+class CitationTests(unittest.TestCase):
+    """Issue #164: a superscript citation right after a full stop ends its sentence, like a note reference."""
+
+    def test_expected_sentences(self) -> None:
+        for text, expected in EXPECTED_164.items():
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), expected)
+                self.assertEqual(citation_sentences(text), expected)
+
+    def test_matches_the_oracle_on_seeded_random_text(self) -> None:
+        rng = random.Random(20261209)
+        texts = [random_text_164(rng) for _ in range(5000)]
+        self.assertGreater(sum(CITE_START in text for text in texts), 4000)
+        for case, text in enumerate(texts):
+            with self.subTest(case=case, text=text):
+                found = sentences(text)
+                self.assertEqual(found, citation_sentences(text))
+                self.assertFalse(any(CITE_START in line or CITE_END in line for line in found))
+
+    def test_only_line_breaks_move(self) -> None:
+        # The lines hold the text's characters in order, without the marks: only where lines break differs.
+        rng = random.Random(20261210)
+        for case in range(2000):
+            text = random_text_164(rng)
+            with self.subTest(case=case, text=text):
+                bare = text.replace(CITE_START, "").replace(CITE_END, "")
+                self.assertEqual(re.sub(r"\s", "", "".join(sentences(text))), re.sub(r"\s", "", bare))
+
+    def test_text_without_marks_splits_as_before_164(self) -> None:
+        # Companions of documents without a superscript span stay byte-identical: their text holds no marks.
+        rng = random.Random(20261211)
+        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(5000)),
+                 *(random_text_164(rng).replace(CITE_START, "").replace(CITE_END, "") for _ in range(5000))]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(sentences(text), sentences_before_164(text))
+
+    def test_long_runs_of_citations_split_in_linear_time(self) -> None:
+        count = 20_000
+        text = " ".join(f"Sentence {n} reports a finding.{sup(f'{n},{n + 1}')}" for n in range(count))
+        runs = ["." + sup("1") * 100_000 + "x", "。" + (sup("1") + "[^footnote]") * 50_000 + "」x",
+                ("." + sup("2")) * 100_000 + "x", sup("1 " * 100_000), "." + sup("1 " * 100_000 + "x")]
+        started = time.perf_counter()
+        result = sentences(text)
+        for run in runs:
+            self.assertEqual(len(sentences(run)), 1)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(result), count)
+        self.assertEqual(result[-1], f"Sentence {count - 1} reports a finding.{count - 1},{count}")
+        self.assertLess(elapsed, 5.0)
+
+
+def ordinal(text: str) -> str:
+    """``text`` with every full stop marked, as extract.py hands over a run in an ordinal-dot language."""
+    return text.replace(".", ORDINAL_STOP + ".")
+
+
+# Issue #167: in an ordinal-dot language, a full stop after an ordinal, then whitespace and a
+# letter, does not end the sentence.
+EXPECTED_167 = {
+    "Am 3. Oktober 1990 wurde Deutschland vereint. Danach kam der 2. Weltkrieg nicht.":
+        ["Am 3. Oktober 1990 wurde Deutschland vereint.", "Danach kam der 2. Weltkrieg nicht."],
+    "Ludwig XIV. war König.": ["Ludwig XIV. war König."],
+    "Yargıtay 17. Hukuk Dairesi bu kararı verdi. Sonra II. Dünya Savaşı.":
+        ["Yargıtay 17. Hukuk Dairesi bu kararı verdi.", "Sonra II. Dünya Savaşı."],
+    "Yönetmeliğin 16. Maddesinin 13. Fıkrası uyarınca karar verildi.":
+        ["Yönetmeliğin 16. Maddesinin 13. Fıkrası uyarınca karar verildi."],
+    "ATATÜRK CADDESİ 3. SOKAK": ["ATATÜRK CADDESİ 3. SOKAK"],
+    "Kapitel 2.3. Absatz 4 gilt.": ["Kapitel 2.3. Absatz 4 gilt."],
+    "Im (3. Stock) und „4. Stock“ gilt das.": ["Im (3. Stock) und „4. Stock“ gilt das."],
+    "Sonra CCCXCIX. Madde geldi.": ["Sonra CCCXCIX. Madde geldi."],
+    # Any script's decimal digits; Finnish and Swedish open a quotation with ” or ’.
+    "Am ３. Oktober war es.": ["Am ３. Oktober war es."],
+    "Lomakkeessa lukee ”3. SIJA”. Sitten.": ["Lomakkeessa lukee ”3. SIJA”.", "Sitten."],
+    "Det står ’2. Plats’ här.": ["Det står ’2. Plats’ här."],
+    "Am （３. Oktober） war es kalt.": ["Am （３. Oktober） war es kalt."],
+    "Siehe 〔4. Kapitel〕 und ⟨5. Abschnitt⟩ hier.": ["Siehe 〔4. Kapitel〕 und ⟨5. Abschnitt⟩ hier."],
+    "Siehe 1.22.333. Absatz hier.": ["Siehe 1.22.333. Absatz hier."],
+    "Siehe 1.2222. Absatz hier.": ["Siehe 1.2222.", "Absatz hier."],
+    "Siehe 1..2. Absatz hier.": ["Siehe 1..2.", "Absatz hier."],
+    "3. Oktober war es.": ["3. Oktober war es."],
+    # A sentence's start is a token's start, after a terminator that needs no whitespace; text
+    # right after a Latin terminator is no token's start.
+    "本当。3. Oktober war es.": ["本当。", "3. Oktober war es."],
+    "Wirklich?!…3. Oktober war es.": ["Wirklich?!…3.", "Oktober war es."],
+    # Still sentence ends: four digits, a digit, nothing, a closer or note after the stop, another
+    # terminator, no whitespace, a lowercase Roman numeral, a number inside a word, a numeral past CCCXCIX.
+    "im Jahr 1990. Danach kam es.": ["im Jahr 1990.", "Danach kam es."],
+    "Seite 5. 6 Tage später.": ["Seite 5.", "6 Tage später."],
+    "Es waren 5.": ["Es waren 5."],
+    "Es waren 5. »Gut«, sagte er.": ["Es waren 5.", "»Gut«, sagte er."],
+    "Es waren (5.) Dann.": ["Es waren (5.)", "Dann."],
+    "Es waren 5.[^footnote] Dann.": ["Es waren 5.[^footnote]", "Dann."],
+    "Es waren 5! Dann. Es waren 5? Dann.": ["Es waren 5!", "Dann.", "Es waren 5?", "Dann."],
+    "Es waren 5.. Dann.": ["Es waren 5..", "Dann."],
+    "Es waren xiv. Dann.": ["Es waren xiv.", "Dann."],
+    "Typ A3. Dann.": ["Typ A3.", "Dann."],
+    "Es war CD. Dann.": ["Es war CD.", "Dann."],
+    "Es waren 5\nDann.": ["Es waren 5", "Dann."],
+    "Es waren 5.\nDann.": ["Es waren 5.", "Dann."],
+    # Unchanged: a typed paragraph number, abbreviations, lowercase.
+    "12. Der Kunde zahlt. Dr. Müller kam.": ["12. Der Kunde zahlt.", "Dr. Müller kam."],
+    "Es kam der 3. und dann der 4. Tag.": ["Es kam der 3. und dann der 4. Tag."],
+}
+
+
+# Every Unicode opening bracket and initial quotation mark, and the quotation marks that open in some languages.
+OPENERS_167 = "".join(chr(code) for code in range(0x110000)
+                      if unicodedata.category(chr(code)) in ("Ps", "Pi")) + "\"'»›”’"
+
+
+def ordinal_oracle(text: str) -> list[str]:
+    """The unmarked lines, with each line ending in an ordinal's full stop joined to the next line of
+    the same text line when that starts with a letter, scanned naively."""
+    ordinal_end = re.compile(rf"(?:^|(?<=[\s{re.escape(OPENERS_167)}]))(?:(?:\d{{1,3}}\.)*\d{{1,3}}"
+                             r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.\Z")
+    result: list[str] = []
+    for line in text.split("\n"):
+        joined: list[str] = []
+        for found in sentences(line):
+            if joined and ordinal_end.search(joined[-1]) and found[:1].isalpha():
+                joined[-1] += " " + found
+            else:
+                joined.append(found)
+        result.extend(joined)
+    return result
+
+
+class OrdinalTests(unittest.TestCase):
+    """Issue #167: ordinal numbers with a full stop in German, Turkish and other ordinal-dot languages."""
+
+    def test_expected_sentences(self) -> None:
+        for text, expected in EXPECTED_167.items():
+            with self.subTest(text=text):
+                self.assertEqual(sentences(ordinal(text)), expected)
+                self.assertEqual(ordinal_oracle(text), expected)
+
+    def test_unmarked_text_splits_as_before(self) -> None:
+        self.assertEqual(sentences("Am 3. Oktober. Sonra II. Dünya Savaşı."),
+                         ["Am 3.", "Oktober.", "Sonra II.", "Dünya Savaşı."])
+        self.assertEqual(sentences("The score was 17. Then we left."), ["The score was 17.", "Then we left."])
+
+    def test_matches_the_oracle_on_seeded_random_text(self) -> None:
+        rng = random.Random(20261207)
+        texts = [*CORPUS, *(random_text(rng, issue_147=True) for _ in range(5000))]
+        for case, text in enumerate(texts):
+            with self.subTest(case=case, text=text):
+                found = sentences(ordinal(text))
+                self.assertEqual(found, ordinal_oracle(text))
+                self.assertFalse(any(ORDINAL_STOP in line for line in found))
+
+    def test_marks_with_citations_and_partly_marked_text(self) -> None:
+        rng = random.Random(20261208)
+        for case in range(2000):
+            text = random_text_164(rng)
+            with self.subTest(case=case, text=text):
+                found = sentences(ordinal(text))
+                self.assertFalse(any(ORDINAL_STOP in line for line in found))
+                bare = text.replace(CITE_START, "").replace(CITE_END, "")
+                self.assertEqual(re.sub(r"\s", "", "".join(found)), re.sub(r"\s", "", bare))
+        # Only the marked stop decides: an English run's "17." beside a German run's "3.".
+        self.assertEqual(sentences("Am 3" + ORDINAL_STOP + ". Oktober. The score was 17. Then we left."),
+                         ["Am 3. Oktober.", "The score was 17.", "Then we left."])
+
+    def test_ordinal_languages(self) -> None:
+        for language in ("de", "de-DE", "DE-at", "tr-TR", "tr_TR", "nb-NO", "nn-NO", "no", "da-DK", "fi-FI",
+                         "is-IS", "fo-FO", "cs-CZ", "sk-SK", "pl-PL", "hu-HU", "hr-HR", "sr-Latn-RS", "bs-BA",
+                         "sl-SI", "et-EE", "lv-LV"):
+            with self.subTest(language):
+                self.assertTrue(ordinal_language(language))
+        for language in ("", "x-none", "en-US", "fr-FR", "ru-RU", "lt-LT", "nl-NL", "deu", "d", "-de"):
+            with self.subTest(language):
+                self.assertFalse(ordinal_language(language))
+
+    def test_marks_cost_no_memory_per_full_stop(self) -> None:
+        # Splitting marked text takes about the memory of the same text with other characters in
+        # place of the marks: no offset is kept per marked full stop.
+        import tracemalloc
+
+        def peak(text: str) -> int:
+            tracemalloc.start()
+            try:
+                sentences(text)
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        for shape in (".", ". ", "1. A ", "Am 3. Oktober. "):
+            with self.subTest(shape=shape):
+                count = 300_000 // len(shape)
+                self.assertLess(peak(ordinal(shape) * count), 1.5 * peak(shape.replace(".", "x.") * count) + 2**20)
+        # A long dotted number before a marked full stop is read with no memory per group.
+        dotted = "Am " + "1." * 150_000 + " Oktober."
+        self.assertEqual(sentences(ordinal(dotted)), [dotted])
+        self.assertLess(peak(ordinal(dotted)), 1.5 * peak(dotted) + 2**20)
+
+    def test_long_runs_split_in_linear_time(self) -> None:
+        count = 20_000
+        text = ordinal(" ".join(f"Am {n % 1000}. Oktober kam der {n % 30}. Zug. Satz {n} endet." for n in range(count)))
+        runs = [ordinal("1." * 200_000 + " X"), ordinal("1. A " * 200_000), ordinal("I. " * 200_000 + "x")]
+        started = time.perf_counter()
+        result = sentences(text)
+        for run in runs:
+            self.assertEqual(len(sentences(run)), 1)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(result), 2 * count)
+        self.assertLess(elapsed, 5.0)
 
 
 class SentenceTests(unittest.TestCase):
