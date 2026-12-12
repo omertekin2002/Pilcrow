@@ -1545,6 +1545,76 @@ class CLITests(unittest.TestCase):
         self.assertIn("Unrendered package part: word/numbering.xml", result.stderr)
         self.assertIn(UNKNOWN_LIST_NOTE, result.stderr)
 
+    def unrendered_parts(self, extra: dict[str, str], relationships: str = "") -> list[str]:
+        """Export a one-paragraph document with ``extra`` parts; the parts it warns are unrendered."""
+        make_docx(self.root / "essay.docx", paragraph("Hello."), extra=extra, relationships=relationships)
+        self.cli("export", "essay.docx")
+        prose, meta = self.exported()
+        self.assertEqual(prose, b"Hello.\n")
+        prefix, suffix = "Unrendered package part: ", "; changes to its content are not compared."
+        warned = [wn for wn in json.loads(meta)["warnings"] if wn.startswith(prefix)]
+        for warning in warned:
+            self.assertTrue(warning.endswith(suffix), warning)
+        return sorted(wn.removeprefix(prefix).removesuffix(suffix) for wn in warned)
+
+    def test_package_parts_without_document_content_are_not_warned(self) -> None:
+        # Word writes these into nearly every document: Word 2010's copy of the styles, comment
+        # authors' identities, an empty bibliography store, and a glossary's support parts.
+        microsoft = "http://schemas.microsoft.com/office"
+        support = {name: f"<{name}/>" for name in ("settings", "webSettings", "fontTable", "styles", "stylesWithEffects")}
+        glossary_rels = "".join(rel(f"g{name}", name, f"{name}.xml") for name in support) + rel("gtheme", "theme", "theme/theme1.xml")
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        parts = {
+            "word/stylesWithEffects.xml": f'<w:styles xmlns:w="{W}"/>',
+            "word/people.xml": f'<w15:people xmlns:w15="{microsoft}/word/2012/wordml"/>',
+            "word/glossary/document.xml": f'<w:glossaryDocument xmlns:w="{W}"><w:docParts/></w:glossaryDocument>',
+            "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{glossary_rels}</Relationships>',
+            "word/glossary/theme/theme1.xml": "<theme/>",
+            **{f"word/glossary/{name}.xml": xml for name, xml in support.items()},
+            "customXml/item1.xml": ('<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography" '
+                                    'SelectedStyle="\\APASixthEditionOfficeOnline.xsl" StyleName="APA"/>'),
+            "customXml/itemProps1.xml": '<ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"/>',
+            "customXml/_rels/item1.xml.rels": props_rels,
+        }
+        related = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="stylesWithEffects.xml"/>'
+                   f'<Relationship Id="people" Type="{microsoft}/2011/relationships/people" Target="people.xml"/>'
+                   + rel("glossary", "glossaryDocument", "glossary/document.xml")
+                   + rel("custom", "customXml", "../customXml/item1.xml"))
+        # Found by relationship, and by part name where Word's usual relationships are missing.
+        for relationships in (related, ""):
+            with self.subTest(related=bool(relationships)):
+                self.assertEqual(self.unrendered_parts(parts, relationships), ["word/glossary/document.xml"])
+        # Parts found by relationship are quiet under any name; the glossary document still warns.
+        renamed = {"word/swe.xml": parts["word/stylesWithEffects.xml"], "word/glossary/document.xml": parts["word/glossary/document.xml"],
+                   "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{rel("s", "styles", "glossaryStyles.xml")}</Relationships>',
+                   "word/glossary/glossaryStyles.xml": "<styles/>"}
+        relationships = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="swe.xml"/>'
+                         + rel("glossary", "glossaryDocument", "glossary/document.xml"))
+        self.assertEqual(self.unrendered_parts(renamed, relationships), ["word/glossary/document.xml"])
+
+    def test_customxml_items_that_may_hold_content_still_warn(self) -> None:
+        bibliography = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        source = "<b:Source><b:Tag>Ada43</b:Tag><b:SourceType>Book</b:SourceType><b:Title>Notes</b:Title></b:Source>"
+        items = {
+            "a filled bibliography": f'<b:Sources xmlns:b="{bibliography}">{source}</b:Sources>',
+            "another data store": '<p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties"/>',
+            "a Sources root in another namespace": '<b:Sources xmlns:b="urn:example:sources"/>',
+            "an unparseable store": f'<b:Sources xmlns:b="{bibliography}">',
+        }
+        for case, item in items.items():
+            with self.subTest(case=case):
+                extra = {"customXml/item1.xml": item, "customXml/_rels/item1.xml.rels": props_rels,
+                         "customXml/itemProps1.xml": "<ds:datastoreItem xmlns:ds='urn:example:ds'/>"}
+                self.assertEqual(self.unrendered_parts(extra), ["customXml/item1.xml", "customXml/itemProps1.xml"])
+        # An empty bibliography store's item properties are quiet only through its relationship.
+        unrelated = {"customXml/item1.xml": f'<b:Sources xmlns:b="{bibliography}"/>', "customXml/itemProps2.xml": "<props/>"}
+        self.assertEqual(self.unrendered_parts(unrelated), ["customXml/itemProps2.xml"])
+        # Other parts Word does not render keep warning.
+        kept = {"word/customizations.xml": "<customizations/>", "word/vbaProject.bin": "macros",
+                "word/activeX/activeX1.xml": "<ax/>", "word/ink/ink1.xml": "<ink/>", "word/media/image1.png": "png"}
+        self.assertEqual(self.unrendered_parts(kept), sorted(kept))
+
     def test_unresolvable_lists_are_unknown_with_a_warning(self) -> None:
         unknown = {"level": 0, "format": "unknown", "text": "", "start": 0}
         cases = {

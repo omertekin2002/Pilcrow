@@ -44,6 +44,18 @@ M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
 W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
 NS = {"w": W}
+# Word's bibliography store, a customXml item Word writes into every document; empty unless the
+# document cites sources (b:Source entries).
+BIBLIOGRAPHY = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+# Package parts that hold no document content, so they are neither rendered nor warned about:
+# settings, fonts and themes, Word 2010's compatibility copy of the styles, and the co-authoring
+# identities of comment authors (whose names each comment already records).
+QUIET_PARTS = frozenset({"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml",
+                         "word/stylesWithEffects.xml", "word/people.xml"})
+QUIET_RELATIONSHIPS = frozenset({"stylesWithEffects", "people"})
+# A glossary (building blocks) document's own support parts; the glossary document itself holds
+# content and still warns.
+GLOSSARY_SUPPORT = frozenset({"settings", "webSettings", "fontTable", "styles", "stylesWithEffects", "theme"})
 # Image references: DrawingML blips (r:embed internal, r:link external), the SVG copy
 # Word stores in a blip's extension list, and legacy VML image data.
 BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
@@ -2607,8 +2619,13 @@ class Reader:
     def linked_parts(self, part: str) -> list[str]:
         """The package parts ``part`` relates to, without failing on relationships no rendered
         story reads: an unreadable or escaping relationship simply links nowhere here."""
+        return [target for _, target in self.typed_links(part)]
+
+    def typed_links(self, part: str) -> list[tuple[str, str]]:
+        """(relationship type, target part) for each package part ``part`` relates to, read as
+        leniently as ``linked_parts``."""
         if part in self.part_rels:
-            return [target for _, target, external in self.part_rels[part].values() if not external]
+            return [(kind, target) for kind, target, external in self.part_rels[part].values() if not external]
         path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
         if path not in self.names:
             return []
@@ -2616,13 +2633,38 @@ class Reader:
             rels = self.xml(path)
         except DocumentError:
             return []
-        targets = []
+        links = []
         for rel in rels:
             if rel.get("TargetMode") != "External":
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
                 if not target.startswith("../"):
-                    targets.append(target)
-        return targets
+                    links.append((rel.get("Type", "").rsplit("/", 1)[-1], target))
+        return links
+
+    def quiet_parts(self, main_rels: Relationships) -> set[str]:
+        """Parts that hold no document content beyond the always-quiet ``QUIET_PARTS``: those
+        ``word/document.xml`` relates to as Word 2010 styles or people, a glossary document's
+        own support parts, and empty Word bibliography stores with their item properties."""
+        quiet = {target for kind, target, external in main_rels.values()
+                 if kind in QUIET_RELATIONSHIPS and not external}
+        glossaries = {target for kind, target, external in main_rels.values()
+                      if kind == "glossaryDocument" and not external}
+        for glossary in glossaries | ({"word/glossary/document.xml"} & self.names):
+            quiet.update(target for kind, target in self.typed_links(glossary) if kind in GLOSSARY_SUPPORT)
+        quiet.update(name for name in self.names if name.startswith("word/glossary/theme/")
+                     or (posixpath.dirname(name) == "word/glossary"
+                         and posixpath.splitext(posixpath.basename(name))[0] in GLOSSARY_SUPPORT))
+        quiet -= glossaries
+        for name in sorted(self.names):
+            if posixpath.dirname(name) == "customXml" and re.fullmatch(r"item\d+\.xml", posixpath.basename(name)):
+                try:
+                    root = self.xml(name)
+                except DocumentError:
+                    continue  # an unreadable store may hold sources, so it still warns
+                if root.tag == f"{{{BIBLIOGRAPHY}}}Sources" and root.find(f"{{{BIBLIOGRAPHY}}}Source") is None:
+                    quiet.add(name)
+                    quiet.update(target for kind, target in self.typed_links(name) if kind == "customXmlProps")
+        return quiet
 
     def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
         """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
@@ -2765,10 +2807,11 @@ class Reader:
         if unshown:
             kept = self.reachable(["word/document.xml"], unshown)
             supported.update(self.reachable(unshown, set()) - kept)
+        quiet = self.quiet_parts(main_rels)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
-            if name in {"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml"} or name.startswith("word/theme/"):
+            if name in QUIET_PARTS or name in quiet or name.startswith("word/theme/"):
                 continue
             self.warn(f"Unrendered package part: {name}; changes to its content are not compared.")
         # A note no shown reference uses (a later note with the same ID never is) still shows,
