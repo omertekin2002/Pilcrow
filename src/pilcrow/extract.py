@@ -96,6 +96,27 @@ DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds"
 OLE_OBJECT = "{urn:schemas-microsoft-com:office:office}OLEObject"
 # Shape content that a rendered text box still leaves out of the prose.
 UNRENDERED_SHAPE_PARTS = frozenset({"pic", "chart", "relIds", "imagedata"})
+# A shape that holds no text: a DrawingML shape (wps:wsp, connectors included) with no text box,
+# picture fill or ink, or a legacy VML shape holding only presentation markup (VML_SHAPE_PARTS),
+# with no text box, picture, image fill or WordArt. It shows in prose as a [Shape: <alt text>] line.
+WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+WPS_SHAPE = f"{{{WPS}}}wsp"
+# What makes a DrawingML shape more than a textless shape: a text box (or a linked box's
+# continuation) and a picture fill.
+WPS_CONTENT = frozenset({f"{{{WPS}}}txbx", f"{{{WPS}}}linkedTxbx", f"{{{W}}}txbxContent", BLIP, SVG_BLIP})
+VML_SHAPES = frozenset(f"{{{VML}}}{name}" for name in
+                       ("rect", "roundrect", "oval", "line", "polyline", "arc", "curve", "shape"))
+OFFICE = "urn:schemas-microsoft-com:office:office"
+VML_SHAPE_PARTS = (frozenset(f"{{{VML}}}{name}" for name in ("fill", "stroke", "shadow", "path", "formulas", "f",
+                                                              "handles", "h"))
+                   | frozenset(f"{{{OFFICE}}}{name}" for name in ("lock", "extrusion", "callout", "skew", "complex", "fill",
+                                                               "left", "top", "right", "bottom", "column"))
+                   | frozenset(f"{{{W10}}}{name}" for name in ("wrap", "anchorlock", "bordertop", "borderleft",
+                                                                "borderright", "borderbottom")))
+# A VML element attribute that points at an image part or file.
+VML_REFERENCES = frozenset({f"{{{R}}}id", O_RELID, "src"})
+SHAPE_NOTE = ("Shapes without text are shown as [Shape] lines with their alt text; "
+              "their kind, size, position and formatting are not compared.")
 TEXT_BOX_NOTE = ("Text box text is shown in [Text box] blocks after its anchoring paragraph; "
                  "position, anchoring, wrapping and shape formatting are not compared.")
 # A SmartArt diagram's data model (the r:dm part): its points, and the parOf connections
@@ -895,6 +916,69 @@ def picture_shapes(node: Element) -> list[Element]:
     return list(node.iter(PICTURE)) if node.tag == w("drawing") else [child for child in node if child.tag == VML_SHAPE]
 
 
+def textless_drawing(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing whose every graphic holds only DrawingML shapes (wps:wsp,
+    connectors included) with no text box, linked text box, picture fill or ink."""
+    if node.tag != w("drawing"):
+        return False
+    frames = list(node.iter(GRAPHIC_DATA))
+    return (bool(frames) and all(len(frame) and all(item.tag == WPS_SHAPE for item in frame) for frame in frames)
+            and not any(item.tag in WPS_CONTENT or item.tag.endswith("}contentPart") for item in node.iter()))
+
+
+def vml_textless(node: Element) -> bool:
+    """Whether every element below ``node`` is VML presentation markup (VML_SHAPE_PARTS) that points
+    at no image, and no v:fill below it is an image fill."""
+    for part in node.iter():
+        if part is node:
+            continue
+        if part.tag not in VML_SHAPE_PARTS or any(key in part.attrib for key in VML_REFERENCES):
+            return False
+        if part.tag == VML_FILL and part.get("type") in {"frame", "tile", "pattern"}:
+            return False
+    return True
+
+
+def textless_pict(node: Element) -> bool:
+    """Whether ``node`` is a w:pict holding only shape types and at least one VML shape (v:rect,
+    v:line, v:shape, …, a horizontal line included) with no text box, picture, image fill or
+    WordArt: nothing below them but presentation markup (see vml_textless)."""
+    if node.tag != w("pict"):
+        return False
+    shapes = [child for child in node if child.tag != VML_SHAPETYPE]
+    return (bool(shapes) and all(shape.tag in VML_SHAPES and not any(key in shape.attrib for key in VML_REFERENCES)
+                                 for shape in shapes)
+            and all(vml_textless(child) for child in node))
+
+
+def textless_shape(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing or w:pict holding only shapes without text."""
+    return textless_drawing(node) or textless_pict(node)
+
+
+def shape_alts(node: Element, alt: AltText = ("", "")) -> Iterator[AltText]:
+    """The alt text of each shape in a textless_shape element, in document order: a drawing's
+    wp:docPr, a VML shape's alt."""
+    alt = alt_text(node, alt)
+    if node.tag == WPS_SHAPE or node.tag in VML_SHAPES:
+        yield alt
+        return
+    for child in node:
+        yield from shape_alts(child, alt)
+
+
+def bracket_label(description: str, title: str) -> str:
+    """An alt text label for a [Kind: label] line: the description, else the title, with ``\\``
+    and ``]`` escaped."""
+    return (description or title).replace("\\", "\\\\").replace("]", "\\]")
+
+
+def shape_line(alt: AltText) -> str:
+    """A shape's prose: ``[Shape: <label>]`` from its alt text (see bracket_label), or ``[Shape]``."""
+    label = bracket_label(*alt)
+    return f"[Shape: {label}]" if label else "[Shape]"
+
+
 def branch_drawings(branch: Element) -> list[Element] | None:
     """The drawings of an mc:AlternateContent copy holding only w:drawing and w:pict elements
     (directly or in w:r runs with no other content than w:rPr), else None."""
@@ -919,7 +1003,7 @@ def picture_line(entry: dict[str, Any]) -> str:
     text, else its alt title, with ``\\`` and ``]`` escaped, and left out when it has neither."""
     sha = entry.get("sha256")
     kind = sha[:8] if sha else "linked" if "target" in entry else "missing"
-    label = (entry.get("alt") or entry.get("alt_title") or "").replace("\\", "\\\\").replace("]", "\\]")
+    label = bracket_label(entry.get("alt") or "", entry.get("alt_title") or "")
     return f"[Image {kind}: {label}]" if label else f"[Image {kind}]"
 
 
@@ -1336,16 +1420,31 @@ class Reader:
                 self.warn(IMAGE_NOTE)
         return found
 
-    def picture_drawings(self, node: Element) -> list[Element] | None:
-        """The drawings of a w:drawing that holds only pictures or a w:pict that holds only VML
-        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings (directly
-        or in picture-only runs); None for anything else."""
+    def drawings_of(self, node: Element, kind: Callable[[Element], bool]) -> list[Element] | None:
+        """The drawings of a w:drawing or w:pict that ``kind`` accepts, or of an mc:AlternateContent
+        whose chosen copy holds only such drawings (directly or in runs with nothing else but
+        w:rPr); None for anything else."""
         if node.tag in {w("drawing"), w("pict")}:
             drawings: list[Element] | None = [node]
         else:
             copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
             drawings = None if copy is None else branch_drawings(copy)
-        return drawings if drawings and all(picture_only(drawing) for drawing in drawings) else None
+        return drawings if drawings and all(kind(drawing) for drawing in drawings) else None
+
+    def picture_drawings(self, node: Element) -> list[Element] | None:
+        """The drawings of a w:drawing that holds only pictures or a w:pict that holds only VML
+        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings (directly
+        or in picture-only runs); None for anything else."""
+        return self.drawings_of(node, picture_only)
+
+    def shape_prose(self, node: Element) -> str | None:
+        """The shape lines of a w:drawing or w:pict holding only shapes without text, or of an
+        mc:AlternateContent whose chosen copy holds only such drawings, joined by a space in
+        document order; None for anything else, which keeps its placeholder."""
+        drawings = self.drawings_of(node, textless_shape)
+        if drawings is None:
+            return None
+        return " ".join(shape_line(alt) for drawing in drawings for alt in shape_alts(drawing)) or None
 
     def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
         """The picture lines of a w:drawing that holds only pictures or a w:pict that holds only VML
@@ -1933,6 +2032,11 @@ class Reader:
         if local in {"drawing", "pict", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
             # Marked, like an equation, so sentence splitting never breaks a picture line.
             return self.unformatted_emit(MATH_START + pictures + MATH_END, pictures)
+        if local in {"drawing", "pict", "AlternateContent"} and (shapes := self.shape_prose(node)) is not None:
+            # Marked like a picture line; its markup is not audited (see audit), so the note covers it.
+            if not self.hiding():
+                self.warn(SHAPE_NOTE)
+            return self.unformatted_emit(MATH_START + shapes + MATH_END, shapes)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
@@ -2555,7 +2659,11 @@ class Reader:
             visible = self.deleted_content(child) or visible
         return visible
 
-    def audit(self, tree: Element) -> None:
+    def audit(self, tree: Element, rendered: bool = True) -> None:
+        """Warn for markup in ``tree`` that prose and metadata do not represent. ``rendered`` is
+        False for a part whose prose is never rendered (comments, read as raw text), where shapes
+        without text show no [Shape] line and so keep their warnings."""
+        shape_wrappers = frozenset({w("drawing"), w("pict")}) if rendered else frozenset()
         # This small allowlist is intentionally conservative: unknown constructs warn.
         known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText delInstrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
@@ -2595,14 +2703,17 @@ class Reader:
             if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None:
                 if len(copy) and all(self.recognised_drawing(child) for child in copy):
                     return  # the copy whose images and objects are recorded holds only recognised graphics
-                if (drawings := branch_drawings(copy)) is not None and all(picture_only(drawing) for drawing in drawings):
+                if (drawings := branch_drawings(copy)) is not None and (
+                        all(picture_only(drawing) for drawing in drawings)
+                        or (rendered and all(textless_shape(drawing) for drawing in drawings))):
                     for child in copy:
                         if child.tag == w("r"):
                             for prop in child.findall("w:rPr", NS):
                                 visit(prop, math)
-                    return  # a picture-only copy (including picture-only runs) shows its pictures in prose
-            if self.recognised_drawing(node) or (picture_pict(node) and not placeholder):
-                return  # inline() notes the picture, chart or diagram; its wrapper adds nothing
+                    return  # a picture-only or shape-only copy (including such runs) shows its lines in prose
+            if self.recognised_drawing(node) or (
+                    (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))) and not placeholder):
+                return  # inline() notes the picture, chart, diagram or shape; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
                 # A rendered text box: audit its Word content, not the shape markup around it.
                 # inline() warns for pictures or charts that share the shape.
@@ -2853,7 +2964,7 @@ class Reader:
             supported.add(part)
             tree = note_trees[part] if part in note_trees else self.xml(part)
             if kind == "comments":
-                self.audit(tree)
+                self.audit(tree, rendered=False)
                 for comment in tree:
                     entry: dict[str, str | int | bool | None] = {
                         "kind": "comment", "author": attr(comment, "author"),

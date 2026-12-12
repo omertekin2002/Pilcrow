@@ -1023,7 +1023,11 @@ swapping a picture or editing its alt text changes one prose line, and `review
 picture watermarks and documents converted from `.doc`) read the same way, with
 their shape's alt text as the label. Pixels, size, position, and cropping are not
 compared, and pictures in groups, canvases, and shapes, and VML WordArt, groups,
-shapes with an image fill, and OLE object previews, keep their placeholder. Every image is also recorded in
+shapes with an image fill, and OLE object previews, keep their placeholder. A shape
+that holds no text, such as an arrow, a line, Word's horizontal line or the empty
+rectangle Word pastes for an image it could not fetch, shows where it sits as
+`[Shape: <alt text>]`, or just `[Shape]`; its kind, size, position, and formatting
+are not compared. Every image is also recorded in
 metadata by content hash, with its alt text, so swapping, adding, removing, or
 reordering one, or editing its alt text, makes companions stale. Embedded objects
 are not rendered. Legacy VML WordArt is not rendered either; its text is recorded

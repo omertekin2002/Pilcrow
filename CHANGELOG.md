@@ -73,6 +73,21 @@ covers them all.
   stale. In a sample of 60 Word documents re-saved by LibreOffice, 57 now review
   clean, up from 35
   ([#174](https://github.com/omertekin2002/Pilcrow/issues/174)).
+- A shape that holds no text now shows in prose as `[Shape: <alt text>]`, or
+  `[Shape]` without alt text, instead of `[Unsupported drawing]`,
+  `[Unsupported pict]` or `[Unsupported AlternateContent]` and the warnings its
+  markup gave (`Unsupported drawing`, `Unsupported Word construct drawing`, and an
+  `Unsupported XML construct …` warning for each kind of element in it). This
+  covers the empty rectangle Word pastes for an image it could not fetch (its alt
+  text is the image URL), arrows and connectors, plain rectangles, ovals and lines,
+  and Word's horizontal line. One coverage warning says their kind, size, position
+  and formatting are not compared. A horizontal line reads `[Shape]` too, so a
+  LibreOffice save without edits, which turns it into a DrawingML rectangle and
+  writes the shape's markup differently, no longer changes the prose or the
+  warnings. Groups, canvases, WordArt, ink, ActiveX controls and shapes mixed with
+  a picture, chart or text box keep their placeholder, and a shape in a comment,
+  whose text is read without it, keeps its warnings
+  ([#176](https://github.com/omertekin2002/Pilcrow/issues/176)).
 
 ### Upgrading
 
@@ -102,6 +117,10 @@ covers them all.
   can change and the companions go stale once. Prose is unchanged. Documents where
   no two used `w:num`s share an abstract numbering produce byte-identical
   companions.
+- Documents with a shape that holds no text: its placeholder becomes a `[Shape]`
+  line, and the `.meta.json` `warnings` list loses its `Unsupported …` entries and
+  gains the shape coverage warning, so their companions go stale once. Other
+  documents produce byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
 

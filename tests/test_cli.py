@@ -4369,8 +4369,9 @@ class RecognisedConstructTests(unittest.TestCase):
         group = (f'<wpg:wgp xmlns:wpg="{WPG}"><wpg:cNvGrpSpPr/><wpg:grpSpPr/><pic:pic xmlns:pic="{PIC}"><pic:blipFill>'
                  '<a:blip r:embed="img"/></pic:blipFill></pic:pic></wpg:wgp>')
         chartex = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+        # A drawing holding only a shape without a text box is a [Shape] line since #176
+        # (test_images.ShapeLineTests); next to a chart it still warns.
         others = {
-            "a shape without a text box": (WPS, shape, "wsp"),
             "a grouped picture": (WPG, group, "wgp"),
             "a chartex chart": (chartex, f'<cx:chart xmlns:cx="{chartex}" r:id="chart"/>', "chart"),
             "a chart next to a shape": (C, f'<c:chart xmlns:c="{C}" r:id="chart"/>{shape}', "wsp"),
