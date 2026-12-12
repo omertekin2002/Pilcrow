@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1421,7 +1422,9 @@ class CLITests(unittest.TestCase):
         self.write_lists(body, numbering(
             abstract_num("0", level(0, "decimal", "%1."), level(2, "lowerRoman", "%3.")),
             abstract_num("1", level(0), level(1, "bullet", "o")),
-            num("3", "1"), num("5", "1"), num("7", "0"), num("9", "1"),
+            # Its own abstract numbering: a w:num that shared 1 without overrides would continue list 2.
+            abstract_num("2", level(0)),
+            num("3", "1"), num("5", "2"), num("7", "0"), num("9", "1"),
         ), extra=extra, relationships=relationships)
         self.cli("export", "essay.docx")
         self.assertEqual(self.exported_lists(), [
@@ -1487,6 +1490,124 @@ class CLITests(unittest.TestCase):
                 write("1", "2", "1", "2")
                 self.cli("export", "essay.docx")
                 self.assertEqual(self.exported(), before)
+
+    def write_numbered(self, name: str, items: list[tuple[str, str, int]], *definitions: str,
+                       between: dict[int, str] | None = None) -> Path:
+        """A DOCX of ``items`` (text, numId, ilvl), with a plain paragraph before item ``i`` for each ``between`` entry."""
+        body = paragraph("Intro.") + "".join((paragraph((between or {})[i]) if i in (between or {}) else "")
+                                             + list_item(text, num_id, ilvl) for i, (text, num_id, ilvl) in enumerate(items))
+        path = self.root / name
+        make_docx(path, body, extra={"word/numbering.xml": numbering(*definitions)}, relationships=NUMBERING_REL)
+        return path
+
+    def list_signature(self, path: Path) -> str:
+        from pilcrow.extract import extract
+
+        meta = json.loads(extract(path).outputs()[".meta.json"])
+        return json.dumps({"lists": meta["lists"], "list_runs": meta["list_runs"]}, sort_keys=True)
+
+    # A numbered list whose second level reads 4.1., restarted later, as Word writes it: one w:num
+    # per list, with a startOverride on every level the restart sets.
+    OUTLINE = (level(0, "decimal", "%1.", "4"), level(1, "decimal", "%1.%2."))
+    OUTLINE_ITEMS = [(f"Item {i}.", "1", i % 2) for i in range(6)] + [("Restarted.", "2", 0), ("Restarted two.", "2", 1)]
+
+    def write_outline(self, name: str = "word.docx") -> Path:
+        return self.write_numbered(
+            name, self.OUTLINE_ITEMS, abstract_num("0", *self.OUTLINE),
+            num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'
+                          '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            between={6: "Middle."})
+
+    def test_libreoffice_numbering_rewrites_keep_the_lists(self) -> None:
+        # What LibreOffice 26.2 writes for write_outline on a save without edits (#174): new IDs, a
+        # copy of the abstract numbering, the list's first item alone in a w:num that keeps its
+        # startOverride, the others in one without overrides (the redundant level 1 override is
+        # dropped), and the restarted list's second item back in that override-free w:num, where
+        # Word continues the restarted count.
+        word = self.write_outline()
+        items = [(text, "4" if i == 0 else "5" if i == 6 else "1", ilvl)
+                 for i, (text, _, ilvl) in enumerate(self.OUTLINE_ITEMS)]
+        resaved = self.write_numbered(
+            "resaved.docx", items, abstract_num("1", *self.OUTLINE), abstract_num("2", *self.OUTLINE),
+            num("1", "1"), num("2", "2"),
+            num("4", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'),
+            num("5", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            between={6: "Middle."})
+        self.assertEqual(self.list_signature(resaved), self.list_signature(word))
+        self.assertEqual(json.loads(self.list_signature(word))["list_runs"], [
+            {"list": 1, "part": "word/document.xml", "level": i % 2, "items": 1} for i in range(6)
+        ] + [{"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
+             {"list": 2, "part": "word/document.xml", "level": 1, "items": 1}])
+        result = self.cli("review", word, resaved)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Lists:", result.stdout)
+
+    @unittest.skipIf(shutil.which("soffice") is None, "needs LibreOffice (soffice)")
+    def test_a_libreoffice_round_trip_keeps_the_lists(self) -> None:
+        word = self.write_outline()
+        out = self.root / "out"
+        subprocess.run(["soffice", f"-env:UserInstallation={(self.root / 'profile').as_uri()}", "--headless",
+                        "--convert-to", "docx", "--outdir", str(out), str(word)],
+                       capture_output=True, timeout=180, check=True)
+        env = {**os.environ, "PYTHONPATH": str(PROJECT / "src")}
+        result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(word), str(out / "word.docx")],
+                                capture_output=True, text=True, timeout=60, cwd=self.root, env=env)
+        self.assertIn("Prose: no changes", result.stdout, result.stderr)
+        self.assertNotIn("Lists:", result.stdout)
+
+    def test_list_changes_a_reader_sees_stay_stale(self) -> None:
+        def definitions(*, start: str = "1", bullet: tuple[str, str] = ("bullet", "•"), sub: str = "%1.%2.",
+                        paren: str = "%1.%2)") -> tuple[str, ...]:
+            return (abstract_num("0", level(0, "decimal", "%1.", start), level(1, "decimal", sub)),
+                    abstract_num("1", level(0, *bullet)),
+                    abstract_num("2", level(0, "decimal", "%1.")),
+                    num("1", "0"), num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+                    num("3", "1"), num("4", "2"),
+                    num("5", "0", f'<w:lvlOverride w:ilvl="1">{level(1, "decimal", paren)}</w:lvlOverride>'))
+
+        base = [("One.", "1", 0), ("Two.", "1", 0), ("Bullet.", "3", 0), ("Three.", "1", 0),
+                # A later w:num replaces level 1; the plain item after it shows the abstract level 1.
+                ("Paren.", "5", 1), ("After paren.", "1", 1)]
+
+        def moved(index: int, num_id: str | None = None, ilvl: int | None = None) -> list[tuple[str, str, int]]:
+            items = list(base)
+            text, old_num, old_level = items[index]
+            items[index] = (text, num_id or old_num, old_level if ilvl is None else ilvl)
+            return items
+
+        restarted = moved(3, "2")
+        cases = {
+            "restart numbering": (base, definitions(), restarted, definitions()),
+            "continue numbering": (restarted, definitions(), base, definitions()),
+            "start value": (base, definitions(), base, definitions(start="3")),
+            "bullet to number": (base, definitions(), base, definitions(bullet=("decimal", "%1."))),
+            "level text in a later w:num's override": (base, definitions(), base, definitions(paren="%1.%2]")),
+            "level text only the item after that w:num shows": (base, definitions(), base, definitions(sub="%1-%2")),
+            "another abstract numbering": (base, definitions(), moved(1, "4"), definitions()),
+            "another level": (base, definitions(), moved(1, ilvl=1), definitions()),
+        }
+        for label, (old_items, old_definitions, new_items, new_definitions) in cases.items():
+            with self.subTest(label):
+                old = self.write_numbered("old.docx", old_items, *old_definitions)
+                new = self.write_numbered("new.docx", new_items, *new_definitions)
+                self.assertNotEqual(self.list_signature(old), self.list_signature(new))
+                shutil.copyfile(old, self.root / "essay.docx")
+                self.cli("export", "essay.docx")
+                shutil.copyfile(new, self.root / "essay.docx")
+                self.cli("check", "essay.docx", code=1)
+                self.assertIn("Lists:", self.cli("review", old, new, code=1).stdout)
+
+    def test_w_nums_without_overrides_on_one_abstract_numbering_are_one_list(self) -> None:
+        definitions = (abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"), num("2", "0"))
+        old = self.write_numbered("old.docx", [("One.", "1", 0), ("Two.", "1", 0), ("Three.", "1", 0)], *definitions)
+        new = self.write_numbered("new.docx", [("One.", "1", 0), ("Two.", "2", 0), ("Three.", "1", 0)], *definitions)
+        self.assertEqual(self.list_signature(new), self.list_signature(old))
+        self.assertEqual(json.loads(self.list_signature(new))["list_runs"],
+                         [{"list": 1, "part": "word/document.xml", "level": 0, "items": 3}])
+        result = self.cli("review", old, new)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Lists:", result.stdout)
 
     def test_custom_formats_notes_cells_and_odd_values(self) -> None:
         def custom(pattern: str) -> str:

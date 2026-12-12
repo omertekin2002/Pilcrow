@@ -59,6 +59,20 @@ covers them all.
   inserted through Insert ▸ Field and LibreOffice drops; it only keeps the result's
   manual formatting when the field updates. Other format switches still count
   ([#172](https://github.com/omertekin2002/Pilcrow/issues/172)).
+- Re-saving a Word document in LibreOffice without edits no longer reports list
+  changes. LibreOffice renumbers the numbering definitions and splits one list's
+  items across two `w:num`s that share one `w:abstractNum`, the first keeping its
+  `startOverride` and the second without one, which Word numbers as one list. In
+  `.meta.json`, a list is now Word's numbering instance instead of the raw
+  `numId`: items of `w:num`s on one abstract numbering continue one list, and a
+  `w:num` with a `startOverride` or a replacement level starts a new one where it
+  is first used, as Word restarts the count there. An item whose level shows a
+  different format from its list's starts a new list too, so no visible change is
+  hidden. Word's Restart and Continue numbering, start values, bullet ↔ number
+  changes, level text and moves between lists or levels still make companions
+  stale. In a sample of 60 Word documents re-saved by LibreOffice, 57 now review
+  clean, up from 35
+  ([#174](https://github.com/omertekin2002/Pilcrow/issues/174)).
 
 ### Upgrading
 
@@ -82,6 +96,12 @@ covers them all.
   changes, so their companions go stale once. Prose is unchanged.
 - Documents with an empty header or footer block that no longer shows (see
   Fixed): their `.prose.md` loses that `(empty)` block and goes stale once.
+- Documents where two or more used `w:num`s share one `w:abstractNum`, which
+  covers many Word documents with a restarted or continued list: items Word counts
+  in one list now share one entry, so their `.meta.json` `lists` and `list_runs`
+  can change and the companions go stale once. Prose is unchanged. Documents where
+  no two used `w:num`s share an abstract numbering produce byte-identical
+  companions.
 
 ## v0.1.16 — 2026-12-10
 
