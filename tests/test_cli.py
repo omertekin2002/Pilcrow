@@ -3598,6 +3598,263 @@ class SymbolTextTests(unittest.TestCase):
         self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
 
 
+FONT_TABLE_REL = f'<Relationship Id="fonts" Type="{R}/fontTable" Target="fontTable.xml"/>'
+
+
+def font_table(*fonts: tuple[str, str | None]) -> str:
+    """A word/fontTable.xml listing each (name, w:charset value or None for no w:charset)."""
+    entries = "".join(f'<w:font w:name="{escape(name)}">'
+                      + ("" if charset is None else f'<w:charset w:val="{charset}"/>') + "</w:font>"
+                      for name, charset in fonts)
+    return f'<w:fonts xmlns:w="{W}">{entries}</w:fonts>'
+
+
+def spelled(text: str, font: str = "Times New Roman", *, lower: bool = False) -> str:
+    """``text`` written one w:sym per character, as text pasted from some legal databases arrives."""
+    return "".join(symbol(f"{ord(c):04x}" if lower else f"{ord(c):04X}", font) for c in text)
+
+
+class TextFontSymbolTests(unittest.TestCase):
+    """A w:sym in an ordinary text font reads as its character, and an empty w:pict as nothing (#180)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-textsym-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def outputs(self, body: str, **options: Any) -> dict[str, bytes]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        return extract(self.path).outputs()
+
+    def assert_text_only(self, meta: dict[str, Any]) -> None:
+        self.assertNotIn("objects", meta)
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w], meta["warnings"])
+
+    def test_a_paragraph_spelled_in_symbols_reads_as_its_words(self) -> None:
+        words = "Bu taraıfın şartı geçerli. Next one."
+        mixed = (run("Kanun: ") + spelled(words[:12]) + spelled(words[12:], lower=True)
+                 + run(" ends here."))
+        prose, meta = self.extract(f"<w:p>{mixed}</w:p>")
+        self.assertEqual(prose, f"Kanun: {words.split('. ')[0]}.\nNext one. ends here.\n")
+        self.assert_text_only(meta)
+        # A symbol joins the w:t text next to it into one word.
+        prose, _ = self.extract(f"<w:p>{run('tara')}{spelled(chr(0x131))}{run('f')}</w:p>")
+        self.assertEqual(prose, "taraıf\n")
+
+    def test_the_same_paragraph_as_w_t_text_gives_the_same_companions(self) -> None:
+        text = "The tıme has come. Aşık  veysel’s line."
+        for lower in (False, True):
+            with self.subTest(lower=lower):
+                sym = self.outputs(f"<w:p>{spelled(text, lower=lower)}</w:p>"
+                                   f"<w:p>{run('Plain ')}{spelled('x')}</w:p>")
+                plain = self.outputs(f"<w:p>{''.join(run(c) for c in text)}</w:p>"
+                                     f"<w:p>{run('Plain ')}{run('x')}</w:p>")
+                self.assertEqual(sym, plain)
+
+    def test_the_font_table_decides_which_fonts_are_symbol_fonts(self) -> None:
+        cases = [
+            # (font, font table entries, mapped)
+            ("Times New Roman", None, True),
+            ("Calibri", None, True),
+            ("Wingdings", None, False),
+            ("wingdings 2", None, False),
+            ("Webdings", None, False),
+            ("Marlett", None, False),
+            ("MT Extra", None, False),
+            ("Zapf Dingbats", None, False),
+            ("ZapfDingbats", None, False),
+            ("Pi Font", [("Pi Font", "02")], False),
+            ("pi font", [("PI FONT", "02")], False),
+            ("Times New Roman", [("Times New Roman", "A2")], True),
+            ("Times New Roman", [("Times New Roman", "00")], True),
+            ("Times New Roman", [("Times New Roman", "02")], False),
+            ("Wingdings", [("Wingdings", "00")], True),
+            ("Wingdings", [("Wingdings", None)], False),
+            ("Custom", [("Custom", None)], True),
+            ("Custom", [("Other", "02")], True),
+            # The first entry of a name wins.
+            ("Twice", [("Twice", "02"), ("Twice", "A2")], False),
+        ]
+        for font, table, mapped in cases:
+            for related in (True, False):
+                with self.subTest(font=font, table=table, related=related):
+                    options: dict[str, Any] = {}
+                    if table is not None:
+                        options = {"extra": {"word/fontTable.xml": font_table(*table)},
+                                   "relationships": FONT_TABLE_REL if related else ""}
+                    prose, meta = self.extract(f"<w:p>{run('Mark ')}{symbol('0041', font)}</w:p>", **options)
+                    if mapped:
+                        self.assertEqual(prose, "Mark A\n")
+                        self.assert_text_only(meta)
+                    else:
+                        self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                        self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                        self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml",
+                                                            "font": font, "char": "0041"}])
+
+    def test_the_related_font_table_wins_over_the_part_name(self) -> None:
+        extra = {"word/fonts2.xml": font_table(("Pi Font", "02")),
+                 "word/fontTable.xml": font_table(("Pi Font", "00"))}
+        relationship = f'<Relationship Id="fonts" Type="{R}/fontTable" Target="fonts2.xml"/>'
+        prose, _ = self.extract(f"<w:p>{symbol('0041', 'Pi Font')}</w:p>", extra=extra, relationships=relationship)
+        self.assertEqual(prose, "[Unsupported sym]\n")
+        # An unreadable font table is no table: only the built-in list decides.
+        broken = {"word/fontTable.xml": "<w:fonts"}
+        prose, _ = self.extract(f"<w:p>{symbol('0041', 'Pi Font')}{symbol('0041', 'Wingdings')}</w:p>",
+                                extra=broken, relationships=FONT_TABLE_REL)
+        self.assertEqual(prose, "A[Unsupported sym]\n")
+
+    def test_symbol_wingdings_and_webdings_are_unchanged(self) -> None:
+        table = {"extra": {"word/fontTable.xml": font_table(("Symbol", "02"), ("Wingdings", "02"))},
+                 "relationships": FONT_TABLE_REL}
+        for options in ({}, table):
+            with self.subTest(options=bool(options)):
+                prose, meta = self.extract(f"<w:p>{symbol()}{symbol('0041')}{symbol('F0FC', 'Wingdings')}"
+                                           f"{symbol('F061', 'Webdings')}{symbol('0100')}</w:p>", **options)
+                self.assertEqual(prose, "αΑ[Unsupported sym][Unsupported sym][Unsupported sym]\n")
+                self.assertEqual(len(meta["objects"]), 5)
+                self.assertTrue({SYMBOL_NOTE, SYMBOL_WARNING} <= set(meta["warnings"]), meta["warnings"])
+
+    def test_codes_that_name_no_text_keep_the_placeholder(self) -> None:
+        for code in ("F000", "F0E0", "e000", "F8FF", "0009", "0000", "007F", "0085", "D800", "dfff",
+                     "", "XYZ", "00041", "0x41", " 0041"):
+            with self.subTest(code=code):
+                prose, meta = self.extract(f"<w:p>{run('Mark ')}{symbol(code, 'Times New Roman')}</w:p>")
+                self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml",
+                                                    "font": "Times New Roman", "char": code.upper()}])
+        # Short and full-width codes name characters, as Word reads them.
+        prose, meta = self.extract(f"<w:p>{symbol('41', 'Arial')}{symbol('ff21', 'Arial')}{symbol('e9', 'Arial')}</w:p>")
+        self.assertEqual(prose, "AＡé\n")
+        self.assert_text_only(meta)
+
+    def test_tracked_changes_comments_notes_headers_and_text_boxes_read_the_text(self) -> None:
+        body = (f'<w:p>{run("Old ")}<w:ins w:id="1" w:author="Ada">{run("New ")}{spelled("word")}</w:ins>'
+                f'<w:del w:id="2" w:author="Ada"><w:r><w:delText>was </w:delText></w:r>{spelled("gone")}</w:del></w:p>'
+                f'<w:p>{start("3")}{run("Rate ")}{spelled("holds")}{end("3")}</w:p>'
+                + anchored("Box: ", modern_text_box(f"<w:p>{run('In ')}{spelled('box')}</w:p>"))
+                + '<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        extra = {
+            "word/comments.xml": (f'<w:comments xmlns:w="{W}"><w:comment w:id="3" w:author="Ada">'
+                                  f'<w:p>{run("Use ")}{spelled("this")}</w:p></w:comment></w:comments>'),
+            "word/header1.xml": f'<w:hdr xmlns:w="{W}"><w:p>{run("Header ")}{spelled("text")}</w:p></w:hdr>',
+            "word/footnotes.xml": (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p>{run("Note ")}'
+                                   f'{spelled("text")}</w:p></w:footnote></w:footnotes>'),
+        }
+        relationships = (COMMENTS_REL + f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>'
+                         f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>')
+        prose, meta = self.extract(body, extra=extra, relationships=relationships)
+        for line in ("Old New word", "Rate holds", "In box", "Note text", "Header text"):
+            self.assertIn(line, prose)
+        self.assertNotIn("Unsupported", prose)
+        self.assertNotIn("gone", prose)
+        self.assert_text_only(meta)
+        changes = [{key: entry[key] for key in ("kind", "text")} for entry in meta["review"] if entry["kind"] != "comment"]
+        self.assertEqual(changes, [{"kind": "ins", "text": "New word"}, {"kind": "del", "text": "was gone"}])
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["text"], comment["anchor"]), ("Use this", "Rate holds"))
+
+    def test_equations_fields_hidden_text_and_formatting_treat_it_as_run_text(self) -> None:
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a+') + spelled('b') + math_run('=1'))}</w:p>")
+        self.assertEqual(prose, "[Math: a+b=1]\n")
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w], meta["warnings"])
+        # Inside a field nested in another field's code, it is hidden like a w:t.
+        nested = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                  '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{spelled("7")}<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("Shown")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        self.assertEqual(self.extract(nested)[0], "Shown\n")
+        # Hidden (w:vanish) text is included, as it is for w:t, with the same warning.
+        hidden = '<w:r><w:rPr><w:vanish/></w:rPr><w:sym w:font="Arial" w:char="0078"/></w:r>'
+        prose, meta = self.extract(f"<w:p>{run('Seen ')}{hidden}</w:p>")
+        plain_prose, plain_meta = self.extract(f"<w:p>{run('Seen ')}<w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r></w:p>")
+        self.assertEqual((prose, meta["warnings"]), (plain_prose, plain_meta["warnings"]))
+        # Struck and superscript symbols are formatting spans, like the same w:t text.
+        struck = '<w:r><w:rPr><w:strike/></w:rPr><w:sym w:font="Arial" w:char="0078"/></w:r>'
+        _, meta = self.extract(f"<w:p>{run('Value ')}{struck}</w:p>")
+        _, plain_meta = self.extract(f"<w:p>{run('Value ')}<w:r><w:rPr><w:strike/></w:rPr><w:t>x</w:t></w:r></w:p>")
+        self.assertEqual(meta["formatting"], plain_meta["formatting"])
+        self.assertTrue(meta["formatting"])
+
+    def test_a_deleted_table_row_of_spaces_is_not_visible_content(self) -> None:
+        def row(content: str) -> str:
+            return f'<w:tr><w:trPr><w:del w:id="9" w:author="Ada"/></w:trPr><w:tc><w:p>{content}</w:p></w:tc></w:tr>'
+
+        def table(content: str) -> str:
+            return f"<w:tbl><w:tr><w:tc>{paragraph('Kept.')}</w:tc></w:tr>{row(content)}</w:tbl>"
+
+        for sym, text in ((spelled(" "), " "), (spelled("x"), "x"), ("<w:r><w:pict/></w:r>", "")):
+            with self.subTest(sym=sym):
+                as_symbol = self.outputs(table(sym))
+                as_text = self.outputs(table(f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>' if text else ""))
+                self.assertEqual(as_symbol, as_text)
+
+    def test_an_empty_pict_shows_nothing(self) -> None:
+        for pict in ("<w:pict/>", "<w:pict>  \n </w:pict>", "<w:lastRenderedPageBreak/><w:pict/>",
+                     "<w:pict/><w:lastRenderedPageBreak/>"):
+            with self.subTest(pict=pict):
+                with_pict = self.outputs(f"<w:p>{run('Before ')}<w:r>{pict}</w:r>{run('after.')}</w:p>"
+                                         f"<w:p><w:r>{pict}</w:r></w:p>{paragraph('Next.')}")
+                without = self.outputs(f"<w:p>{run('Before ')}{run('after.')}</w:p><w:p/>{paragraph('Next.')}")
+                self.assertEqual(with_pict, without)
+        prose, meta = self.extract(f"<w:p>{run('Text ')}<w:r><w:pict/></w:r></w:p>")
+        self.assertEqual(prose, "Text\n")
+        self.assertFalse([w for w in meta["warnings"] if "pict" in w], meta["warnings"])
+        self.assertEqual(meta["images"], [])
+        self.assertNotIn("objects", meta)
+
+    def test_a_pict_with_content_reads_as_before(self) -> None:
+        contents = {
+            "rect": f'<v:rect xmlns:v="{V}" style="width:10pt;height:10pt"/>',
+            "shape": f'<v:shape xmlns:v="{V}" style="width:10pt;height:10pt"><v:fill/></v:shape>',
+            "group": f'<v:group xmlns:v="{V}"><v:rect style="width:10pt"/><v:oval style="width:10pt"/></v:group>',
+            "control": '<w:control r:id="missing" w:name="Box"/>',
+            "unknown": '<w:future/>',
+        }
+        for name, content in contents.items():
+            with self.subTest(name):
+                prose, meta = self.extract(f"<w:p>{run('Figure ')}<w:r><w:pict>{content}</w:pict></w:r></w:p>")
+                self.assertNotEqual(prose, "Figure\n")
+                self.assertIn("[", prose)
+
+    @unittest.skipIf(shutil.which("soffice") is None, "needs LibreOffice (soffice)")
+    def test_a_libreoffice_round_trip_reviews_clean(self) -> None:
+        root = Path(self.temp.name)
+        word = root / "word.docx"
+        body = (f"<w:p>{run('Madde: ')}{spelled('Bu tara')}{spelled(chr(0x131) + chr(0x15F) + chr(0x11F) + ' son.')}</w:p>"
+                f"<w:p>{run('Line ')}<w:r><w:pict/></w:r>{run('ends.')}</w:p>"
+                f"<w:p><w:r><w:lastRenderedPageBreak/><w:pict/></w:r>{run('Alone.')}</w:p>")
+        make_docx(word, body, extra={"word/fontTable.xml": font_table(("Times New Roman", "A2"))},
+                  relationships=FONT_TABLE_REL)
+        out = root / "out"
+        subprocess.run(["soffice", f"-env:UserInstallation={(root / 'profile').as_uri()}", "--headless",
+                        "--convert-to", "docx", "--outdir", str(out), str(word)],
+                       capture_output=True, timeout=180, check=True)
+        from pilcrow.extract import extract
+
+        original = extract(word)
+        self.assertEqual(original.prose, "Madde: Bu taraışğ son.\n\nLine ends.\n\nAlone.\n")
+        self.assertEqual(extract(out / "word.docx").prose, original.prose)
+        env = {**os.environ, "PYTHONPATH": str(PROJECT / "src")}
+        result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(word), str(out / "word.docx")],
+                                capture_output=True, text=True, timeout=60, cwd=root, env=env)
+        self.assertIn("Prose: no changes", result.stdout, result.stderr)
+        self.assertNotIn("Unsupported", result.stdout)
+        self.assertNotIn("Warnings", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class FormFieldTextTests(unittest.TestCase):
     """Legacy checkbox and dropdown form fields' state as prose, read in process."""
 

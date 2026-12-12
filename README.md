@@ -1050,7 +1050,12 @@ operators, is shown in prose as its Unicode character (`α`, `≤`, `→`), and 
 in `[Math: …]`, tracked-change text, comment text and comment anchors, so changing
 α to β shows in the prose diff. Symbols in other fonts (Wingdings, Webdings, …), and
 Symbol characters whose only Unicode equivalent is in the Private Use Area (the
-bracket and brace pieces), stay `[Unsupported sym]` in prose.
+bracket and brace pieces), stay `[Unsupported sym]` in prose. A `w:sym` in an
+ordinary text font, such as `Times New Roman`, is how text pasted from some legal
+databases arrives, one character at a time; it reads as that character, exactly as
+typed text would, so the passage reads as words and an edit to it shows in the prose
+diff. The document's font table decides which fonts are symbol fonts (see
+[limitations](docs/limitations.md)).
 Strikethrough, double strikethrough, superscript and subscript change what text
 means on the page (a struck clause reads as deleted; `10⁵` is not `105`), so they
 are recorded in metadata as `formatting` entries, each with its kind, text, part,

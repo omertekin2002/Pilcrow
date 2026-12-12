@@ -102,6 +102,26 @@ covers them all.
   the two `Unrendered package part` warnings per control (its `activeX` part and
   binary part), and its preview picture no longer warns as an unrendered part
   ([#178](https://github.com/omertekin2002/Pilcrow/issues/178)).
+- A `w:sym` in an ordinary text font now reads as the character its code names.
+  Some documents hold whole passages written one `w:sym` per character in a normal
+  font (`<w:sym w:font="Times New Roman" w:char="0065"/>` for `e`), which is how
+  text pasted from some legal databases arrives. Word shows the words; Pilcrow
+  showed one `[Unsupported sym]` per character, so a quoted regulation read as a
+  line of placeholders and an edit to it made `check` stale without showing what
+  changed. Such a symbol is now text, like the same character in a `w:t`: it joins
+  the words around it in prose, tracked-change text, comment text and anchors and
+  `[Math: …]`, with no warning and no `symbol` entry in `objects`. The document's
+  font table decides which fonts are symbol fonts (`w:charset` `02`), with
+  Symbol, Wingdings, Webdings, Marlett, MT Extra and Zapf Dingbats as symbol
+  fonts when it does not say. The Symbol font's mapping is unchanged, and other
+  symbol fonts, Private Use Area codes in any font (such as `F000`), control
+  characters and malformed codes keep their placeholder
+  ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
+- An empty `<w:pict/>` (no child elements), which Word shows as nothing, now shows
+  nothing in prose instead of `[Unsupported pict]` and two warnings. A LibreOffice
+  save drops it, so such a save without edits no longer changes the prose or the
+  warnings. A `w:pict` with any content reads as before
+  ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
 
 ### Upgrading
 
@@ -141,6 +161,15 @@ covers them all.
   the controls' `Unsupported …` and `Unrendered package part` entries and gains
   the form control coverage warning, so their companions go stale once. Other
   documents produce byte-identical companions.
+- Documents with a `w:sym` in an ordinary text font (one whose code is not in the
+  Private Use Area): its placeholder becomes its character in `.prose.md`, and
+  `.meta.json` loses its `symbol` entry in `objects` (and the `Unsupported sym`
+  warning when no other placeholder symbol is left), so their companions go stale
+  once.
+- Documents with an empty `<w:pict/>`: its `[Unsupported pict]` placeholder leaves
+  `.prose.md`, and `.meta.json` loses its two warnings when no other placeholder
+  picture is left, so their companions go stale once. Other documents produce
+  byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
 
