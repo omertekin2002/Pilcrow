@@ -12,6 +12,7 @@ import json
 import posixpath
 import re
 import struct
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -332,6 +333,13 @@ SYMBOL_FONT: dict[int, str] = {
     0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
 }
 SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
+# Fonts whose characters are glyphs, not the letters their codes name, when the document's font
+# table does not say (w:charset 02, the symbol character set, says so). A w:sym in any other
+# font is text pasted one character at a time, read as that character (see Reader.font_text).
+SYMBOL_FONTS = frozenset(name.casefold() for name in (
+    "Symbol", "Wingdings", "Wingdings 2", "Wingdings 3", "Webdings", "Marlett", "MT Extra",
+    "ZapfDingbats", "Zapf Dingbats"))
+SYMBOL_CHARSET = "02"
 # An equation's text, or a picture line, is held between these marks inside a paragraph until its
 # sentences are split, so neither is ever broken across lines.
 # XML 1.0 text cannot contain either character, so document text never holds them.
@@ -685,6 +693,21 @@ def symbol_text(node: Element) -> str | None:
         return None
     value = int(code, 16)
     return SYMBOL_FONT.get(value - 0xF000 if 0xF020 <= value <= 0xF0FF else value)
+
+
+def text_code(code: str) -> str | None:
+    """The character a w:sym code names as text: a Unicode scalar value (one to four hex digits,
+    any letter case) that is not a control character, a surrogate or in the Private Use Area,
+    where symbol fonts put their glyphs. None otherwise."""
+    if not SYMBOL_CODE.fullmatch(code):
+        return None
+    char = chr(int(code, 16))
+    return None if unicodedata.category(char) in {"Cc", "Cs", "Co"} else char
+
+
+def empty_pict(node: Element) -> bool:
+    """Whether ``node`` is a w:pict with no child elements, which Word shows as nothing."""
+    return node.tag == w("pict") and not len(node)
 
 
 def decimal(value: str) -> int | None:
@@ -1234,6 +1257,9 @@ class Reader:
         self.default_run_properties: dict[str, Any] | None = None
         self.default_styles: dict[str, str] = {}
         self.style_runs: dict[str, dict[str, Any]] = {}
+        # Font name (casefolded) -> its w:charset value in the font table, or None when the table
+        # gives none; the first entry of a name wins. Read when the first w:sym needs it.
+        self.font_charsets: dict[str, str | None] | None = None
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -1298,6 +1324,44 @@ class Reader:
     def warn(self, message: str) -> None:
         self.warnings.add(message)
 
+    def font_table(self) -> dict[str, str | None]:
+        """The font table's character set by font name (casefolded), from the part
+        ``word/document.xml`` relates to as its font table, or ``word/fontTable.xml``.
+
+        A missing or unreadable table is an empty one, so fonts fall back to SYMBOL_FONTS.
+        """
+        if self.font_charsets is None:
+            self.font_charsets = {}
+            targets = [target for kind, target, external in self.relationships("word/document.xml").values()
+                       if kind == "fontTable" and not external]
+            name = next((target for target in sorted(targets) if target in self.names), "word/fontTable.xml")
+            if name in self.names:
+                try:
+                    table = self.xml(name)
+                except DocumentError:
+                    table = None
+                for font in [] if table is None else table.findall("w:font", NS):
+                    charset = font.find("w:charset", NS)
+                    self.font_charsets.setdefault(attr(font, "name").casefold(),
+                                                  None if charset is None else attr(charset, "val"))
+        return self.font_charsets
+
+    def symbol_font(self, font: str) -> bool:
+        """Whether ``font`` draws glyphs rather than the letters its codes name: the font table
+        gives it the symbol character set, or gives no character set and it is in SYMBOL_FONTS."""
+        charset = self.font_table().get(font.casefold())
+        return charset.upper() == SYMBOL_CHARSET if charset is not None else font.casefold() in SYMBOL_FONTS
+
+    def font_text(self, node: Element) -> str | None:
+        """A w:sym's character when it is text written one character at a time: its font is not
+        a symbol font and its code names a character (text_code). None otherwise; the Symbol
+        font's characters are symbol_text's."""
+        font = attr(node, "font")
+        if font.casefold() == "symbol":
+            return None
+        char = text_code(attr(node, "char"))
+        return None if char is None or self.symbol_font(font) else char
+
     def raw_text(self, node: Element) -> str:
         # Start from a local copy of this story's open fields (after a sentinel for any enclosing
         # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
@@ -1344,7 +1408,7 @@ class Reader:
         if node.tag in SPACES:
             return " "
         if node.tag == w("sym"):
-            return symbol_text(node) or ""
+            return self.font_text(node) or symbol_text(node) or ""
         if node.tag == w("ruby"):
             base, guide = ruby_parts(node)
             return with_guide("".join(self.raw_pieces(child, fields) for child in base),
@@ -1517,6 +1581,8 @@ class Reader:
         Like ``image_refs``: text box content is read when the box renders, only one
         copy of an mc:AlternateContent is read, and tracked deletions are skipped.
         """
+        if node.tag == w("sym") and self.font_text(node) is not None:
+            return  # text, like a w:t
         if node.tag in EQUATIONS or node.tag in {w("sym"), w("altChunk"), CHART, DIAGRAM, OLE_OBJECT, CONTROL}:
             yield node
             return
@@ -1727,6 +1793,8 @@ class Reader:
             return re.sub(r"\s", " ", node.text or "")
         if tag in SPACES:
             return " "
+        if tag == w("sym") and (char := self.font_text(node)) is not None:
+            return re.sub(r"\s", " ", char)
         if tag == w("sym"):
             text = symbol_text(node)
             self.warn(SYMBOL_WARNING if text is None else SYMBOL_NOTE)
@@ -2157,6 +2225,11 @@ class Reader:
             return value
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
+        if tag == w("sym") and (char := self.font_text(node)) is not None:
+            # Text written one character at a time in an ordinary font reads as its w:t would.
+            return self.emit(re.sub(r"\s", " ", char))
+        if empty_pict(node):
+            return ""  # Word shows nothing for it
         if tag in EQUATIONS:
             self.record_objects(node)
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
@@ -2807,6 +2880,10 @@ class Reader:
                 visible = True
             elif tag == w("t"):
                 visible = visible or bool((child.text or "").strip())
+            elif tag == w("sym") and (char := self.font_text(child)) is not None:
+                visible = visible or bool(char.strip())
+            elif empty_pict(child):
+                pass
             elif tag == f"{{{MC}}}AlternateContent":
                 branch = self.branch(child)
                 if branch is None:
@@ -2872,6 +2949,8 @@ class Reader:
                             for prop in child.findall("w:rPr", NS):
                                 visit(prop, math)
                     return  # a picture-only or shape-only copy (including such runs) shows its lines in prose
+            if empty_pict(node):
+                return  # Word shows nothing for it, nor does prose
             if self.recognised_drawing(node) or (
                     (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))
                      or (rendered and node.tag in CONTROL_WRAPPERS and form_controls(node))) and not placeholder):
