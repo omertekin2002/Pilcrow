@@ -712,6 +712,20 @@ def number_id(value: str) -> str:
     return value if number is None else str(number)
 
 
+def restarts(num: Element) -> bool:
+    """Whether a w:num restarts its abstract numbering's count: the first w:lvlOverride of some
+    level, the one that applies, holds a startOverride or a replacement w:lvl."""
+    overridden = set()
+    for override in num.findall("w:lvlOverride", NS):
+        number = decimal(attr(override, "ilvl"))
+        if number is None or number < 0 or number in overridden:
+            continue
+        overridden.add(number)
+        if override.find("w:startOverride", NS) is not None or override.find("w:lvl", NS) is not None:
+            return True
+    return False
+
+
 def note_key(reference: Element) -> tuple[str, str]:
     """A footnote or endnote reference's note, as (kind, ID)."""
     kind = "footnote" if reference.tag == w("footnoteReference") else "endnote"
@@ -997,8 +1011,14 @@ class Reader:
         # w:num by numId and w:abstractNum by abstractNumId; the first definition wins.
         self.nums: dict[str, Element] = {}
         self.abstract_nums: dict[str, Element] = {}
-        # Raw numId -> list entry; insertion order is first use, so ordinals ignore raw IDs.
+        # Numbering instance -> list entry; insertion order is first use, so ordinals ignore raw IDs.
         self.lists: dict[str, dict[str, Any]] = {}
+        # Word counts list items per numbering instance, not per numId (see list_instance): each
+        # used numId's abstractNumId (None when unresolvable), the instance each abstractNumId
+        # currently counts in, and each used numId's recorded format per level.
+        self.num_abstracts: dict[str, str | None] = {}
+        self.abstract_instances: dict[str, str] = {}
+        self.level_formats: dict[tuple[str | None, int], dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
         self.list_runs: list[dict[str, Any]] = []
         # List items and explicit line breaks rendered so far, so a table cell holding one keeps
@@ -2295,10 +2315,13 @@ class Reader:
         num_id = self.list_id(props, num)
         if num_id == "0":
             return None  # numbering switched off by a style; nothing to fingerprint
-        key = num_id if num_id is not None else ""
+        found = self.level_formats.get((num_id, level))
+        if found is None:
+            found = self.level_formats[(num_id, level)] = self.list_level(num_id, level)
+        key = self.list_instance(num_id, level, found)
         entry = self.lists.setdefault(key, {"list": len(self.lists) + 1, "part": self.part, "levels": {}})
         if level not in entry["levels"]:
-            entry["levels"][level] = self.list_level(num_id, level)
+            entry["levels"][level] = found
         # The level is part of a run: items of one list can take different formats from their levels
         # without any difference in prose, when the level comes from the paragraph style.
         run = {"list": entry["list"], "part": self.part, "level": level}
@@ -2309,6 +2332,38 @@ class Reader:
             self.list_runs.append({**run, "items": 1})
         recorded: dict[str, Any] = entry["levels"][level]
         return recorded
+
+    def list_instance(self, num_id: str | None, level: int, found: dict[str, Any]) -> str:
+        """The numbering instance an item of ``num_id`` at ``level`` counts in, as a ``lists`` key.
+
+        Word keeps one count per w:abstractNum, so items of different w:num on one abstract
+        numbering continue each other's count. A w:num that restarts it (a startOverride or a
+        replacement w:lvl, in the w:lvlOverride that applies) starts a new instance where it is
+        first used; every other item counts in its abstract numbering's current instance. So the
+        items LibreOffice splits from one w:num into two on save, the second without the first's
+        startOverride, stay one list. An item whose level format differs from the one its instance
+        recorded starts a new instance instead, so the change is not hidden. A w:num without a
+        resolvable definition is its own list, as before.
+        """
+        name = num_id or ""
+        first, restart = name not in self.num_abstracts, False
+        if first:
+            definition = self.nums.get(num_id) if num_id is not None else None
+            reference = definition.find("w:abstractNumId", NS) if definition is not None else None
+            abstract_id = None if reference is None else number_id(attr(reference, "val"))
+            abstract = None if abstract_id is None else self.abstract_nums.get(abstract_id)
+            if definition is None or abstract is None or abstract.find("w:numStyleLink", NS) is not None:
+                abstract_id = None
+            self.num_abstracts[name] = abstract_id
+            restart = definition is not None and restarts(definition)
+        abstract_id = self.num_abstracts[name]
+        if abstract_id is None:
+            return "num:" + name  # an unresolvable definition: one list per numId, as before
+        key = None if first and restart else self.abstract_instances.get(abstract_id)
+        held = self.lists[key]["levels"].get(level) if key is not None else None
+        if key is None or (held is not None and (held["format"], held["text"]) != (found["format"], found["text"])):
+            key = self.abstract_instances[abstract_id] = f"instance:{len(self.lists)}"
+        return key
 
     def list_level(self, num_id: str | None, level: int) -> dict[str, Any]:
         """Resolve w:num -> w:abstractNum -> w:lvl, applying w:lvlOverride."""
