@@ -94,6 +94,17 @@ CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 CHART = f"{{{CHART_NS}}}chart"
 DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds"
 OLE_OBJECT = "{urn:schemas-microsoft-com:office:office}OLEObject"
+# An ActiveX form control, as Word writes each field of a web form pasted into a document: a
+# w:object (or w:pict) holding the control's VML preview (v:shapetype, a v:shape whose
+# v:imagedata is a WMF picture of it) and a w:control whose r:id points at its activeX part
+# (an ax:ocx with its class ID, persistence and properties, and an r:id to its state's binary
+# part). It shows in prose as a [Form control] line; its state is fingerprinted in objects.
+CONTROL = f"{{{W}}}control"
+CONTROL_LINE = "[Form control]"
+CONTROL_NOTE = ("Form controls (ActiveX) are shown as [Form control] lines; their state is fingerprinted, "
+                "not shown, so a changed value makes check stale.")
+ACTIVEX = "http://schemas.microsoft.com/office/2006/activeX"
+CONTROL_WRAPPERS = frozenset({f"{{{W}}}object", f"{{{W}}}pict"})
 # Shape content that a rendered text box still leaves out of the prose.
 UNRENDERED_SHAPE_PARTS = frozenset({"pic", "chart", "relIds", "imagedata"})
 # A shape that holds no text: a DrawingML shape (wps:wsp, connectors included) with no text box,
@@ -979,6 +990,27 @@ def shape_line(alt: AltText) -> str:
     return f"[Shape: {label}]" if label else "[Shape]"
 
 
+def form_controls(node: Element) -> list[Element]:
+    """The w:control elements of a w:object or w:pict that holds ActiveX form controls and, beside
+    them, only VML markup (their previews: v:shapetype, a v:shape with v:imagedata) with no text
+    box or OLE object; [] for anything else."""
+    if node.tag not in CONTROL_WRAPPERS:
+        return []
+    controls = [child for child in node if child.tag == CONTROL]
+    if not controls or any(child.tag != CONTROL and not child.tag.startswith(f"{{{VML}}}") for child in node):
+        return []
+    if any(item.tag in {w("txbxContent"), OLE_OBJECT} for item in node.iter()):
+        return []
+    return controls
+
+
+def relationship_ids(node: Element) -> Iterator[str]:
+    """The relationship IDs ``node``'s own attributes refer to (r:id, r:embed, o:relid, …)."""
+    for key, value in node.attrib.items():
+        if key.startswith(f"{{{R}}}") or key == O_RELID:
+            yield value
+
+
 def branch_drawings(branch: Element) -> list[Element] | None:
     """The drawings of an mc:AlternateContent copy holding only w:drawing and w:pict elements
     (directly or in w:r runs with no other content than w:rPr), else None."""
@@ -1114,6 +1146,19 @@ class Reader:
         self.media: dict[str, tuple[str, int]] = {}
         # Equation, symbol and object part fingerprints in traversal order.
         self.objects: list[dict[str, str | None]] = []
+        # Form controls: activeX part -> (class ID, fingerprint), the activeX parts and the
+        # binary parts they point to (fingerprinted, so they do not warn), the w:object or w:pict
+        # of each control shown, the parts their previews point to, and each story part holding
+        # one -> its whole tree, where other references to those previews are looked for.
+        self.control_hashes: dict[str, tuple[str | None, str | None]] = {}
+        self.control_parts: set[str] = set()
+        self.control_wrappers: set[Element] = set()
+        self.control_previews: set[str] = set()
+        self.control_roots: dict[str, Element] = {}
+        # The story part being read and its whole tree (a notes part, not one note).
+        self.source = "word/document.xml"
+        self.root: Element | None = None
+        self.part_roots: dict[str, Element] = {}
         # Inside an unselected mc:AlternateContent copy whose prose is still read.
         self.unselected = 0
         # Open complex fields, innermost last.
@@ -1467,12 +1512,12 @@ class Reader:
         return " ".join(picture_line(first[picture]) for picture in pictures)
 
     def object_nodes(self, node: Element) -> Iterator[Element]:
-        """Outermost equations, w:sym, charts, diagrams, OLE objects, alt chunks and VML WordArt in ``node``, in document order.
+        """Outermost equations, w:sym, charts, diagrams, OLE objects, form controls, alt chunks and VML WordArt in ``node``, in document order.
 
         Like ``image_refs``: text box content is read when the box renders, only one
         copy of an mc:AlternateContent is read, and tracked deletions are skipped.
         """
-        if node.tag in EQUATIONS or node.tag in {w("sym"), w("altChunk"), CHART, DIAGRAM, OLE_OBJECT}:
+        if node.tag in EQUATIONS or node.tag in {w("sym"), w("altChunk"), CHART, DIAGRAM, OLE_OBJECT, CONTROL}:
             yield node
             return
         if node.tag == TEXTPATH and normalize(node.get("string", "")):
@@ -1490,8 +1535,8 @@ class Reader:
 
     def record_objects(self, node: Element) -> None:
         """Fingerprint each object in ``node``: an equation by its accepted-view hash, a symbol by
-        font and character, a chart, diagram, embedded object or imported chunk by its part, and
-        VML WordArt by its text."""
+        font and character, a chart, diagram, embedded object or imported chunk by its part, a
+        form control by its activeX part (see control_fingerprint), and VML WordArt by its text."""
         if self.unselected:
             return
         for found in self.object_nodes(node):
@@ -1506,6 +1551,8 @@ class Reader:
                 entry = self.object_part("embedded object", found.get(f"{{{R}}}id"))
                 entry["prog_id"] = found.get("ProgID", "")
                 self.objects.append(entry)
+            elif found.tag == CONTROL:
+                self.objects.append(self.form_control(found.get(f"{{{R}}}id")))
             elif found.tag == w("altChunk"):
                 self.objects.append(self.object_part("imported chunk", found.get(f"{{{R}}}id")))
             elif found.tag == TEXTPATH:
@@ -1532,6 +1579,113 @@ class Reader:
             self.warn(MISSING_OBJECT_NOTE)
             entry["sha256"] = None
         return entry
+
+    def form_control(self, rid: str | None) -> dict[str, str | None]:
+        """A form control's object entry: its class ID as written and the fingerprint of the
+        activeX part ``rid`` points to (see control_fingerprint), or its target if external.
+
+        Part names are not recorded, so renumbering the activeX parts with the same content is no change.
+        """
+        self.warn(CONTROL_NOTE)
+        entry: dict[str, str | None] = {"kind": "form control", "part": self.part, "class": None}
+        rel = self.rels.get(rid) if rid else None
+        if rel is not None and rel[2]:
+            entry["target"] = rel[1]  # never fetched, like linked images
+            return entry
+        if rel is not None and rel[1] in self.names:
+            self.control_parts.add(rel[1])
+            entry["class"], entry["sha256"] = self.control_fingerprint(rel[1])
+        else:
+            entry["sha256"] = None
+        if entry["sha256"] is None:
+            self.warn(MISSING_OBJECT_NOTE)
+        return entry
+
+    def control_fingerprint(self, name: str) -> tuple[str | None, str | None]:
+        """An activeX part's class ID (``ax:classid`` as written) and fingerprint.
+
+        The fingerprint hashes the part's canonical form (tag, sorted attributes, stripped text and
+        children, as JSON), with each relationship ID replaced by the SHA-256 of the part it points
+        to (an external target by its target): so it covers the class ID, persistence and
+        ``ax:ocxPr`` properties, and the bytes of the binary part that holds the control's state,
+        but not part names. A part that cannot be parsed within the XML caps is hashed from its raw
+        bytes. None when a relationship the part uses is missing or points to a missing part.
+        """
+        if name in self.control_hashes:
+            return self.control_hashes[name]
+        try:
+            root = self.xml(name)
+        except DocumentError:
+            self.control_hashes[name] = None, self.hash_part(name)[0]
+            return self.control_hashes[name]
+        try:
+            rels = self.relationships(name)
+        except DocumentError:  # a relationship escaping the package: as if it were missing
+            self.part_rels.pop(name, None)
+            rels = {}
+        missing = False
+
+        def target(rid: str) -> str:
+            nonlocal missing
+            rel = rels.get(rid)
+            if rel is not None and rel[2]:
+                return "external:" + rel[1]
+            if rel is None or rel[1] not in self.names:
+                missing = True
+                return ""
+            self.control_parts.add(rel[1])
+            if rel[1] not in self.media:
+                self.media[rel[1]] = self.hash_part(rel[1])
+            return self.media[rel[1]][0]
+
+        def form(node: Element) -> list[Any]:
+            attributes = sorted([key, target(value) if key.startswith(f"{{{R}}}") else value]
+                                for key, value in node.attrib.items())
+            return [node.tag, attributes, (node.text or "").strip(), [form(child) for child in node]]
+        data = json.dumps(form(root), ensure_ascii=False, separators=(",", ":"))
+        class_id = root.get(f"{{{ACTIVEX}}}classid")
+        self.control_hashes[name] = class_id, None if missing else hashlib.sha256(data.encode("utf-8")).hexdigest()
+        return self.control_hashes[name]
+
+    def control_prose(self, node: Element, controls: list[Element]) -> str:
+        """The [Form control] lines of a form_controls element, one per control, joined by a space;
+        its VML is the controls' preview, so the parts that preview points to need not warn
+        unless something else refers to them (see unclaimed_previews)."""
+        if not self.unselected:
+            self.control_wrappers.add(node)
+            if self.root is not None:
+                self.control_roots.setdefault(self.source, self.root)
+            for item in node.iter():
+                if item.tag == CONTROL:
+                    continue
+                for rid in relationship_ids(item):
+                    rel = self.rels.get(rid)
+                    if rel is not None and not rel[2]:
+                        self.control_previews.add(rel[1])
+        return " ".join([CONTROL_LINE] * len(controls))
+
+    def unclaimed_previews(self) -> set[str]:
+        """The parts form control previews point to that nothing else refers to: no other element
+        of a story part holding a shown control, and no other part's relationships."""
+        if not self.control_previews:
+            return set()
+        claimed: set[str] = set()
+        for part, root in self.control_roots.items():
+            rels = self.part_rels.get(part, {})
+            stack = [root]
+            while stack:
+                node = stack.pop()
+                if node in self.control_wrappers:
+                    continue
+                for rid in relationship_ids(node):
+                    rel = rels.get(rid)
+                    if rel is not None and not rel[2]:
+                        claimed.add(rel[1])
+                stack.extend(node)
+        for name in self.names:
+            if name not in self.control_roots and not name.endswith(".rels") and not name.endswith("/"):
+                claimed.update(self.linked_parts(name))
+        return self.control_previews - claimed
 
     def chart_tree(self, name: str) -> Element:
         """A chart part, parsed once within the XML caps for both its fingerprint and its [Chart] block."""
@@ -2008,9 +2162,16 @@ class Reader:
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
             text = self.equation_text(node)
             return self.unformatted_emit(MATH_START + text + MATH_END, text)
-        images = self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} else []
+        controls = form_controls(node) if tag in CONTROL_WRAPPERS else []
+        # A form control's preview picture is part of the control, not an image of its own.
+        images = (self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"}
+                  and not controls else [])
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
+        if controls:
+            # Marked like a picture line; its markup is not audited (see audit), so the note covers it.
+            text = self.control_prose(node, controls)
+            return self.unformatted_emit(MATH_START + text + MATH_END, text)
         if tag == w("sym") and (char := symbol_text(node)) is not None:
             if not self.hiding():
                 self.warn(SYMBOL_NOTE)
@@ -2712,8 +2873,9 @@ class Reader:
                                 visit(prop, math)
                     return  # a picture-only or shape-only copy (including such runs) shows its lines in prose
             if self.recognised_drawing(node) or (
-                    (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))) and not placeholder):
-                return  # inline() notes the picture, chart, diagram or shape; its wrapper adds nothing
+                    (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))
+                     or (rendered and node.tag in CONTROL_WRAPPERS and form_controls(node))) and not placeholder):
+                return  # inline() notes the picture, chart, diagram, shape or form control; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
                 # A rendered text box: audit its Word content, not the shape markup around it.
                 # inline() warns for pictures or charts that share the shape.
@@ -2763,6 +2925,7 @@ class Reader:
     def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
         """Render a story part; metadata records ``label`` as its location when given."""
         self.part, self.rels = label or part, self.relationships(part)
+        self.source, self.root = part, self.part_roots.get(part, tree)
         self.story, self.open_ranges = [], {}
         self.audit(tree)
         value = self.blocks(tree)
@@ -2947,6 +3110,7 @@ class Reader:
                 for note in note_trees[part]:
                     if attr(note, "type") not in NOTE_SEPARATORS:
                         self.notes.setdefault((kind[:-1], number_id(attr(note, "id"))), note)
+        self.part_roots = {"word/document.xml": main, **note_trees}
         prose = [self.render_part("word/document.xml", body)]
         if plan:
             self.warn(HEADER_FOOTER_NOTE)
@@ -3021,6 +3185,8 @@ class Reader:
                 self.warn(UNANCHORED_COMMENT_NOTE)
         supported.update(self.media)
         supported.update(self.chart_hashes)
+        supported.update(self.control_parts)
+        supported.update(self.unclaimed_previews())
         # Parts only a header or footer Word does not show relates to (its images, charts, …)
         # are left out with it, so they neither warn nor name their parts.
         unshown = set(header_footer_parts) - {part for boundary in plan for _, part, _ in boundary}

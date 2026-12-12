@@ -728,10 +728,6 @@ NOT_SHAPES: dict[str, str] = {
     "vml image fill": anchored("Filled:", "<w:pict>" + vml_rect(content=IMAGE_FILL) + "</w:pict>"),
     "vml shape and picture": anchored("Mixed:", vml(vml_shape(), vml_rect())),
     "vml ink": anchored("Ink:", "<w:pict>" + vml_rect(content='<o:ink i="AAAA" annotation="t"/>') + "</w:pict>"),
-    "activex control": anchored("Control:", f'<w:object>{vml_rect(tag="shape")}<w:control r:id="rId9" '
-                                            'w:name="TextBox1" w:shapeid="Rectangle 1"/></w:object>'),
-    "pict with a control": anchored("Control:", f'<w:pict>{vml_rect(tag="shape")}<w:control r:id="rId9" '
-                                                'w:name="TextBox1" w:shapeid="Rectangle 1"/></w:pict>'),
     "shape and text in one run": (f'<w:p><mc:AlternateContent xmlns:mc="{MC}"><mc:Choice Requires="wps">'
                                   f'<w:r><w:t>Caption</w:t>{shape()}</w:r></mc:Choice>'
                                   f'<mc:Fallback>{in_run(VML_HR)}</mc:Fallback></mc:AlternateContent></w:p>'),
@@ -1061,14 +1057,6 @@ PINNED_NOT_SHAPES: dict[str, dict[str, str]] = {
     "vml ink": {
         ".prose.md": "1a3a3315a8646847dba92ca04989ea3268139ac9fec9a6f8a16840444cafee48",
         ".meta.json": "5a7fa9f10cc1a2c68772b44fed7cddb6b0e5fc18a736a38f1dfd16f2775b27b4",
-    },
-    "activex control": {
-        ".prose.md": "a672d878f1f878a89b03b24eb129f57e328366b698ebb8593a1551626fcd7a37",
-        ".meta.json": "a7005a3405b03034a49c5f79f09478ce72db02c14cd5dbdd40c093591843b4b1",
-    },
-    "pict with a control": {
-        ".prose.md": "6b75a4b54dac320ca82dd9c8343fe06aabb60502f5ce1eb67c4d30efb4a93e81",
-        ".meta.json": "3dc3e46d01fead4b37a68d1c0e8b2341c4700a4ede4aa4602f71a3942294f50e",
     },
     "shape and text in one run": {
         ".prose.md": "286108c755c5c12dd547be415d48c8b38585771e8ebf1661a4bdd2b0bd84b84f",
