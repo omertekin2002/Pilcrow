@@ -1,7 +1,8 @@
 """The review report as one self-contained HTML document (``review --format html``).
 
 It renders ``review.Report`` objects directly, with the headings, sections, lines,
-warnings and closing sentence the text and Markdown reports print. Every string that
+warnings and closing sentence the text and Markdown reports print, and the conflict
+reports (``review.Conflict`` and ``review.PartialConflict``) built from them. Every string that
 comes from a document or the command line is escaped, and only class names Pilcrow
 chose itself sit in attributes. The page loads nothing, runs nothing, and carries a
 Content-Security-Policy that forbids both, so it can be opened or mailed as it is.
@@ -16,7 +17,23 @@ import html
 import re
 from collections.abc import Iterable
 
-from .review import CAVEAT, CLOSING, COVERAGE, Report, Section
+from .review import (
+    CAVEAT,
+    CLOSING,
+    COVERAGE,
+    OURS,
+    ROLES,
+    THEIRS,
+    Conflict,
+    PartialConflict,
+    Report,
+    Section,
+    both_sides,
+    operation_line,
+    stage_names,
+)
+
+Operation = tuple[str, str | None] | None  # the operation in progress and the commit it applies, if any
 
 # A --word-diff line's marks. ``word_marks`` never marks a line that already holds one of
 # ``review.MARKS``, so the first closing bracket after an opening one is always its own.
@@ -40,6 +57,8 @@ section.doc { border-top: 1px solid var(--line); padding-top: 8px; margin-bottom
 section.doc:first-child { border-top: none; }
 h2 { font-size: 1.25rem; margin: 8px 0; }
 h3 { font-size: 1rem; margin: 16px 0 4px; }
+h4 { font-size: 0.9375rem; margin: 12px 0 4px; }
+section.side { border-left: 3px solid var(--line); padding-left: 12px; margin-top: 16px; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.875rem; }
 code { background: var(--code); border-radius: 4px; padding: 0 4px; }
 pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 8px 0;
@@ -98,9 +117,9 @@ def item(line: str) -> str:
     return esc(line)
 
 
-def section(found: Section) -> str:
-    """A report section as a titled list; in a nested section, the indented lines under a line
-    are a diff inside its list item, as in the Markdown report."""
+def section(found: Section, level: int = 3) -> str:
+    """A report section as a titled list, its title an ``<h{level}>``; in a nested section, the
+    indented lines under a line are a diff inside its list item, as in the Markdown report."""
     items: list[tuple[str, list[str]]] = []
     for line in found.lines:
         if found.nested and line.startswith("  ") and items:
@@ -108,7 +127,7 @@ def section(found: Section) -> str:
         else:
             items.append((line, []))
     rows = [f"<li>{item(line)}{diff(under) if under else ''}</li>" for line, under in items]
-    return f"<h3>{esc(found.title)}</h3>\n<ul>\n" + "\n".join(rows) + "\n</ul>"
+    return f"<h{level}>{esc(found.title)}</h{level}>\n<ul>\n" + "\n".join(rows) + "\n</ul>"
 
 
 def names(old: str, new: str) -> str:
@@ -120,22 +139,66 @@ def entry(heading: str, body: Iterable[str] = ()) -> str:
     return "\n".join(['<section class="doc">', f"<h2>{heading}</h2>", *body, "</section>"])
 
 
-def report(found: Report, old: str, new: str, note: str | None = None) -> str:
-    """A document's whole review, headed "Review: OLD → NEW", with ``note`` (text) in parentheses."""
+def review_blocks(found: Report, level: int = 3) -> list[str]:
+    """A review's blocks after its heading: the prose diff, the sections, then the coverage
+    warnings and closing sentence, with ``<h{level}>`` titles."""
     blocks = []
     if found.diff:
-        blocks += ["<h3>Prose</h3>", diff(found.diff, headers=True)]
+        blocks += [f"<h{level}>Prose</h{level}>", diff(found.diff, headers=True)]
     else:
         blocks.append("<p>Prose: no changes</p>")
-    blocks += [section(s) for s in found.sections]
+    blocks += [section(s, level) for s in found.sections]
     if found.changed:
         if found.warnings:
-            blocks += [f"<h3>{esc(COVERAGE)}</h3>",
+            blocks += [f"<h{level}>{esc(COVERAGE)}</h{level}>",
                        "<ul>\n" + "\n".join(f"<li>{esc(w)}</li>" for w in found.warnings) + "\n</ul>"]
         blocks.append(f'<p class="closing">{esc(CLOSING)}</p>')
     else:
         blocks.append(f'<p class="closing">{esc(CAVEAT)}</p>')
-    return entry(f"Review: {names(old, new)}" + (f" ({esc(note)})" if note is not None else ""), blocks)
+    return blocks
+
+
+def report(found: Report, old: str, new: str, note: str | None = None) -> str:
+    """A document's whole review, headed "Review: OLD → NEW", with ``note`` (text) in parentheses."""
+    return entry(f"Review: {names(old, new)}" + (f" ({esc(note)})" if note is not None else ""),
+                 review_blocks(found))
+
+
+def side(found: Report, label: str, path: str) -> str:
+    """One side's review inside a conflict's part, headed "LABEL: PATH" one level below it."""
+    return "\n".join(['<section class="side">', f"<h3>{esc(label)}: <code>{esc(path)}</code></h3>",
+                      *review_blocks(found, 4), "</section>"])
+
+
+def header(path: str, stages: Iterable[int], operation: Operation) -> list[str]:
+    """A conflict part's heading and first paragraphs: the stages present, then the operation, if any."""
+    doing = operation_line(operation)
+    return [f"<h2>Conflict: <code>{esc(path)}</code></h2>", f"<p>{esc(f'Stages: {stage_names(stages)}')}</p>",
+            *([f"<p>{esc(doing)}</p>"] if doing else [])]
+
+
+def summary(line: str) -> str:
+    """One of a conflict's summary sentences; the closing caveat is set apart as in a review."""
+    return f'<p class="closing">{esc(line)}</p>' if line == CLOSING else f"<p>{esc(line)}</p>"
+
+
+def conflict(found: Conflict, path: str, operation: Operation = None) -> str:
+    """A three-way conflict's part of the page: the header, the prose lines both sides changed (or
+    that none were), the metadata both changed, the caveat, then each side's review."""
+    blocks = header(path, ROLES, operation)
+    if found.overlaps:
+        blocks += ["<h3>Both sides changed</h3>", diff(found.overlaps)]
+    blocks += [summary(line) for line in both_sides(found)]
+    blocks += [side(found.ours, OURS, path), side(found.theirs, THEIRS, path)]
+    return "\n".join(['<section class="doc">', *blocks, "</section>"])
+
+
+def partial(found: PartialConflict, path: str, operation: Operation = None) -> str:
+    """A modify/delete or add/add conflict's part of the page: the header, what happened to the
+    document, the caveat, then the one review."""
+    blocks = [*header(path, found.stages, operation), summary(found.note), summary(CLOSING),
+              side(found.report, found.title, path)]
+    return "\n".join(['<section class="doc">', *blocks, "</section>"])
 
 
 def message(text: str) -> str:
@@ -144,7 +207,8 @@ def message(text: str) -> str:
 
 
 def document(title: str, fragments: Iterable[str]) -> str:
-    """The complete page around ``fragments`` (from ``report``, ``entry`` or ``message``)."""
+    """The complete page around ``fragments`` (from ``report``, ``conflict``, ``partial``, ``entry``
+    or ``message``)."""
     return "\n".join([
         "<!DOCTYPE html>",
         '<html lang="en">',

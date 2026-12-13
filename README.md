@@ -679,8 +679,9 @@ The page holds the same headings, sections, lines, warnings and closing sentence
 as the Markdown report, with the same exit code and stderr. Removed, added and
 changed lines keep their `-`, `+` and `~` markers and are also coloured, in light
 and dark mode, and with `--word-diff` the `[-…-]` and `{+…+}` marks are struck
-through and underlined. It works with `OLD NEW`, `--rev`, `--rev … --all` and two
-folders (one page for all their documents), but not yet with `--conflict`. All
+through and underlined. It works with `OLD NEW`, `--rev`, `--rev … --all`, two
+folders (one page for all their documents), `--conflict` and `--conflict --all`
+(see [Review a conflicted document](#review-a-conflicted-document)). All
 document text is escaped, and the page has no scripts, loads nothing from the
 network, and carries a Content-Security-Policy that forbids both.
 
@@ -999,8 +1000,20 @@ Prose:
 …
 ```
 
-`--format markdown` and `--word-diff` apply to these reports too; `--format html`
-does not yet.
+`--format markdown` and `--word-diff` apply to these reports too. So does
+`--format html` (first ships in v0.1.17), for a co-author who should see what
+each of you changed without a terminal:
+
+```sh
+pilcrow review --conflict --format html report.docx > conflict.html
+```
+
+The page holds what the Markdown report holds: the stages and operation, the
+lines both sides changed (or the sentence saying none were), the review metadata
+both sides changed, and each side's report in its own box under the conflict.
+With `--conflict --all`, every conflicted document goes on one page, in path
+order; when none is conflicted the page says `No conflicted DOCX documents.`, and
+when none could be reviewed it says so, with the errors on stderr as always.
 
 It exits 1 when a report shows a change or one side deleted the document, 0
 when nothing changed (all three stages, or an add/add whose two versions have

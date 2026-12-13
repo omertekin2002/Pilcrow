@@ -33,8 +33,18 @@ covers them all.
   marks become struck-through and underlined text, and the page follows light or
   dark mode and fits a phone screen. All document text is escaped, and the page
   has no scripts, loads nothing, and forbids both with a Content-Security-Policy.
-  `--conflict` does not take `--format html` yet. Companions do not change
+  Companions do not change
   ([#188](https://github.com/omertekin2002/Pilcrow/issues/188)).
+- `pilcrow review --format html --conflict PATH` and `--format html --conflict --all`
+  print a conflict report as the same self-contained page, so a co-author can open
+  "what did each of us change before this merge conflicted" in a browser:
+  `pilcrow review --conflict --all --format html > conflict.html`. The page shows
+  the stages and operation, the prose lines both sides changed, the review
+  metadata both sides changed, and each side's report, as the Markdown report
+  does, with the same exit codes and stderr. `--conflict --all` puts every
+  conflicted document on one page in path order, and still prints a page when
+  nothing is conflicted or nothing could be reviewed. Text and Markdown output do
+  not change ([#190](https://github.com/omertekin2002/Pilcrow/issues/190)).
 
 ### Changed
 
