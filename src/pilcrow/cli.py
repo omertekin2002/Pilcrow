@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from . import __version__
+from . import __version__, htmlreport
 from .extract import MAX_PACKAGE_BYTES, DocumentError, Extraction, extract
 from .files import (
     OUTPUT,
@@ -84,10 +84,10 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("path", type=Path, help="any DOCX file, such as the temporary file Git passes")
     command = commands.add_parser(
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
-        usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--no-renames] OLD_DIR NEW_DIR\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
+        usage="%(prog)s [--format {text,markdown,html}] [--word-diff] OLD NEW\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--no-renames] OLD_DIR NEW_DIR\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] --rev REV [--rev REV] PATH\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
@@ -130,7 +130,9 @@ def parser() -> argparse.ArgumentParser:
                               "when both sides added it (add/add, no base), compare ours with theirs. "
                               "With --all instead of PATH, report every conflicted DOCX within --root, in path order")
     command.add_argument("--format", choices=FORMATS, default="text",
-                         help="text (the default) or markdown, for pasting into a pull request, issue or chat")
+                         help="text (the default); markdown, for pasting into a pull request, issue or chat; or "
+                              "html, one self-contained page to open in a browser or send by email (redirect it "
+                              "to a file: > review.html). Not with --conflict yet")
     command.add_argument("--word-diff", action="store_true",
                          help="print a changed sentence once, after '~ ', with removed words as [-...-] and added "
                               "words as {+...+}. Sentences pair in order only within a replaced block with as many "
@@ -205,7 +207,10 @@ def review_command(paths: list[Path], revisions: list[str], output: str = "text"
         return 2  # no partial report
     report = build(results[0], results[1], marks)
     old, new = sides[0][0], sides[1][0]
-    write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
+    if output == "html":
+        write(htmlreport.document(f"Review: {old} → {new}", [htmlreport.report(report, old, new)]))
+    else:
+        write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
     return 1 if report.changed else 0
 
 
@@ -355,6 +360,9 @@ def skipped(name: str) -> None:
 
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
+NO_CHANGES = "No DOCX documents changed."
+# What an html page says in place of reports when every changed document failed to read.
+UNREADABLE = "No changed DOCX document could be read; nothing to compare."
 
 
 def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], old: Callable[[str], Extraction],
@@ -415,8 +423,9 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         return 2
     for path in links:
         skipped(prefix + path)
+    title = f"Review: {names[0]} → {names[1] if head is not None else 'work tree'}"
     if not listing:
-        write("No DOCX documents changed.\n")
+        write(htmlreport.document(title, [htmlreport.message(NO_CHANGES)]) if output == "html" else f"{NO_CHANGES}\n")
         return 0
 
     def committed(commit: str, path: str) -> Extraction:
@@ -433,12 +442,12 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     pairing = likely_renames(root, listing, ids, old, new, head is None) if renames else None
     return report_listing(listing, pairing, lambda path: f"{names[0]}:{prefix}{path}",
                           (lambda path: prefix + path) if head is None else (lambda path: f"{names[1]}:{prefix}{path}"),
-                          old, new, output, marks)
+                          old, new, output, marks, title)
 
 
 def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_label: Callable[[str], str],
                    new_label: Callable[[str], str], old: Callable[[str], Extraction], new: Callable[[str], Extraction],
-                   output: str = "text", marks: bool = False) -> int:
+                   output: str = "text", marks: bool = False, title: str = "Review") -> int:
     """Print one entry per document of a non-empty listing, in its order, and return the exit status.
 
     ``listing`` holds ``(letter, path)`` entries as ``files.changed`` lists
@@ -450,6 +459,9 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
     are still reported. Exit codes: 2 if any document could not be read, else 1
     if any document changed, was added, was removed, was paired or is
     conflicted, else 0.
+
+    With ``output`` ``html``, the entries are gathered and printed at the end as
+    one page titled ``title``, which says so when no document could be read.
     """
     pairs: dict[str, Pair] = {}
     if pairing is not None:
@@ -461,6 +473,7 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
     moved = {found.removed.path for found in pairs.values()}
     status = 0
     first = True
+    pages: list[str] = []  # with html, each document's part of the page
     for letter, path in listing:
         old_name, new_name = old_label(path), new_label(path)
         if letter == "D" and path in moved:
@@ -468,22 +481,34 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
         if letter == "A" and path in pairs:
             found = pairs[path]
             old_name = old_label(found.removed.path)
-            if found.identical:
+            if found.identical and output == "html":
+                printed = htmlreport.entry(f"Renamed: {htmlreport.names(old_name, new_name)} ({IDENTICAL})")
+            elif found.identical:
                 printed = (f"## Renamed: {code(old_name)} → {code(new_name)} ({IDENTICAL})\n" if output == "markdown"
                            else f"Renamed: {old_name} → {new_name} ({IDENTICAL})\n")
             else:
                 report = build(found.removed.read(), found.added.read(), marks)
-                printed = (markdown(report, old_name, new_name, heading(found, old_name, new_name))
-                           if output == "markdown"
-                           else f"Review: {old_name} → {new_name} ({LIKELY}: {evidence(found)})\n\n{text(report)}")
+                if output == "html":
+                    printed = htmlreport.report(report, old_name, new_name, f"{LIKELY}: {evidence(found)}")
+                elif output == "markdown":
+                    printed = markdown(report, old_name, new_name, heading(found, old_name, new_name))
+                else:
+                    printed = f"Review: {old_name} → {new_name} ({LIKELY}: {evidence(found)})\n\n{text(report)}"
             status = max(status, 1)
         elif letter == "C":
-            printed = (f"- Conflicted: {code(new_name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
-                       else f"Conflicted: {new_name} (review it with {CONFLICT_HINT})\n")
+            if output == "html":
+                printed = htmlreport.entry(f"Conflicted: <code>{htmlreport.esc(new_name)}</code> "
+                                           f"(review it with <code>{CONFLICT_HINT}</code>)")
+            else:
+                printed = (f"- Conflicted: {code(new_name)} (review it with {code(CONFLICT_HINT)})\n"
+                           if output == "markdown" else f"Conflicted: {new_name} (review it with {CONFLICT_HINT})\n")
             status = max(status, 1)
         elif letter in ("A", "D"):
             kind, label = ("Added", new_name) if letter == "A" else ("Removed", old_name)
-            printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
+            if output == "html":
+                printed = htmlreport.entry(f"{kind}: <code>{htmlreport.esc(label)}</code>")
+            else:
+                printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
             status = max(status, 1)
         else:
             results = []
@@ -496,12 +521,20 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
             if len(results) != 2:
                 continue
             report = build(results[0], results[1], marks)
-            printed = (markdown(report, old_name, new_name) if output == "markdown"
-                       else f"Review: {old_name} → {new_name}\n\n{text(report)}")
+            if output == "html":
+                printed = htmlreport.report(report, old_name, new_name)
+            else:
+                printed = (markdown(report, old_name, new_name) if output == "markdown"
+                           else f"Review: {old_name} → {new_name}\n\n{text(report)}")
             if report.changed:
                 status = max(status, 1)
-        write(printed if first else f"\n{printed}")
+        if output == "html":
+            pages.append(printed)
+        else:
+            write(printed if first else f"\n{printed}")
         first = False
+    if output == "html":
+        write(htmlreport.document(title, pages or [htmlreport.message(UNREADABLE)]))
     return status
 
 
@@ -522,8 +555,9 @@ def review_folders(old: Path, new: Path, output: str = "text", marks: bool = Fal
     for root, found in zip((old, new), links, strict=True):
         for path in found:
             skipped(str(root / path))
+    title = f"Review: {old} → {new}"
     if not listing:
-        write("No DOCX documents changed.\n")
+        write(htmlreport.document(title, [htmlreport.message(NO_CHANGES)]) if output == "html" else f"{NO_CHANGES}\n")
         return 0
 
     def read(root: Path, path: str) -> Extraction:
@@ -534,7 +568,7 @@ def review_folders(old: Path, new: Path, output: str = "text", marks: bool = Fal
     load_old, load_new = functools.partial(read, old), functools.partial(read, new)
     pairing = listed(listing, ids, load_old, load_new) if renames else None
     return report_listing(listing, pairing, lambda path: str(old / path), lambda path: str(new / path),
-                          load_old, load_new, output, marks)
+                          load_old, load_new, output, marks, title)
 
 
 def companion_names(root: Path, path: str) -> list[str]:
@@ -699,6 +733,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if len(args.paths) == 2 and any(path.is_dir() for path in args.paths):
             return folder_review(args)
         if args.conflict:
+            if args.format == "html":
+                print("error: --format html is not available with --conflict yet", file=sys.stderr)
+                return 2
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
                                              ("--no-renames", args.no_renames),
                                              ("--root", args.root is not None and not args.all)) if used]

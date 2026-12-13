@@ -29,7 +29,7 @@ BODY = "word/document.xml"
 CAVEAT = "No supported prose or review changes detected (not a complete document comparison)."
 CLOSING = "Only the prose and review metadata Pilcrow extracts are compared (not a complete document comparison)."
 COVERAGE = "Coverage warnings (either side)"
-FORMATS = ("text", "markdown")
+FORMATS = ("text", "markdown", "html")
 TRACKED = {"ins": "tracked insertion", "del": "tracked deletion",
            "moveFrom": "tracked move source", "moveTo": "tracked move destination"}
 

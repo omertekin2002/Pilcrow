@@ -666,8 +666,26 @@ literally: it cannot add headings, emphasis, links, images, HTML, or tables. A
 renderer may still turn a bare URL, an `@name`, or a `#123` into a link
 afterwards, as GitHub does in any comment.
 
+For a reader who never opens a terminal, such as a co-author, a supervisor or a
+client, add `--format html` (first ships in v0.1.17) and redirect the output to a
+file. It prints one self-contained page you can open in any browser or attach to
+an email:
+
+```sh
+pilcrow review --format html --rev HEAD~1 --rev HEAD report.docx > review.html
+```
+
+The page holds the same headings, sections, lines, warnings and closing sentence
+as the Markdown report, with the same exit code and stderr. Removed, added and
+changed lines keep their `-`, `+` and `~` markers and are also coloured, in light
+and dark mode, and with `--word-diff` the `[-…-]` and `{+…+}` marks are struck
+through and underlined. It works with `OLD NEW`, `--rev`, `--rev … --all` and two
+folders (one page for all their documents), but not yet with `--conflict`. All
+document text is escaped, and the page has no scripts, loads nothing from the
+network, and carries a Content-Security-Policy that forbids both.
+
 To see which words changed inside a sentence, add `--word-diff`. It works with
-both forms and both formats, and changes only how the prose diff is printed:
+both forms and every format, and changes only how the prose diff is printed:
 
 ```sh
 pilcrow review --word-diff --rev HEAD report.docx
@@ -793,7 +811,7 @@ documents** below). A symlink named `*.docx` is not a document: a side where
 the path is a link counts as having none, so a link on both sides is not listed,
 a document replaced by a link is removed and the reverse is added, and each such
 path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
-work as above.
+work as above, and `--format html` puts every document on one page.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
@@ -864,6 +882,7 @@ month next to today's copy, give `review` two folders (first ships in v0.1.17):
 ```sh
 pilcrow review backup-2026-11 current
 pilcrow review --format markdown backup-2026-11 current
+pilcrow review --format html backup-2026-11 current > review.html
 ```
 
 It reviews every DOCX that differs between the two folders, as `--all` does for
@@ -980,7 +999,8 @@ Prose:
 …
 ```
 
-`--format markdown` and `--word-diff` apply to these reports too.
+`--format markdown` and `--word-diff` apply to these reports too; `--format html`
+does not yet.
 
 It exits 1 when a report shows a change or one side deleted the document, 0
 when nothing changed (all three stages, or an add/add whose two versions have
