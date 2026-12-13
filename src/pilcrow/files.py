@@ -1,5 +1,6 @@
 """Explicit scope, Git-aware discovery, and atomic companion writes."""
 
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -621,6 +622,111 @@ def discover(root: Path, links: list[Path] | None = None) -> list[Path]:
     if links is not None:
         links.extend(skipped)
     return selected
+
+
+def tree_documents(root: Path, links: list[str] | None = None) -> dict[str, Path]:
+    """Every eligible DOCX below the folder ``root``, by its ``/``-separated path relative to ``root``.
+
+    The file system is walked even when ``root`` sits in a Git work tree, so
+    ignored files count too. The scope rules are ``discover``'s without Git: Word
+    lock files, ``EXCLUDED`` folders and other names are left out; only regular
+    files are documents. A symlinked DOCX or folder is never followed: its
+    relative path is appended to ``links``, if given. Raises OSError when a
+    folder cannot be listed.
+    """
+    found: dict[str, Path] = {}
+    skipped: list[str] = []
+
+    def onerror(error: OSError) -> None:
+        raise error
+
+    for directory, dirs, files in os.walk(root, onerror=onerror, followlinks=False):
+        folder = Path(directory)
+        relative = folder.relative_to(root)
+        folders = [d for d in dirs if d not in EXCLUDED]
+        skipped.extend((relative / d).as_posix() for d in folders if (folder / d).is_symlink())
+        dirs[:] = sorted(d for d in folders if not (folder / d).is_symlink())
+        for name in files:
+            path = relative / name
+            if not eligible(path):
+                continue
+            source = folder / name
+            if source.is_symlink():
+                skipped.append(path.as_posix())
+            elif source.is_file():
+                found[path.as_posix()] = source
+    if links is not None:
+        links.extend(sorted(skipped))
+    return found
+
+
+CHUNK = 1 << 16
+
+
+def same_bytes(old: Path, new: Path) -> bool:
+    """Whether two files hold the same bytes: sizes first, then the bytes in chunks.
+
+    A file that cannot be read is not the same as anything, so the caller
+    reports it as changed and the read error surfaces when it is extracted.
+    """
+    try:
+        if old.stat().st_size != new.stat().st_size:
+            return False
+        with old.open("rb") as first, new.open("rb") as second:
+            while True:
+                left, right = first.read(CHUNK), second.read(CHUNK)
+                if left != right:
+                    return False
+                if not left:
+                    return True
+    except OSError:
+        return False
+
+
+def file_digest(path: Path) -> str | None:
+    """The SHA-256 of a file's bytes, or None when it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(CHUNK), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def compare_trees(old: Path, new: Path, links: tuple[list[str], list[str]] | None = None
+                  ) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Every eligible DOCX that differs between the folders ``old`` and ``new``, as ``changed`` lists them.
+
+    Paths are matched exactly by their ``/``-separated path relative to each
+    folder, and entries come in path order: ``M`` for a path on both sides
+    whose bytes differ, ``D`` for one only in ``old`` and ``A`` for one only
+    in ``new``. Identical files are compared byte for byte and never read as
+    documents. When there are both removed and added documents, the second
+    result maps each of them to the SHA-256 of its bytes, so identical moves
+    pair as renames; otherwise it is empty. Symlinks skipped on each side are
+    appended to ``links``. Nothing is written. Raises OSError when a folder
+    cannot be listed.
+    """
+    before = tree_documents(old, None if links is None else links[0])
+    after = tree_documents(new, None if links is None else links[1])
+    listing: list[tuple[str, str]] = []
+    for path in sorted(before.keys() | after.keys()):
+        if path not in after:
+            listing.append(("D", path))
+        elif path not in before:
+            listing.append(("A", path))
+        elif not same_bytes(before[path], after[path]):
+            listing.append(("M", path))
+    ids: dict[str, str] = {}
+    if any(letter == "D" for letter, _ in listing) and any(letter == "A" for letter, _ in listing):
+        for letter, path in listing:
+            if letter in ("A", "D"):
+                digest = file_digest((after if letter == "A" else before)[path])
+                if digest is not None:
+                    ids[path] = digest
+    return listing, ids
 
 
 def within(root: Path, path: Path) -> Path | None:

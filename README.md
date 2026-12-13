@@ -851,10 +851,37 @@ listing:
   on stderr; it does not make the exit 2.
 - **`--no-renames`** turns pairing off and lists both documents as removed and
   added, as v0.1.14 and earlier do. It needs `--rev … --all` (added after
-  v0.1.14).
+  v0.1.14) or two folders (see below).
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).
+
+### Review two folders (no Git needed)
+
+If your versions live in folders rather than in Git, such as a backup from last
+month next to today's copy, give `review` two folders (first ships in v0.1.17):
+
+```sh
+pilcrow review backup-2026-11 current
+pilcrow review --format markdown backup-2026-11 current
+```
+
+It reviews every DOCX that differs between the two folders, as `--all` does for
+a branch: one report per changed document, in path order, each named by its
+folder as you typed it and its path inside, such as
+`Review: backup-2026-11/contracts/a.docx → current/contracts/a.docx`. A document
+in only one folder is one `Added:` or `Removed:` line, and **renamed documents**
+are paired as above, so a file moved with the same bytes is one `Renamed:` line
+and a moved and edited one is compared as a likely rename (`--no-renames` turns
+that off). Documents are matched by their exact path, and only those whose bytes
+differ are read as documents; identical files are compared byte for byte and
+never extracted. Word lock
+files (`~$*.docx`), `.pilcrow/`, `.git/` and the other excluded folders are left
+out, symlinks are skipped with a `note: skipped …` on stderr and never followed,
+and Git is not used, even when the folders sit in a repository. It is read-only,
+with the same exit codes as `--all`. The two folders must be different and
+neither may contain the other, and `--rev`, `--all`, `--conflict`,
+`--merge-base` and `--root` don't apply.
 
 ### Review a conflicted document
 

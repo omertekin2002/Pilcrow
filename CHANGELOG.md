@@ -13,6 +13,18 @@ covers them all.
 
 ## Unreleased
 
+### Added
+
+- `pilcrow review OLD_DIR NEW_DIR` reviews every DOCX that differs between two
+  folders, such as two backups or two copies of a shared folder, with no Git. It
+  prints the same report, `Added:`/`Removed:` lines, rename pairing and exit codes
+  as `review --rev … --all`, naming each document by its folder as you typed it
+  (`old/sub/a.docx → new/sub/a.docx`). Only documents whose bytes differ are read;
+  Word lock files, `.pilcrow/`, `.git/` and the other excluded folders are left
+  out, and symlinks are skipped with a note. `--format markdown`, `--word-diff`
+  and `--no-renames` work as with `--all`. It is read-only, like every form of
+  `review` ([#186](https://github.com/omertekin2002/Pilcrow/issues/186)).
+
 ### Changed
 
 - A superscript citation right after a sentence's full stop, as AMA, Vancouver,
