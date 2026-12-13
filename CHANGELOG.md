@@ -24,6 +24,17 @@ covers them all.
   out, and symlinks are skipped with a note. `--format markdown`, `--word-diff`
   and `--no-renames` work as with `--all`. It is read-only, like every form of
   `review` ([#186](https://github.com/omertekin2002/Pilcrow/issues/186)).
+- `pilcrow review --format html` prints the report as one self-contained HTML
+  page that someone without a terminal can open in a browser or receive by email:
+  `pilcrow review --format html old/ new/ > review.html`. It works for two files,
+  `--rev`, `--rev … --all` and two folders, where every document goes on one page,
+  and says what the Markdown report says, with the same exit codes and stderr.
+  Removed, added and changed lines keep their `-`/`+`/`~` markers, `--word-diff`
+  marks become struck-through and underlined text, and the page follows light or
+  dark mode and fits a phone screen. All document text is escaped, and the page
+  has no scripts, loads nothing, and forbids both with a Content-Security-Policy.
+  `--conflict` does not take `--format html` yet. Companions do not change
+  ([#188](https://github.com/omertekin2002/Pilcrow/issues/188)).
 
 ### Changed
 
