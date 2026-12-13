@@ -22,9 +22,13 @@ from pilcrow.prose import (
     NOTE_MARK,
     NUMBER_ABBREVIATIONS,
     ORDINAL_STOP,
+    TURKISH_ABBREVIATIONS,
+    TURKISH_NUMBER_ABBREVIATIONS,
+    TURKISH_STOP,
     normalize,
     ordinal_language,
     sentences,
+    turkish_language,
 )
 
 # The abbreviation list before issue #54 added "cf" and "viz".
@@ -946,6 +950,163 @@ class OrdinalTests(unittest.TestCase):
             self.assertEqual(len(sentences(run)), 1)
         elapsed = time.perf_counter() - started
         self.assertEqual(len(result), 2 * count)
+        self.assertLess(elapsed, 5.0)
+
+
+def turkish(text: str) -> str:
+    """``text`` with every full stop marked, as extract.py hands over a Turkish run."""
+    return text.replace(".", TURKISH_STOP + ".")
+
+
+# Issue #182: in a Turkish run, a full stop after a Turkish address or legal abbreviation does
+# not end the sentence; after md., hd., tk. and bk. only before a digit or a number token.
+EXPECTED_182 = {
+    "Altunizade Mah. Kısıklı Cad. No: 12": ["Altunizade Mah. Kısıklı Cad. No: 12"],
+    "SELİMİYE MAH. HAREM İSKELE CAD. HÜLYA APT. NO:3 D:4 ÜSKÜDAR/İSTANBUL":
+        ["SELİMİYE MAH. HAREM İSKELE CAD. HÜLYA APT. NO:3 D:4 ÜSKÜDAR/İSTANBUL"],
+    "Sayın Av. Osman Yılmaz’ın talebi. Sonra geldi.": ["Sayın Av. Osman Yılmaz’ın talebi.", "Sonra geldi."],
+    "HMK md. 114 uyarınca karar verildi.": ["HMK md. 114 uyarınca karar verildi."],
+    "HMK Md. [SEQ] uyarınca.": ["HMK Md. [SEQ] uyarınca."],
+    "Bu md. Sonra geldi.": ["Bu md.", "Sonra geldi."],
+    "Yargıtay 3. HD. 2019/1234 E. sayılı kararı.": ["Yargıtay 3. HD. 2019/1234 E. sayılı kararı."],
+    # Every case form, the Turkish dotted capital and the ASCII capital typed for it.
+    "Kent SİT. A Blok, Kent Sit. B Blok, Kent sit. C Blok, Kent SIT. D Blok.":
+        ["Kent SİT. A Blok, Kent Sit. B Blok, Kent sit. C Blok, Kent SIT. D Blok."],
+    "Ana MRK. Bina, Ana Mrk. Bina, Ana MERK. Bina, Ana Mrkz. Bina.":
+        ["Ana MRK. Bina, Ana Mrk. Bina, Ana MERK. Bina, Ana Mrkz. Bina."],
+    "Acme San. ve TİC. LTD. Şti. Geldi.": ["Acme San. ve TİC. LTD. Şti.", "Geldi."],
+    "Atatürk BULV. No 5, Atatürk Blv. No 6, Sk. 7, SK. 8, Cd. 9, CD. 10, Mh. Bir, Sok. İki.":
+        ["Atatürk BULV. No 5, Atatürk Blv. No 6, Sk. 7, SK. 8, Cd. 9, CD. 10, Mh. Bir, Sok. İki."],
+    "Sn. Ahmet, Hz. Mevlana, Doç. Dr. Ayşe, Yrd. Doç. Ali, bkz. Ek, Örn. Şu.":
+        ["Sn. Ahmet, Hz. Mevlana, Doç. Dr. Ayşe, Yrd. Doç. Ali, bkz. Ek, Örn. Şu."],
+    # Like the English abbreviations, a closer, note reference or another full stop after the stop
+    # keeps the sentence going.
+    "Bu (Mah.) Sonra. Bu Cad.[^footnote] Sonra. Bu Mah.. Sonra.": ["Bu (Mah.) Sonra.", "Bu Cad.[^footnote] Sonra.",
+                                                                    "Bu Mah.. Sonra."],
+    "Bu md.) 5 ve md.” Sonra.": ["Bu md.) 5 ve md.”", "Sonra."],
+    # Still sentence ends: left-out abbreviations, ordinary words, a token that is not whole,
+    # another terminator first, and the line's end.
+    "ABC A.Ş. Geldi. XYZ T.A.Ş. Gitti.": ["ABC A.Ş.", "Geldi.", "XYZ T.A.Ş.", "Gitti."],
+    "Bunu kabul eder. Sonra vardır. Gel.": ["Bunu kabul eder.", "Sonra vardır.", "Gel."],
+    "Bu Kim. Ali. Bu Hast. Veli.": ["Bu Kim.", "Ali.", "Bu Hast.", "Veli."],
+    "Bunu X.Mah. Sonra ekle. Mahal. Sonra.": ["Bunu X.Mah.", "Sonra ekle.", "Mahal.", "Sonra."],
+    "Bu Mah! Sonra. Bu Mah!. Sonra.": ["Bu Mah!", "Sonra.", "Bu Mah!.", "Sonra."],
+    "Bu Mah.\nSonra.": ["Bu Mah.", "Sonra."],
+    # #167's ordinal rule is unchanged under the Turkish mark.
+    "Yargıtay 17. Hukuk Dairesi karar verdi. Yıl 1990. Sonra geldi.":
+        ["Yargıtay 17. Hukuk Dairesi karar verdi.", "Yıl 1990.", "Sonra geldi."],
+}
+
+# The case forms the issue's survey of real documents found, all of which join.
+TURKISH_FORMS_182 = ("Mah", "MAH", "Mh", "Cad", "CAD", "Cd", "CD", "Sok", "SOK", "Sk", "SK", "Apt", "APT", "Av",
+                     "AV", "MRK", "Merk", "SİT", "TİC", "BULV", "BLV", "Sn", "Hz")
+TURKISH_FRAGMENTS_182 = ("Mah", "MAH", "mah", "Cad", "CD", "Sok", "SİT", "Sit", "SIT", "Sıt", "Av", "md", "Md", "HD",
+                         "bk", "Şti", "A.Ş", "Ltd", "Doç", "ÖRN", "Mahal", "X.Mah", "eder", "Kısıklı", "İSKELE",
+                         "sonra", "17", "1990", "II", "xiv", "114", "[SEQ]", "[LISTNUM]", "No:3")
+TURKISH_PUNCTUATION_182 = (".", ". ", ". ", ". ", "! ", "? ", ".) ", ".” ", ".[^footnote] ", "。", "..", " ", " ", "\n",
+                           "/", "(", "„")
+
+
+def random_turkish_text(rng: random.Random) -> str:
+    return "".join(rng.choice(TURKISH_FRAGMENTS_182) + rng.choice(TURKISH_PUNCTUATION_182)
+                   for _ in range(rng.randrange(0, 30)))
+
+
+def turkish_oracle(text: str) -> list[str]:
+    """``ordinal_oracle`` plus Turkish abbreviations: each line ending in a whole-token Turkish
+    abbreviation's full stop (then any terminators, closers and note references) joined to the
+    next line of the same text line, always, or for a number abbreviation when that starts with a
+    digit or a number token, scanned naively."""
+    ordinal_end = re.compile(rf"(?:^|(?<=[\s{re.escape(OPENERS_167)}]))(?:(?:\d{{1,3}}\.)*\d{{1,3}}"
+                             r"|(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.\Z")
+    abbreviation_end = re.compile(r"(?:^|(?<=[^\w.]))([\w.]*?)\.[.!?…”’\"')\]»›]*"
+                                  r"(?:\[\^(?:footnote|endnote)\][.!?…”’\"')\]»›]*)*\Z")
+    result: list[str] = []
+    for line in text.split("\n"):
+        joined: list[str] = []
+        for found in sentences(line):
+            match = abbreviation_end.search(joined[-1]) if joined else None
+            key = match[1].replace("İ", "i").lower() if match else ""
+            if joined and ((ordinal_end.search(joined[-1]) and found[:1].isalpha())
+                           or key in TURKISH_ABBREVIATIONS
+                           or (key in TURKISH_NUMBER_ABBREVIATIONS
+                               and (found[:1].isdecimal() or found.startswith(("[SEQ]", "[LISTNUM]"))))):
+                joined[-1] += " " + found
+            else:
+                joined.append(found)
+        result.extend(joined)
+    return result
+
+
+class TurkishAbbreviationTests(unittest.TestCase):
+    """Issue #182: Turkish address and legal abbreviations in Turkish runs."""
+
+    def test_expected_sentences(self) -> None:
+        for text, expected in EXPECTED_182.items():
+            with self.subTest(text=text):
+                self.assertEqual(sentences(turkish(text)), expected)
+                self.assertEqual(turkish_oracle(text), expected)
+
+    def test_every_surveyed_form_joins_only_in_a_turkish_run(self) -> None:
+        for form in TURKISH_FORMS_182:
+            text = f"Bir {form}. Sonra 5. Bina."
+            with self.subTest(form=form):
+                self.assertEqual(sentences(turkish(text)), [text])
+                # Unmarked (English or untagged) and other ordinal-dot languages split as before.
+                self.assertEqual(sentences(text), [f"Bir {form}.", "Sonra 5.", "Bina."])
+                self.assertEqual(sentences(ordinal(text)), [f"Bir {form}.", "Sonra 5. Bina."])
+
+    def test_ordinal_rule_is_unchanged_under_the_turkish_mark(self) -> None:
+        for text, expected in EXPECTED_167.items():
+            if any(token.lower() in TURKISH_ABBREVIATIONS for token in re.findall(r"\w+(?=\.)", text)):
+                continue  # "Es war CD. Dann." joins in Turkish: "Cd." is a street.
+            with self.subTest(text=text):
+                self.assertEqual(sentences(turkish(text)), expected)
+
+    def test_matches_the_oracle_on_seeded_random_text(self) -> None:
+        rng = random.Random(20261213)
+        texts = [*EXPECTED_182, *CORPUS, *(random_turkish_text(rng) for _ in range(5000)),
+                 *(random_text(rng, issue_147=True) for _ in range(2000))]
+        for case, text in enumerate(texts):
+            with self.subTest(case=case, text=text):
+                found = sentences(turkish(text))
+                self.assertEqual(found, turkish_oracle(text))
+                self.assertFalse(any(mark in line for line in found for mark in (ORDINAL_STOP, TURKISH_STOP)))
+                # The ordinal mark alone ignores the Turkish abbreviations.
+                self.assertEqual(sentences(ordinal(text)), ordinal_oracle(text))
+
+    def test_mixed_marks_and_citations(self) -> None:
+        rng = random.Random(20261214)
+        for case in range(2000):
+            text = random_text_164(rng)
+            with self.subTest(case=case, text=text):
+                found = sentences(turkish(text))
+                self.assertFalse(any(mark in line for line in found for mark in (ORDINAL_STOP, TURKISH_STOP)))
+                bare = text.replace(CITE_START, "").replace(CITE_END, "")
+                self.assertEqual(re.sub(r"\s", "", "".join(found)), re.sub(r"\s", "", bare))
+        # Only a Turkish-marked stop reads Turkish abbreviations: a German run's "Mah." beside a Turkish run's.
+        self.assertEqual(sentences("Kent Mah" + ORDINAL_STOP + ". Ali Mah" + TURKISH_STOP + ". Veli Mah. Son."),
+                         ["Kent Mah.", "Ali Mah. Veli Mah.", "Son."])
+
+    def test_turkish_languages(self) -> None:
+        for language in ("tr", "tr-TR", "TR", "tr_TR", "tr-CY"):
+            with self.subTest(language):
+                self.assertTrue(turkish_language(language))
+                self.assertTrue(ordinal_language(language))
+        for language in ("", "x-none", "en-US", "de-DE", "az-Latn-AZ", "tur", "-tr", "t"):
+            with self.subTest(language):
+                self.assertFalse(turkish_language(language))
+
+    def test_long_runs_split_in_linear_time(self) -> None:
+        count = 20_000
+        text = turkish(" ".join(f"Kent Mah. Ana Cad. No {n + 1000}. HMK md. {n} uyarınca. Satz {n} endet." for n in range(count)))
+        runs = [turkish("Mah. " * 200_000 + "x"), turkish("1. Mah. " * 100_000 + "x")]
+        started = time.perf_counter()
+        result = sentences(text)
+        for run in runs:
+            self.assertEqual(len(sentences(run)), 1)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(result), 3 * count)
         self.assertLess(elapsed, 5.0)
 
 
