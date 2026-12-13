@@ -609,9 +609,9 @@ an edit just before a superscript, or inside a struck clause, is one `~ superscr
 Edited image alt text reads `~ image 1 (word/document.xml) alt text: "A red cat"
 → "A blue dog"`, and edited WordArt text `~ WordArt 1 (word/document.xml):
 "SALE" → "CLOSED"`.
-Ticking a legacy form checkbox reads `~ field 1 (FORMCHECKBOX "Check1")
+Ticking a legacy form checkbox reads `~ field 1 (FORMCHECKBOX)
 in word/document.xml: unchecked → checked`, and choosing another dropdown entry
-`~ field 2 (FORMDROPDOWN "Drop1") in word/document.xml: "Yes" → "No"`; the
+`~ field 2 (FORMDROPDOWN) in word/document.xml: "Yes" → "No"`; the
 new state also shows as the changed prose line the field sits on. A comment is called resolved, reopened,
 re-anchored, or edited only when its author, text, and anchor identify exactly
 one comment on each side; otherwise the report says it was removed and added.
@@ -1166,6 +1166,8 @@ the glyphs Word's content-control checkboxes use, and a dropdown as its selected
 entry's text (nothing when no entry is selected). So `Agree: ☐ Terms: Net 30`
 becomes `Agree: ☒ Terms: Net 60` in the prose diff when the box is ticked and
 another entry chosen. A changed list of dropdown entries is in metadata only.
+A form field's name is not compared: readers never see it, and LibreOffice renames
+unnamed and duplicate fields (`Bookmark`, `Check1 Copy 1`) on every save.
 A text form field's value is its display text, already in the prose.
 Content-control checkboxes need nothing extra, because their glyph is prose text.
 Comments stay out of the prose; their text, author, and anchored text (the

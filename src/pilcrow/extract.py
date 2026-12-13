@@ -180,7 +180,7 @@ HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] bl
                       "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
                       "ones are left out and not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
-                   "metadata; text form field settings are not compared.")
+                   "metadata; form field names and text form field settings are not compared.")
 # Fields whose saved result Word and LibreOffice recompute without an edit (dates and times on
 # open, print or save; page numbers and counts whenever pagination moves). Prose shows a
 # [COMMAND] token in place of their result, so a save without edits changes nothing.
@@ -293,7 +293,7 @@ UNFORMATTED = ""
 # Visible text before a formatted span that its entry keeps as context, in characters.
 FORMATTING_CONTEXT = 30
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
-# only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
+# only set behaviour (the field's name, macros, help text, enabled state). Anything else, such as w:textInput and
 # its children, keeps the unsupported construct warning.
 FORM_DATA = {
     w("ffData"): frozenset(map(w, ("name", "enabled", "calcOnExit", "entryMacro", "exitMacro", "helpText",
@@ -2401,18 +2401,17 @@ class Reader:
     def form_field(self, data: Element) -> dict[str, Any] | None:
         """The state of a legacy checkbox or dropdown form field from its w:ffData, else None.
 
-        A text input's visible value is already prose, so it records nothing here.
+        A text input's visible value is already prose, so it records nothing here. The field's
+        name (w:name) is left out: it is invisible, Word generates it, and LibreOffice renames
+        unnamed and duplicate fields ("Bookmark", "Check1 Copy 1") on every save.
         """
-        name = data.find("w:name", NS)
-        label = attr(name, "val") if name is not None else ""
         box = data.find("w:checkBox", NS)
         if box is not None:
             # The current state, else the default state; an absent w:val is on, as for any ST_OnOff.
             state = box.find("w:checked", NS)
             if state is None:
                 state = box.find("w:default", NS)
-            return {"type": "checkbox", "name": label,
-                    "checked": state is not None and on_off(attr(state, "val", "1"))}
+            return {"type": "checkbox", "checked": state is not None and on_off(attr(state, "val", "1"))}
         dropdown = data.find("w:ddList", NS)
         if dropdown is None:
             return None
@@ -2424,7 +2423,7 @@ class Reader:
         index = 0 if chosen is None else decimal(attr(chosen, "val"))
         # An index that names no entry is recorded as null, never guessed.
         selected = entries[index] if index is not None and 0 <= index < len(entries) else None
-        return {"type": "dropdown", "name": label, "entries": entries, "selected": selected}
+        return {"type": "dropdown", "entries": entries, "selected": selected}
 
     def paragraph_style_id(self, paragraph: Element) -> str:
         """The paragraph style a w:p applies: its w:pStyle, else (or when no such style exists,

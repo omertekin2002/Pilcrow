@@ -15,7 +15,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from xml.sax.saxutils import escape
+
+from pilcrow.extract import Extraction
+from pilcrow.review import build
 
 try:
     from .test_cli import (
@@ -623,10 +627,10 @@ class ReviewTests(unittest.TestCase):
         marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
         self.assertIn("\n~ Sublet: [-\u2610-]{+\u2612+}\n", marked)
         self.assertEqual(self.section(report, "Fields"),
-                         ['~ field 1 (FORMCHECKBOX "Check1") in word/document.xml: unchecked → checked'])
+                         ['~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked'])
         self.write_forms(checkbox(None, "1"), checkbox(None, "0"))
         self.assertEqual(self.section(self.review(), "Fields"),
-                         ['~ field 1 (FORMCHECKBOX "Check1") in word/document.xml: checked → unchecked'])
+                         ['~ field 1 (FORMCHECKBOX) in word/document.xml: checked → unchecked'])
 
     def test_choosing_another_dropdown_entry(self) -> None:
         self.write_forms(dropdown("Yes", "No", result="0"), dropdown("Yes", "No", result="1"))
@@ -635,40 +639,76 @@ class ReviewTests(unittest.TestCase):
         marked = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1).stdout.decode("utf-8")
         self.assertIn("\n~ Sublet: [-Yes-]{+No+}\n", marked)
         self.assertEqual(self.section(report, "Fields"),
-                         ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: "Yes" → "No"'])
+                         ['~ field 1 (FORMDROPDOWN) in word/document.xml: "Yes" → "No"'])
         self.write_forms(dropdown("Yes", "No", result="1"), dropdown("Yes", "No", "Maybe", result="1"))
         report = self.review()
         # The entry list is not prose: with the same selection, only the Fields line moves.
         self.assertIn("Prose: no changes", report)
         self.assertEqual(self.section(report, "Fields"),
-                         ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: entries changed'])
+                         ['~ field 1 (FORMDROPDOWN) in word/document.xml: entries changed'])
         self.write_forms(dropdown("Yes", "No", result="0"), dropdown("No", "Yes", result="0"))
         self.assertEqual(self.section(self.review(), "Fields"),
-                         ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: entries changed; "Yes" → "No"'])
+                         ['~ field 1 (FORMDROPDOWN) in word/document.xml: entries changed; "Yes" → "No"'])
         self.write_forms(dropdown("Yes", "No", result="1"), dropdown("Yes", "No", result="7"))
         self.assertEqual(self.section(self.review(), "Fields"),
-                         ['~ field 1 (FORMDROPDOWN "Drop1") in word/document.xml: "No" → (no entry selected)'])
+                         ['~ field 1 (FORMDROPDOWN) in word/document.xml: "No" → (no entry selected)'])
 
     def test_unnamed_and_renamed_form_fields(self) -> None:
         self.write_forms(checkbox("0", name=None), checkbox("1", name=None))
         self.assertEqual(self.section(self.review(), "Fields"),
                          ["~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked"])
-        # A renamed field, or one that changed kind, is not worded as a state change.
+        # A form field's name is not compared (#184): renaming one alone is no change, and a
+        # renamed field whose state changed is worded as a state change.
+        self.write_forms(checkbox("1"), checkbox("1", name="Other"))
+        report = self.review(code=0)
+        self.assertIn("Prose: no changes", report)
+        self.assertNotIn("Fields:", report)
         self.write_forms(checkbox("0"), checkbox("1", name="Other"))
-        self.assertEqual(self.section(self.review(), "Fields"), [
-            '- removed field 1 (FORMCHECKBOX "Check1") in word/document.xml: unchecked',
-            '+ added field 1 (FORMCHECKBOX "Other") in word/document.xml: checked'])
+        self.assertEqual(self.section(self.review(), "Fields"),
+                         ["~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked"])
+        # A field that changed kind is still removed and added.
         self.write_forms(checkbox("1"), dropdown("Yes", result="0"))
         self.assertEqual(self.section(self.review(), "Fields"), [
-            '- removed field 1 (FORMCHECKBOX "Check1") in word/document.xml: checked',
-            '+ added field 1 (FORMDROPDOWN "Drop1") in word/document.xml: "Yes"'])
+            "- removed field 1 (FORMCHECKBOX) in word/document.xml: checked",
+            '+ added field 1 (FORMDROPDOWN) in word/document.xml: "Yes"'])
 
-    def test_markdown_escapes_form_field_names_and_entries(self) -> None:
+    def test_form_fields_named_as_libreoffice_names_them_review_clean(self) -> None:
+        # LibreOffice names every unnamed form field ("Bookmark", "Bookmark Copy 1") and renames
+        # duplicates ("Onay7 Copy 1") on save; Word allows both (#184).
+        def form(*names: str | None) -> str:
+            boxes = [checkbox(state, name=name) for state, name in zip(("0", "1", "1", "0"), names, strict=True)]
+            return "".join(f"<w:p>{run(f'Item {i}: ')}{box}</w:p>" for i, box in enumerate(boxes, 1))
+
+        make_docx(self.old, form(None, "Onay7", "Onay7", None) + f"<w:p>{dropdown('Yes', 'No', result='1', name=None)}</w:p>")
+        make_docx(self.new, form("Bookmark", "Onay7", "Onay7 Copy 1", "Bookmark Copy 1")
+                  + f"<w:p>{dropdown('Yes', 'No', result='1', name='Bookmark Copy 2')}</w:p>")
+        report = self.review(code=0)
+        self.assertIn("Prose: no changes", report)
+        self.assertNotIn("Fields:", report)
+
+    def test_companion_form_names_from_older_releases_are_not_compared(self) -> None:
+        # Companions written before #184 record a form field's name; a review against one
+        # reports no field change when only the name differs.
+        def field(form: dict[str, Any]) -> dict[str, Any]:
+            return {"command": "FORMCHECKBOX", "sha256": "0" * 64, "part": "word/document.xml", "form": form}
+
+        prose = "Sublet: \u2610\n"
+        named = Extraction(prose, {"fields": [field({"type": "checkbox", "name": "Check1", "checked": False})]})
+        unnamed = Extraction(prose, {"fields": [field({"type": "checkbox", "checked": False})]})
+        report = build(named, unnamed)
+        self.assertFalse(report.changed)
+        self.assertEqual(report.sections, [])
+        ticked = Extraction(prose, {"fields": [field({"type": "checkbox", "checked": True})]})
+        self.assertEqual([(s.title, s.lines) for s in build(named, ticked).sections],
+                         [("Fields", ["~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked"])])
+
+    def test_markdown_escapes_form_field_entries(self) -> None:
+        # The name would need escaping too; it is not shown at all (#184).
         self.write_forms(dropdown("*Yes*", "[No](x)", result="0", name="<b>|"),
                          dropdown("*Yes*", "[No](x)", result="1", name="<b>|"))
         self.assertEqual(self.section(self.review(), "Fields"),
-                         ['~ field 1 (FORMDROPDOWN "<b>|") in word/document.xml: "*Yes*" → "[No](x)"'])
-        self.assertIn('- `~` field 1 (FORMDROPDOWN "&lt;b&gt;\\|") in word/document.xml\\: '
+                         ['~ field 1 (FORMDROPDOWN) in word/document.xml: "*Yes*" → "[No](x)"'])
+        self.assertIn('- `~` field 1 (FORMDROPDOWN) in word/document.xml\\: '
                       '"\\*Yes\\*" → "\\[No\\](x)"\n', self.markdown())
 
     def test_image_swap(self) -> None:

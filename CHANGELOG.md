@@ -128,6 +128,18 @@ covers them all.
   symbol fonts, Private Use Area codes in any font (such as `F000`), control
   characters and malformed codes keep their placeholder
   ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
+- Re-saving a Word document with legacy checkbox or dropdown form fields in
+  LibreOffice without edits no longer makes `pilcrow check` stale or
+  `pilcrow review` report removed and added fields. LibreOffice names every
+  unnamed form field (`Bookmark`, `Bookmark Copy 1`, …) and renames duplicates
+  (`Onay7 Copy 1`), which Word allows, for example in a copied field. A form
+  field's name is invisible to readers, so `.meta.json` no longer records it:
+  a checkbox's `form` is `{"type", "checked"}` and a dropdown's
+  `{"type", "entries", "selected"}`. Review words a form field by its command
+  alone (`~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked`).
+  Renaming a form field alone is no longer a change; ticking a box, choosing
+  another entry or changing a dropdown's entries still is, and the prose is
+  unchanged ([#184](https://github.com/omertekin2002/Pilcrow/issues/184)).
 - An empty `<w:pict/>` (no child elements), which Word shows as nothing, now shows
   nothing in prose instead of `[Unsupported pict]` and two warnings. A LibreOffice
   save drops it, so such a save without edits no longer changes the prose or the
@@ -185,6 +197,11 @@ covers them all.
 - Documents with an empty `<w:pict/>`: its `[Unsupported pict]` placeholder leaves
   `.prose.md`, and `.meta.json` loses its two warnings when no other placeholder
   picture is left, so their companions go stale once. Other documents produce
+  byte-identical companions.
+- Documents with legacy checkbox or dropdown form fields (`FORMCHECKBOX`,
+  `FORMDROPDOWN`): each field's `form` in `.meta.json` loses its `name`, and the
+  form field coverage warning now says names are not compared, so their
+  companions go stale once. Prose is unchanged. Other documents produce
   byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
