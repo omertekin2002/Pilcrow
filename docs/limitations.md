@@ -590,6 +590,16 @@ that disappears is an error; discovery treats deleted tracked files as absent an
 reports any existing companions as orphans. Empty discovery can succeed with
 “No DOCX documents selected”; verify the scope when that is unexpected.
 
+Reviewing two folders (`pilcrow review OLD_DIR NEW_DIR`) matches documents by
+their exact path inside each folder. A document moved to a path that differs only
+by case is a removal plus an addition; when its bytes are unchanged the
+identical-file pairing reports it as one `Renamed:` line, and otherwise the
+likely-rename comparison may pair it. Paths are not Unicode-normalised either, so
+a name saved in a different normalisation form counts as a different path. Every
+document present on both sides is read once to compare its bytes, so a cloud-only
+placeholder, such as an online-only OneDrive or iCloud file, may be downloaded
+when the review reads it.
+
 ## Revisit with real documents
 
 1. Validate real Word saves on Windows/macOS and Desktop's companion diffs, including

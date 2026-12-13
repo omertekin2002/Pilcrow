@@ -16,6 +16,7 @@ from .files import (
     blob_location,
     changed,
     companions,
+    compare_trees,
     conflict_stages,
     conflicted,
     eligible,
@@ -84,12 +85,14 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser(
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
         usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
+              "       %(prog)s [--format {text,markdown}] [--word-diff] [--no-renames] OLD_DIR NEW_DIR\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
               "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
-        description="Compare OLD with NEW; or PATH at REV with the PATH in the work tree; "
+        description="Compare OLD with NEW; or every DOCX that differs between the folders OLD_DIR and NEW_DIR, "
+                    "read from disk with no Git, as with --all; or PATH at REV with the PATH in the work tree; "
                     "or PATH at the first REV with PATH at the second, without reading the work tree. "
                     "One --rev may instead be a Git range, as in git diff: A..B compares A with B, and "
                     "A...B compares the merge base of A and B with B; an empty side means HEAD. "
@@ -98,8 +101,8 @@ def parser() -> argparse.ArgumentParser:
                     "base, and which prose lines both sides changed, read from the index; with --conflict --all, "
                     "every conflicted DOCX within --root.")
     command.add_argument("paths", type=Path, nargs="*", metavar="PATH",
-                         help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes), "
-                              "or with --rev one DOCX path relative to the current directory")
+                         help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes, "
+                              "or two folders), or with --rev one DOCX path relative to the current directory")
     command.add_argument("--rev", action="append", default=[], metavar="REV",
                          help="read PATH as committed at this Git revision; give it once or twice, as in git diff, "
                               "or once as a range: A..B (A to B) or A...B (from the merge base of A and B to B), "
@@ -115,8 +118,8 @@ def parser() -> argparse.ArgumentParser:
                          help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
     command.add_argument("--no-renames", action="store_true",
-                         help="with --rev ... --all: never pair a removed document with an added one; list both "
-                              "as removed and added")
+                         help="with --rev ... --all or two folders: never pair a removed document with an added "
+                              "one; list both as removed and added")
     command.add_argument("--root", type=Path, default=None,
                          help="with --all or --conflict --all: the scope to review (default: current directory)")
     command.add_argument("--conflict", action="store_true",
@@ -354,29 +357,19 @@ def skipped(name: str) -> None:
 CONFLICT_HINT = "pilcrow review --conflict --all"
 
 
-def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], base: str,
-                   head: str | None) -> Pairing | None:
+def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], old: Callable[[str], Extraction],
+                   new: Callable[[str], Extraction], worktree: bool) -> Pairing | None:
     """Pair the removed and added documents of a ``review --all`` listing (see ``renames.listed``), or None.
 
-    Removed documents are read from ``base``; added ones from ``head``, or from
-    the work tree, where the files are hashed for their blob IDs in one Git
-    process. Without both a removed and an added document nothing is read and
-    the result is None.
+    ``old`` reads a removed document and ``new`` an added one. When the new
+    side is the ``worktree``, the added files are hashed for their blob IDs in
+    one Git process. Without both a removed and an added document nothing is
+    read and the result is None.
     """
     added = [path for letter, path in listing if letter == "A"]
-    if head is None and added and any(letter == "D" for letter, _ in listing):  # only if listed() will pair
+    if worktree and added and any(letter == "D" for letter, _ in listing):  # only if listed() will pair
         ids = {**ids, **blob_ids(root, added)}
-
-    def committed(commit: str, path: str) -> Extraction:
-        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
-
-    def worktree(path: str) -> Extraction:
-        source = root / path
-        no_symlinks(source, root)
-        return extract(source)
-
-    return listed(listing, ids, functools.partial(committed, base),
-                  functools.partial(committed, head) if head is not None else worktree)
+    return listed(listing, ids, old, new)
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
@@ -425,67 +418,123 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
     if not listing:
         write("No DOCX documents changed.\n")
         return 0
+
+    def committed(commit: str, path: str) -> Extraction:
+        # From the repository that listed the path, even if a nested one now sits on it.
+        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
+
+    def worktree(path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    old = functools.partial(committed, commits[0])
+    new = worktree if head is None else functools.partial(committed, head)
+    pairing = likely_renames(root, listing, ids, old, new, head is None) if renames else None
+    return report_listing(listing, pairing, lambda path: f"{names[0]}:{prefix}{path}",
+                          (lambda path: prefix + path) if head is None else (lambda path: f"{names[1]}:{prefix}{path}"),
+                          old, new, output, marks)
+
+
+def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_label: Callable[[str], str],
+                   new_label: Callable[[str], str], old: Callable[[str], Extraction], new: Callable[[str], Extraction],
+                   output: str = "text", marks: bool = False) -> int:
+    """Print one entry per document of a non-empty listing, in its order, and return the exit status.
+
+    ``listing`` holds ``(letter, path)`` entries as ``files.changed`` lists
+    them, plus ``C`` for a conflicted document. ``old_label`` and ``new_label``
+    name a path on each side; ``old`` and ``new`` read it from that side, and
+    may raise. A removed and an added document that ``pairing`` pairs print as
+    one entry at the added path; each candidate it could not read is a note on
+    stderr. A document that cannot be read is an error on stderr and the others
+    are still reported. Exit codes: 2 if any document could not be read, else 1
+    if any document changed, was added, was removed, was paired or is
+    conflicted, else 0.
+    """
     pairs: dict[str, Pair] = {}
-    pairing = likely_renames(root, listing, ids, commits[0], head) if renames else None
     if pairing is not None:
         pairs = {found.added.path: found for found in pairing.pairs}
         for candidate, problem in pairing.unreadable:
-            label = (f"{names[0]}:{prefix}{candidate.path}" if ("D", candidate.path) in listing
-                     else prefix + candidate.path if head is None else f"{names[1]}:{prefix}{candidate.path}")
+            label = (old_label(candidate.path) if ("D", candidate.path) in listing else new_label(candidate.path))
             print(f"note: {label}: not compared as a likely rename: {str(problem) or type(problem).__name__}",
                   file=sys.stderr)
     moved = {found.removed.path for found in pairs.values()}
     status = 0
     first = True
     for letter, path in listing:
-        name = prefix + path
-        old_label = f"{names[0]}:{name}"
-        new_label = name if head is None else f"{names[1]}:{name}"
+        old_name, new_name = old_label(path), new_label(path)
         if letter == "D" and path in moved:
             continue  # printed with the added document it pairs with
         if letter == "A" and path in pairs:
             found = pairs[path]
-            old_label = f"{names[0]}:{prefix}{found.removed.path}"
+            old_name = old_label(found.removed.path)
             if found.identical:
-                printed = (f"## Renamed: {code(old_label)} → {code(new_label)} ({IDENTICAL})\n" if output == "markdown"
-                           else f"Renamed: {old_label} → {new_label} ({IDENTICAL})\n")
+                printed = (f"## Renamed: {code(old_name)} → {code(new_name)} ({IDENTICAL})\n" if output == "markdown"
+                           else f"Renamed: {old_name} → {new_name} ({IDENTICAL})\n")
             else:
                 report = build(found.removed.read(), found.added.read(), marks)
-                printed = (markdown(report, old_label, new_label, heading(found, old_label, new_label))
+                printed = (markdown(report, old_name, new_name, heading(found, old_name, new_name))
                            if output == "markdown"
-                           else f"Review: {old_label} → {new_label} ({LIKELY}: {evidence(found)})\n\n{text(report)}")
+                           else f"Review: {old_name} → {new_name} ({LIKELY}: {evidence(found)})\n\n{text(report)}")
             status = max(status, 1)
         elif letter == "C":
-            printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
-                       else f"Conflicted: {name} (review it with {CONFLICT_HINT})\n")
+            printed = (f"- Conflicted: {code(new_name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
+                       else f"Conflicted: {new_name} (review it with {CONFLICT_HINT})\n")
             status = max(status, 1)
         elif letter in ("A", "D"):
-            kind, label = ("Added", new_label) if letter == "A" else ("Removed", old_label)
+            kind, label = ("Added", new_name) if letter == "A" else ("Removed", old_name)
             printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
             status = max(status, 1)
         else:
             results = []
-            for label, commit in ((old_label, commits[0]), (new_label, head)):
+            for label, load in ((old_name, old), (new_name, new)):
                 try:
-                    if commit is None:
-                        source = root / path
-                        no_symlinks(source, root)
-                        results.append(extract(source))
-                    else:  # from the repository that listed the path, even if a nested one now sits on it
-                        results.append(extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES)))
+                    results.append(load(path))
                 except Exception as exc:  # not only DocumentError: one document must never stop the others
                     print(f"error: {label}: {str(exc) or type(exc).__name__}", file=sys.stderr)
                     status = 2
             if len(results) != 2:
                 continue
             report = build(results[0], results[1], marks)
-            printed = (markdown(report, old_label, new_label) if output == "markdown"
-                       else f"Review: {old_label} → {new_label}\n\n{text(report)}")
+            printed = (markdown(report, old_name, new_name) if output == "markdown"
+                       else f"Review: {old_name} → {new_name}\n\n{text(report)}")
             if report.changed:
                 status = max(status, 1)
         write(printed if first else f"\n{printed}")
         first = False
     return status
+
+
+def review_folders(old: Path, new: Path, output: str = "text", marks: bool = False, renames: bool = True) -> int:
+    """Review every eligible DOCX that differs between the folders ``old`` and ``new``; never write files.
+
+    No Git is used: both trees are walked on the file system (``files.compare_trees``),
+    and only documents whose bytes differ are read. Each document is named by
+    its folder as given, joined with its path in the folder. The report, rename
+    pairing and exit codes are those of ``review --rev ... --all``.
+    """
+    links: tuple[list[str], list[str]] = ([], [])
+    try:
+        listing, ids = compare_trees(old, new, links)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for root, found in zip((old, new), links, strict=True):
+        for path in found:
+            skipped(str(root / path))
+    if not listing:
+        write("No DOCX documents changed.\n")
+        return 0
+
+    def read(root: Path, path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    load_old, load_new = functools.partial(read, old), functools.partial(read, new)
+    pairing = listed(listing, ids, load_old, load_new) if renames else None
+    return report_listing(listing, pairing, lambda path: str(old / path), lambda path: str(new / path),
+                          load_old, load_new, output, marks)
 
 
 def companion_names(root: Path, path: str) -> list[str]:
@@ -610,6 +659,34 @@ def export_staged(root: Path) -> int:
     return status
 
 
+def folder_review(args: argparse.Namespace) -> int:
+    """Check ``review OLD NEW`` when either is a folder, then review the two folders."""
+    old, new = args.paths
+    for path, other in ((old, new), (new, old)):
+        if not path.is_dir():
+            print(f"error: {other} is a folder but {path} is not; give two DOCX files or two folders",
+                  file=sys.stderr)
+            return 2
+    given = [flag for flag, used in (("--rev", args.rev), ("--conflict", args.conflict), ("--all", args.all),
+                                     ("--merge-base", args.merge_base), ("--root", args.root is not None)) if used]
+    if given:
+        args.usage_error(f"two folders are compared as they are on disk; drop {', '.join(given)}")
+    try:
+        first, second = old.resolve(), new.resolve()
+    except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop before 3.13
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if first == second:
+        print(f"error: {old} and {new} are the same folder; give two different folders", file=sys.stderr)
+        return 2
+    for inner, outer, resolved_inner, resolved_outer in ((old, new, first, second), (new, old, second, first)):
+        if resolved_outer in resolved_inner.parents:
+            print(f"error: {inner} is inside {outer}; give two folders that do not contain each other",
+                  file=sys.stderr)
+            return 2
+    return review_folders(old, new, args.format, args.word_diff, not args.no_renames)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # A piped stdout on Windows uses the ANSI code page; escape file names it
     # cannot encode, as stderr already does, instead of failing the document.
@@ -619,6 +696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "textconv":
         return textconv(args.path)
     if args.command == "review":
+        if len(args.paths) == 2 and any(path.is_dir() for path in args.paths):
+            return folder_review(args)
         if args.conflict:
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
                                              ("--no-renames", args.no_renames),
@@ -657,7 +736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling,
                               not args.no_renames)
         if args.no_renames:
-            args.usage_error("--no-renames needs --rev REV --all")
+            args.usage_error("--no-renames needs --rev REV --all, or two folders")
         if args.merge_base:
             args.usage_error("--merge-base needs --all")
         if args.root is not None:
