@@ -703,6 +703,7 @@ class ReviewTests(unittest.TestCase):
                          [("Fields", ["~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked"])])
 
     def test_markdown_escapes_form_field_entries(self) -> None:
+        # The name would need escaping too; it is not shown at all (#184).
         self.write_forms(dropdown("*Yes*", "[No](x)", result="0", name="<b>|"),
                          dropdown("*Yes*", "[No](x)", result="1", name="<b>|"))
         self.assertEqual(self.section(self.review(), "Fields"),

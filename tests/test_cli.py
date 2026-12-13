@@ -1896,6 +1896,21 @@ class CLITests(unittest.TestCase):
         make_docx(source, f"<w:p>{checkbox(None, '1')}</w:p>")
         self.cli("check", source, "--root", self.root, code=1)
 
+    def test_form_fields_renamed_as_libreoffice_names_them_keep_companions_fresh(self) -> None:
+        # LibreOffice names unnamed form fields and renames duplicates on save (#184).
+        def form(*names: str | None) -> str:
+            boxes = [checkbox(state, name=name) for state, name in zip(("0", "1", "1"), names[:3], strict=True)]
+            return "".join(f"<w:p>{box}</w:p>" for box in boxes) + (
+                f"<w:p>{dropdown('Yes', 'No', result='1', name=names[3])}</w:p>")
+
+        source = self.root / "essay.docx"
+        self.export_form(form(None, "Onay7", "Onay7", None))
+        before = self.exported()
+        make_docx(source, form("Bookmark", "Onay7", "Onay7 Copy 1", "Bookmark Copy 1"))
+        self.cli("check", source, "--root", self.root)
+        self.cli("export", source, "--root", self.root)
+        self.assertEqual(before, self.exported())
+
     def test_choosing_another_dropdown_entry_changes_prose_and_metadata(self) -> None:
         source = self.root / "essay.docx"
         meta = self.export_form(f"<w:p>{run('Sublet allowed: ')}{dropdown('Yes', 'No', result='0')}</w:p>")

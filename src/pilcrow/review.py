@@ -1017,8 +1017,8 @@ def form_of(entry: Entry) -> Entry:
 def field_view(fields: Sequence[Entry]) -> list[Entry]:
     """Fields without a form field's name, which is not compared.
 
-    Companions written before names were left out still record one; ignoring it means a
-    review against such a companion reports no change when only the name differs.
+    Metadata written before names were left out (#184) still records one; ignoring it means
+    comparing such metadata with new metadata reports no field change when only the name differs.
     """
     return [{**entry, "form": {k: v for k, v in form.items() if k != "name"}}
             if isinstance(form := entry.get("form"), dict) and "name" in form else entry for entry in fields]

@@ -176,8 +176,7 @@ in word/document.xml: unchecked → checked` or `~ field 2 (FORMDROPDOWN)
 in word/document.xml: "Yes" → "No"`, and a changed list of dropdown entries as
 `entries changed`; a form field that changed kind is listed as removed and added,
 with its state. Form field names are not compared, so a renamed field is no
-change, including against a companion written before names were left out, which
-still records one.
+change.
 Long texts are shortened to 80 characters for display.
 
 `pilcrow review --conflict PATH` reads the three index stages of one conflicted

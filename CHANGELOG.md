@@ -136,8 +136,7 @@ covers them all.
   field's name is invisible to readers, so `.meta.json` no longer records it:
   a checkbox's `form` is `{"type", "checked"}` and a dropdown's
   `{"type", "entries", "selected"}`. Review words a form field by its command
-  alone (`~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked`)
-  and ignores the name a companion from an older release still records.
+  alone (`~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked`).
   Renaming a form field alone is no longer a change; ticking a box, choosing
   another entry or changing a dropdown's entries still is, and the prose is
   unchanged ([#184](https://github.com/omertekin2002/Pilcrow/issues/184)).
