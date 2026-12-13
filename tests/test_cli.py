@@ -359,13 +359,14 @@ def dropdown(*entries: str, result: str | None = "0", default: str | None = None
     return form_field("FORMDROPDOWN", data, name=name)
 
 
-def checkbox_entry(checked: bool, name: str = "Check1", part: str = "word/document.xml") -> dict[str, Any]:
+def checkbox_entry(checked: bool, part: str = "word/document.xml") -> dict[str, Any]:
+    """A checkbox's field entry: a form field's name is not recorded (#184)."""
     return {"command": "FORMCHECKBOX", "sha256": hashlib.sha256(b"FORMCHECKBOX").hexdigest(), "part": part,
-            "form": {"type": "checkbox", "name": name, "checked": checked}}
+            "form": {"type": "checkbox", "checked": checked}}
 
 
-def dropdown_form(entries: list[str], selected: str | None, name: str = "Drop1") -> dict[str, Any]:
-    return {"type": "dropdown", "name": name, "entries": entries, "selected": selected}
+def dropdown_form(entries: list[str], selected: str | None) -> dict[str, Any]:
+    return {"type": "dropdown", "entries": entries, "selected": selected}
 
 
 def field_char(kind: str) -> str:
@@ -475,7 +476,7 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
                        "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
                        "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
-                   "metadata; text form field settings are not compared.")
+                   "metadata; form field names and text form field settings are not compared.")
 SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
                   "caption is inserted; their values are not compared.")
 STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
@@ -1889,7 +1890,7 @@ class CLITests(unittest.TestCase):
             with self.subTest(xml=xml):
                 meta = self.export_form(f"<w:p>{xml}</w:p>")
                 self.assertEqual(meta["fields"][0]["form"]["checked"], checked)
-        self.assertEqual(meta["fields"][0]["form"]["name"], "")
+        self.assertNotIn("name", meta["fields"][0]["form"])
         # w:default is the state when w:checked is absent, so changing it is stale too.
         source = self.root / "essay.docx"
         make_docx(source, f"<w:p>{checkbox(None, '1')}</w:p>")
@@ -2004,8 +2005,8 @@ class CLITests(unittest.TestCase):
         meta = self.export_form(body, extra=extra, relationships=relationships)
         # Like every field, one inside a tracked deletion is not recorded; an insertion's is.
         self.assertEqual(meta["fields"], [
-            checkbox_entry(True, "InBox"), checkbox_entry(True, "Inserted"),
-            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "header"),
+            checkbox_entry(True), checkbox_entry(True),
+            checkbox_entry(False, "word/footnotes.xml"), checkbox_entry(True, "header"),
         ])
 
     def test_recorded_form_data_no_longer_warns_but_text_inputs_still_do(self) -> None:
@@ -3475,16 +3476,19 @@ class EquationTextTests(unittest.TestCase):
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
             # Re-pinned when pictures got prose lines (#132): only the figure's line moved, and
             # its placeholder warning left the metadata.
+            # Re-pinned when form field names were left out (#184): only the checkbox's form
+            # entry and the form field note moved.
             ".prose.md": "c1ee888fc144e8ac21aba837d28abf3155a6678239b383fbf117aed793e84599",
-            ".meta.json": "7d86b6b2744264288892c31bb60ebd24c3aadd957b748b2d2f193e922ef97c1f",
+            ".meta.json": "cda9e1136028595e64d19f8b2fdb8019676f5c4edd4dbf8a86b66a20bf4463bf",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
-            # Re-pinned when pictures got prose lines (#132), as above.
+            # Re-pinned when pictures got prose lines (#132), as above, and when form field
+            # names were left out (#184), as above.
             ".prose.md": "4209dba25e3d0fd7569be917fb3adf48ecf7256c7fa639a37edbdb6073cc62cc",
-            ".meta.json": "a3599dbe38c4967eccdcfeec50b1f2ef45824be4844732a79e09a0a80a31b655",
+            ".meta.json": "781479ae8c6145c83ddd167151bc2dfdd9717c89d674a3365834e6afc61044ff",
         })
 
 
@@ -5015,9 +5019,10 @@ class NestedFieldTests(unittest.TestCase):
 
     def test_documents_without_nested_code_fields_keep_their_companions(self) -> None:
         # Pins the companions, from before nested code fields were hidden (re-pinned when the
-        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96), of fields that are not
-        # nested in a code: a PAGE field, a TOC with a PAGEREF in its result, stray code text, a
-        # simple field, a form checkbox, and an unclosed field, in the body and a footer.
+        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96, and when form field names
+        # were left out, #184), of fields that are not nested in a code: a PAGE field, a TOC with
+        # a PAGEREF in its result, stray code text, a simple field, a form checkbox, and an
+        # unclosed field, in the body and a footer.
         footer = f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{complex_field(code(" PAGE "), run("2"))}</w:p></w:ftr>'
         toc = complex_field(code(r' TOC \o "1-3" '),
                             run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3")))
@@ -5034,7 +5039,7 @@ class NestedFieldTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             ".prose.md": "9913bd52dfa03b24e47d7288d54dd91d29c1b763a915d72931c73855de733adc",
-            ".meta.json": "b9104e8177a4c20de2d929a74007c3c05fe7ef1daa2a4f3394c33406a7002e4f",
+            ".meta.json": "983d0ce779134f15bc2b18003baff520749940d9e235d727a667b401c766ec2d",
         })
 
 

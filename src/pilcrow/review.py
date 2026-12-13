@@ -1014,11 +1014,19 @@ def form_of(entry: Entry) -> Entry:
     return form if isinstance(form, dict) else {}
 
 
+def field_view(fields: Sequence[Entry]) -> list[Entry]:
+    """Fields without a form field's name, which is not compared.
+
+    Companions written before names were left out still record one; ignoring it means a
+    review against such a companion reports no change when only the name differs.
+    """
+    return [{**entry, "form": {k: v for k, v in form.items() if k != "name"}}
+            if isinstance(form := entry.get("form"), dict) and "name" in form else entry for entry in fields]
+
+
 def field_label(entry: Entry) -> str:
-    """"FORMCHECKBOX "Check1"" for a named form field, else the field's command."""
-    command = entry.get("command") or "empty"
-    name = form_of(entry).get("name")
-    return f"{command} {short(name)}" if name else command
+    """The field's command, such as FORMCHECKBOX."""
+    return entry.get("command") or "empty"
 
 
 def form_state(form: Entry) -> str:
@@ -1037,10 +1045,10 @@ def describe_field(entry: Entry, position: int) -> str:
 
 def change_field(old: Entry, new: Entry, _: int, j: int) -> str | None:
     if only_differs(old, new, "sha256"):
-        return f"~ field {j + 1} ({new.get('command') or 'empty'}) in {new.get('part')}: instruction changed"
+        return f"~ field {j + 1} ({field_label(new)}) in {new.get('part')}: instruction changed"
     if only_differs(old, new, "form"):
         a, b = form_of(old), form_of(new)
-        # A form field whose kind or name changed, or that gained or lost its form data, is removed and added.
+        # A form field whose kind changed, or that gained or lost its form data, is removed and added.
         if not only_differs(a, b, "checked", "entries", "selected") or a.get("type") not in ("checkbox", "dropdown"):
             return None
         details = []
@@ -1298,6 +1306,7 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
     old_tracked = [e for e in old_review if e.get("kind") != "comment"]
     new_tracked = [e for e in new_review if e.get("kind") != "comment"]
     old_warnings, new_warnings = a.get("warnings", []), b.get("warnings", [])
+    old_fields, new_fields = field_view(a.get("fields", [])), field_view(b.get("fields", []))
     # Both object sections can be unchanged while their entries moved past each other, e.g. a
     # block-level equation moved across a chart: never report "no changes" then.
     objects_moved = (a.get("objects", []) != b.get("objects", [])
@@ -1317,8 +1326,8 @@ def build(old: Extraction, new: Extraction, marks: bool = False) -> Report:
         notice("Hyperlinks", entries_section(a.get("hyperlinks", []), b.get("hyperlinks", []),
                                              describe_link, change_link),
                a.get("hyperlinks") != b.get("hyperlinks")),
-        notice("Fields", entries_section(a.get("fields", []), b.get("fields", []), describe_field, change_field),
-               a.get("fields") != b.get("fields")),
+        notice("Fields", entries_section(old_fields, new_fields, describe_field, change_field),
+               old_fields != new_fields),
         notice("Images", entries_section(a.get("images", []), b.get("images", []), describe_image, change_image),
                a.get("images") != b.get("images")),
         notice("Equations and symbols",
