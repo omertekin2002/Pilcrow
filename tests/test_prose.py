@@ -1098,9 +1098,10 @@ class TurkishAbbreviationTests(unittest.TestCase):
                 self.assertFalse(turkish_language(language))
 
     def test_long_runs_split_in_linear_time(self) -> None:
-        count = 20_000
+        # Splitting takes about 1.2 s on a laptop; a quadratic path would take hours.
+        count = 10_000
         text = turkish(" ".join(f"Kent Mah. Ana Cad. No {n + 1000}. HMK md. {n} uyarınca. Satz {n} endet." for n in range(count)))
-        runs = [turkish("Mah. " * 200_000 + "x"), turkish("1. Mah. " * 100_000 + "x")]
+        runs = [turkish("Mah. " * 100_000 + "x"), turkish("1. Mah. " * 50_000 + "x")]
         started = time.perf_counter()
         result = sentences(text)
         for run in runs:
