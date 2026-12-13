@@ -3,7 +3,8 @@ and Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer terminators (issu
 and whole-word --word-diff marks for words with vowel signs (issue #130),
 and footnote and endnote references after a sentence's full stop (issue #147),
 and superscript citations after a sentence's full stop (issue #164),
-and ordinal numbers with a full stop in German, Turkish and other ordinal-dot languages (issue #167).
+and ordinal numbers with a full stop in German, Turkish and other ordinal-dot languages (issue #167),
+and Turkish address and legal abbreviations in Turkish text (issue #182).
 
 Run with ``python -m unittest discover -s tests -v`` from the project root.
 """
@@ -535,7 +536,7 @@ class OrdinalTests(CommandTests):
         result = extract(path)
         outputs = result.outputs()
         for name_, data in outputs.items():
-            for mark in (b"\x03", b"\x04", b"\x05", b"\\u0003", b"\\u0004", b"\\u0005"):
+            for mark in (b"\x03", b"\x04", b"\x05", b"\x06", b"\\u0003", b"\\u0004", b"\\u0005", b"\\u0006"):
                 self.assertNotIn(mark, data, name_)
         return result.prose, outputs
 
@@ -673,6 +674,136 @@ class OrdinalTests(CommandTests):
         prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
         changed = [line for line in prose.splitlines()[3:] if line[:1] in "-+~"]
         self.assertEqual(changed, ["~ Am 3. Oktober 1990 wurde Deutschland [-vereint-]{+wiedervereinigt+}."])
+
+
+ADDRESS = "Altunizade Mah. Kısıklı Cad. No: 12"
+ADDRESS_CAPS = "SELİMİYE MAH. HAREM İSKELE CAD. HÜLYA APT. NO:3 D:4 ÜSKÜDAR/İSTANBUL"
+LAWYER = "Sayın Av. Osman Yılmaz’ın talebi."
+ARTICLE = "HMK md. 114 uyarınca karar verildi. Bu md. Sonra geldi."
+STILL_SPLIT = "Acme Ltd. Şti. Geldi. ABC A.Ş. Gitti. Bunu kabul eder. Sonra vardır. Gel."
+# Every case form the issue's survey of real documents found, and the Turkish dotted capitals.
+FORMS = "Kent SİT. A Blok, Kent Sit. B, Ana MRK. Bina, Ana Mrk. Bina, Atatürk BULV. No 5, TİC. LTD. Şti."
+TURKISH_182 = (ADDRESS, ADDRESS_CAPS, LAWYER, ARTICLE, STILL_SPLIT, FORMS)
+TURKISH_182_LINES = (f"{ADDRESS}\n\n{ADDRESS_CAPS}\n\n{LAWYER}\n\nHMK md. 114 uyarınca karar verildi.\nBu md.\nSonra geldi.\n\n"
+                     "Acme Ltd. Şti.\nGeldi.\nABC A.Ş.\nGitti.\nBunu kabul eder.\nSonra vardır.\nGel.\n\n" + FORMS + "\n")
+# The same paragraphs as English, untagged or x-none text, as before issue #182.
+UNTAGGED_182_LINES = ("Altunizade Mah.\nKısıklı Cad.\nNo: 12\n\nSELİMİYE MAH.\nHAREM İSKELE CAD.\nHÜLYA APT.\n"
+                      "NO:3 D:4 ÜSKÜDAR/İSTANBUL\n\nSayın Av.\nOsman Yılmaz’ın talebi.\n\nHMK md.\n114 uyarınca karar verildi.\n"
+                      "Bu md.\nSonra geldi.\n\nAcme Ltd.\nŞti.\nGeldi.\nABC A.Ş.\nGitti.\nBunu kabul eder.\nSonra vardır.\nGel.\n\n"
+                      "Kent SİT.\nA Blok, Kent Sit.\nB, Ana MRK.\nBina, Ana Mrk.\nBina, Atatürk BULV.\nNo 5, TİC.\nLTD.\nŞti.\n")
+
+
+class TurkishAbbreviationTests(CommandTests):
+    """Issue #182: Turkish address and legal abbreviations keep their sentence in a Turkish run."""
+
+    extract = OrdinalTests.extract
+    prose = OrdinalTests.prose
+
+    def body(self) -> str:
+        return "".join(para(run(text)) for text in TURKISH_182)
+
+    def test_turkish_abbreviations_stay_in_their_sentence(self) -> None:
+        self.assertEqual(self.prose(self.body(), defaults=lang("tr-TR")), TURKISH_182_LINES)
+        # Runs split around the abbreviation and its full stop read as one run does.
+        split = para(run("Altunizade Mah"), run("."), run(" Kısıklı"), run(" Cad. "), run("No: 12"))
+        self.assertEqual(self.prose(split, defaults=lang("tr-TR")), ADDRESS + "\n")
+
+    def test_other_languages_split_as_before(self) -> None:
+        # English, untagged and x-none text keep their lines, and so does German, another ordinal-dot
+        # language, since this text holds no ordinal.
+        for defaults in (lang("en-US"), "", lang("x-none"), lang("en-US", eastAsia="tr-TR", bidi="tr-TR")):
+            with self.subTest(defaults):
+                self.assertEqual(self.prose(self.body(), defaults=defaults), UNTAGGED_182_LINES)
+        self.assertEqual(self.prose(self.body(), defaults=lang("de-DE")), UNTAGGED_182_LINES)
+
+    def test_the_language_of_the_run_holding_the_stop_decides(self) -> None:
+        body = para(styled("Kent Mah", lang("tr-TR")), styled(". Ana Cad", lang("en-US")),
+                    styled(". Bina Apt", lang("de-DE")), styled(". Son Sok. Bitti.", lang("tr-TR")))
+        # "Mah." ends in the English run and "Cad." in the German one; "Apt." ends in a Turkish run.
+        self.assertEqual(self.prose(body), "Kent Mah.\nAna Cad.\nBina Apt. Son Sok. Bitti.\n")
+        # A Turkish paragraph or character style counts like direct formatting.
+        styles = ordinal_styles(lang("en-US"), char_style("Turkish", lang("tr-TR")),
+                                char_style("TurkishPara", lang("tr-TR"), kind="paragraph"))
+        for body in (para(styled(ADDRESS, '<w:rStyle w:val="Turkish"/>')), para(run(ADDRESS), style="TurkishPara")):
+            with self.subTest(body):
+                self.assertEqual(self.prose(body, styles=styles), ADDRESS + "\n")
+
+    def test_a_table_row_of_addresses_stays_a_row(self) -> None:
+        body = table(row("Ad", "Adres"), row("Ayşe", ADDRESS), row("Ali", ADDRESS_CAPS))
+        self.assertEqual(self.prose(body, defaults=lang("tr-TR")),
+                         f"[Table]\n\n| Ad | Adres |\n| Ayşe | {ADDRESS} |\n| Ali | {ADDRESS_CAPS} |\n\n[/Table]\n")
+        self.assertIn("[Row]", self.prose(body, defaults=lang("en-US")))
+
+    def test_ordinals_are_unchanged_in_turkish(self) -> None:
+        body = "".join(para(run(text)) for text in (*TURKISH, "Yıl 1990. Sonra geldi."))
+        self.assertEqual(self.prose(body, defaults=lang("tr-TR")), "\n\n".join(TURKISH) + "\n\nYıl 1990.\nSonra geldi.\n")
+
+    def test_other_documents_match_the_rule_switched_off(self) -> None:
+        # Companions of a document with no Turkish run are the bytes they were before #182.
+        from unittest.mock import patch
+
+        from pilcrow import extract as extract_module
+
+        body = self.body() + para(run(GERMAN)) + para(run(ENGLISH))
+        for defaults in (lang("en-US"), "", lang("x-none"), lang("de-DE"), lang("fr-FR", eastAsia="tr-TR")):
+            with self.subTest(defaults):
+                _, outputs = self.extract(body, defaults=defaults)
+                with patch.object(extract_module, "turkish_language", lambda language: False):
+                    _, before = self.extract(body, defaults=defaults, name="before.docx")
+                self.assertEqual(outputs, before)
+
+    def test_no_mark_reaches_any_companion_with_every_run_turkish(self) -> None:
+        # Every run read as Turkish over the bodies of the other sentence tests; extract() checks the marks.
+        from unittest.mock import patch
+
+        from pilcrow import extract as extract_module
+
+        sentence = "Yargıtay 17. Hukuk Dairesi Kent Mah. Ana Cad. No 5 karar verdi."
+        footnotes = notes_part(f'<w:footnote w:id="1">{para(run("Not Mah. Daire. "), run(sentence))}</w:footnote>')
+        endnotes = notes_part(f'<w:endnote w:id="2">{para(run("Son Cad. " + sentence))}</w:endnote>', kind="endnote")
+        header = hf_part("hdr", para(run("Üstbilgi: " + sentence)))
+        box = modern_text_box(para(run("Kutu: " + sentence)))
+        inserted = f'<w:ins w:id="9" w:author="Ada" w:date="2024-01-02T03:04:05Z">{run("Eklenen: " + sentence)}</w:ins>'
+        stories = (para(run(sentence), note_ref("1"), run(" Sonra."))
+                   + table(row("Başlık", "Not"), row("Hücre", cell(text="Hücre: " + sentence + " Sonra.")))
+                   + para(run("Çapa."), f"<w:r>{box}</w:r>") + para(inserted)
+                   + para(start("0"), run("Yorumlu: " + sentence), end("0"))
+                   + para(run("Atıf Cad."), styled("1,2", SUP), run(" Sonra md."), styled("3", SUP), run(" 5."))
+                   + sect_pr(("header", "default", "header1")))
+        with (patch.object(extract_module, "ordinal_language", lambda language: True),
+              patch.object(extract_module, "turkish_language", lambda language: True)):
+            for name, body in (("mixed", mixed_body()), ("scripts", scripts_body()), ("cited", cited_body()),
+                               ("own", self.body()), ("stories", stories)):
+                with self.subTest(name):
+                    prose, _ = self.extract(
+                        body, extra={"word/footnotes.xml": footnotes, "word/endnotes.xml": endnotes, "word/header1.xml": header,
+                                     "word/comments.xml": comments_part({"0": "Bkz. Mah. 5. Madde."}),
+                                     "word/numbering.xml": numbering(abstract_num("0", level()), num("1", "0"))},
+                        relationships=NOTES_RELS + COMMENTS_REL + NUMBERING_REL + rel("header1", "header", "header1.xml"),
+                        name=f"{name}.docx")
+                    if name == "stories":
+                        for expected in (sentence + "[^footnote]\nSonra.", "Not Mah. Daire.\n" + sentence,
+                                         "Üstbilgi: " + sentence, "Hücre: " + sentence + "\nSonra.",
+                                         "Kutu: " + sentence, "Eklenen: " + sentence, "Yorumlu: " + sentence,
+                                         "Atıf Cad.1,2 Sonra md.3 5."):
+                            self.assertIn(expected, prose)
+
+    def test_review_shows_a_changed_street_as_one_changed_address(self) -> None:
+        styles = ordinal_styles(lang("tr-TR"))
+        make_docx(self.root / "old.docx", para(run(ADDRESS_CAPS)), extra={"word/styles.xml": styles}, relationships=STYLES_REL)
+        make_docx(self.root / "new.docx", para(run(ADDRESS_CAPS.replace("HAREM", "SALACAK"))),
+                  extra={"word/styles.xml": styles}, relationships=STYLES_REL)
+        self.assertEqual(self.pilcrow("textconv", "old.docx"), ADDRESS_CAPS + "\n")
+        self.pilcrow("export", "old.docx", "new.docx")
+        self.pilcrow("check", "old.docx", "new.docx")
+        for output in (self.root / ".pilcrow").iterdir():
+            for mark in (b"\x05", b"\x06", b"\\u0005", b"\\u0006"):
+                self.assertNotIn(mark, output.read_bytes(), output.name)
+        report = self.pilcrow("review", "--word-diff", "old.docx", "new.docx", code=1)
+        self.assertNotIn("\x06", report)
+        prose = next(block for block in report.split("\n\n") if block.startswith("Prose:"))
+        changed = [line for line in prose.splitlines()[3:] if line[:1] in "-+~"]
+        self.assertEqual(changed, ["~ SELİMİYE MAH. [-HAREM-]{+SALACAK+} İSKELE CAD. HÜLYA APT. NO:3 D:4 ÜSKÜDAR/İSTANBUL"])
 
 
 def mixed_body() -> str:

@@ -34,6 +34,17 @@ covers them all.
   document defaults); English text is unchanged, so `The score was 17. Then we
   left.` is still two lines. Four-digit numbers such as years still end a sentence
   ([#167](https://github.com/omertekin2002/Pilcrow/issues/167)).
+- In Turkish text, the address and legal abbreviations Turkish documents use most
+  (`Mah.`, `Cad.`, `Sok.`, `Sk.`, `Apt.`, `Bulv.`, `Sit.`, `Mrk.`, `Av.`, `Sn.`,
+  `Tic.`, `Ltd.`, `Doç.` and others, in any case) no longer end their sentence, and
+  neither does `md.` before a number (`HMK md. 114`). An address such as `SELİMİYE
+  MAH. HAREM İSKELE CAD. HÜLYA APT. NO:3` and a name such as `Sayın Av. Osman
+  Yılmaz` stay one prose line, so an edit to a street name shows as one changed
+  address, and a table row of addresses stays one `| … |` line. The rule applies only
+  where the `w:lang` Word records for the run holding the full stop is Turkish (`tr`);
+  English, untagged and other languages' text is unchanged. `Şti.`, `A.Ş.` and
+  ordinary words still end a sentence
+  ([#182](https://github.com/omertekin2002/Pilcrow/issues/182)).
 - Coverage warnings no longer list package parts that hold no document content,
   which Word writes into nearly every document: Word 2010's copy of the styles
   (`word/stylesWithEffects.xml`), comment authors' co-authoring identities
@@ -134,6 +145,11 @@ covers them all.
   `et`, `lv`) and which hold an ordinal such as `17.` or `II.` before a capitalised
   word: those sentences rejoin into one prose line, so their `.prose.md` goes stale
   once. Metadata is unchanged.
+- Turkish-language documents (resolved language `tr`) with an address or legal
+  abbreviation such as `Mah.`, `Cad.`, `Sok.`, `Apt.` or `Av.` before a capital
+  letter or digit, or `md.` before a number: those lines rejoin, so their
+  `.prose.md` goes stale once. That is most Turkish documents with an address or a
+  lawyer's name. Metadata is unchanged.
 - Word-saved documents with `stylesWithEffects.xml`, an empty bibliography store,
   `people.xml` or a glossary, which covers most documents Word saves: their
   `.meta.json` `warnings` list loses those `Unrendered package part` entries, so

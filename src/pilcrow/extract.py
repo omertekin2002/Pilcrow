@@ -26,10 +26,12 @@ from .prose import (
     CITE_END,
     CITE_START,
     ORDINAL_STOP,
+    TURKISH_STOP,
     normalize,
     ordinal_language,
     plain_text,
     sentences,
+    turkish_language,
 )
 
 if TYPE_CHECKING:
@@ -1245,8 +1247,9 @@ class Reader:
         # The kinds of the run being read, and the paragraph style its paragraph applies.
         self.run_kinds: tuple[str | None, str | None] = (None, None)
         self.paragraph_style = ""
-        # Whether the run being read is in an ordinal-dot language (prose.ORDINAL_LANGUAGES).
-        self.run_ordinal = False
+        # The mark put before each full stop of the run being read: ORDINAL_STOP in an ordinal-dot
+        # language (prose.ORDINAL_LANGUAGES), TURKISH_STOP in Turkish, and "" in any other.
+        self.run_stop_mark = ""
         # Inside text whose run formatting is not recorded: note references and equations.
         self.unformatted = 0
         # Inside a w:fldSimple, whose result, like a complex field's, is not recorded either.
@@ -1869,8 +1872,8 @@ class Reader:
         Text inside a field nested in another field's code gives neither. Superscript text
         comes back between CITE_START and CITE_END, so a superscript citation after a full stop
         can end its sentence (prose.hold_citations), and each full stop in a run of an
-        ordinal-dot language comes after ORDINAL_STOP (prose.ordinal_continues); the story
-        never gets the marks.
+        ordinal-dot language comes after ORDINAL_STOP (prose.ordinal_continues), or after
+        TURKISH_STOP in Turkish (prose.turkish_continues); the story never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1882,10 +1885,11 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
-        if self.run_ordinal and not self.unformatted and "." in text:
+        if self.run_stop_mark and not self.unformatted and "." in text:
             # A full stop in an ordinal-dot language may follow an ordinal ("am 3. Oktober"),
-            # which does not end its sentence (prose.ordinal_continues).
-            text = text.replace(".", ORDINAL_STOP + ".")
+            # and in Turkish an abbreviation ("Kısıklı Cad. No: 12"), which does not end its
+            # sentence (prose.ordinal_continues, prose.turkish_continues).
+            text = text.replace(".", self.run_stop_mark + ".")
         if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
             # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
             # splits into runs ("1,", " ", "2") is still one span; note references, equations,
@@ -2134,12 +2138,12 @@ class Reader:
             self.comment_marker(node)
             return ""
         if tag == w("r"):
-            outer_kinds, outer_ordinal = self.run_kinds, self.run_ordinal
-            self.run_kinds, self.run_ordinal = self.run_formatting(node)
+            outer_kinds, outer_mark = self.run_kinds, self.run_stop_mark
+            self.run_kinds, self.run_stop_mark = self.run_formatting(node)
             try:
                 return "".join(self.inline(child) for child in node)
             finally:
-                self.run_kinds, self.run_ordinal = outer_kinds, outer_ordinal
+                self.run_kinds, self.run_stop_mark = outer_kinds, outer_mark
         if tag == w("p"):
             outer_style, self.paragraph_style = self.paragraph_style, self.paragraph_style_id(node)
             try:
@@ -2458,9 +2462,11 @@ class Reader:
             self.default_run_properties = run_properties(self.run_defaults)
         return self.default_run_properties
 
-    def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], bool]:
+    def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], str]:
         """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"],
-        and whether its language (w:lang/@w:val) is an ordinal-dot language (prose.ORDINAL_LANGUAGES).
+        and the mark its full stops get from its language (w:lang/@w:val): ORDINAL_STOP for an
+        ordinal-dot language (prose.ORDINAL_LANGUAGES), TURKISH_STOP for Turkish, which is one, and
+        "" for any other.
 
         Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
         and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
@@ -2485,7 +2491,8 @@ class Reader:
         strike = "double strikethrough" if double else "strikethrough" if single else None
         vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
         language = next((layer["lang"] for layer in layers if "lang" in layer), "")
-        return (strike, VERTICAL.get(vertical)), ordinal_language(language)
+        mark = "" if not ordinal_language(language) else TURKISH_STOP if turkish_language(language) else ORDINAL_STOP
+        return (strike, VERTICAL.get(vertical)), mark
 
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:
         direct = paragraph.find("w:pPr", NS)
@@ -2516,8 +2523,8 @@ class Reader:
         """
         texts: list[str] = []
         boxes: list[Element | str] = []
-        outer = self.run_kinds, self.run_ordinal, self.paragraph_style
-        self.run_kinds, self.run_ordinal = (None, None), False
+        outer = self.run_kinds, self.run_stop_mark, self.paragraph_style
+        self.run_kinds, self.run_stop_mark = (None, None), ""
         self.fragments.append([])
         try:
             for node in nodes:
@@ -2529,7 +2536,7 @@ class Reader:
                     self.comment_marker(node)
         finally:
             fragments = self.fragments.pop()
-            self.run_kinds, self.run_ordinal, self.paragraph_style = outer
+            self.run_kinds, self.run_stop_mark, self.paragraph_style = outer
         self.record_formatting(fragments)
         self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.

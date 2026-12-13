@@ -1,8 +1,9 @@
 """Deliberately small sentence segmentation, not an NLP model.
 
 English-oriented, plus Chinese and Japanese terminators, `…`, French guillemets, and the
-full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text, and ordinal
-numbers with a full stop in languages that write them so ("am 3. Oktober").
+full stops of Indic, Arabic, Urdu, Armenian, Ethiopic, Myanmar and Khmer text, ordinal
+numbers with a full stop in languages that write them so ("am 3. Oktober"), and Turkish
+address and legal abbreviations ("Kısıklı Cad. No: 12", "HMK md. 114") in Turkish text.
 """
 
 import re
@@ -100,8 +101,25 @@ ORDINAL_LANGUAGES = frozenset("de da nb nn no fi is fo cs sk pl hu hr sr bs sl e
 # Put by extract.py before each full stop in a run of an ordinal-dot language and consumed by
 # sentences(), which never returns it. XML 1.0 text cannot contain it, and it is not whitespace.
 ORDINAL_STOP = "\x05"
-# A marked full stop that whitespace follows: the only kind that can end a sentence here.
-MARKED_STOP = re.compile(ORDINAL_STOP + r"\.(?=\s)")
+# Put instead of ORDINAL_STOP before each full stop in a Turkish run (TURKISH_LANGUAGES): the
+# ordinal rule reads it as ORDINAL_STOP, and the Turkish abbreviations apply only after it.
+TURKISH_STOP = "\x06"
+# A full stop marked with ORDINAL_STOP that whitespace follows, the only kind the ordinal rule
+# reads, or any full stop marked with TURKISH_STOP: like ABBREVIATIONS, a Turkish abbreviation
+# keeps its sentence going before a closer, a note reference or a citation ("Cad.¹ No").
+MARKED_STOP = re.compile(ORDINAL_STOP + r"\.(?=\s)|" + TURKISH_STOP + r"\.")
+# Turkish, by primary subtag of the run's w:lang value, as for ORDINAL_LANGUAGES.
+TURKISH_LANGUAGES = frozenset({"tr"})
+# Turkish abbreviations after which, in a Turkish run, a full stop never ends a sentence: address
+# words (mahalle, cadde, sokak, bulvar, apartman, site, merkez), titles (avukat, sayın, hazreti,
+# doçent, yardımcı) and company and reference words (ticaret, sanayi, limited, bakınız, örneğin).
+# Şti., A.Ş. and T.A.Ş. are left out: a company name often ends a sentence with them.
+TURKISH_ABBREVIATIONS = frozenset(
+    "mah mh cad cd sok sk bulv blv apt sit mrk merk mrkz av sn hz tic san ltd doç yrd bkz örn".split())
+# Never split after these in a Turkish run when the next word starts with a digit or is a number
+# token, like NUMBER_ABBREVIATIONS ("HMK md. 114"): md. (madde, article) and the legal references
+# hd., tk. and bk., which before a capital letter may end a sentence.
+TURKISH_NUMBER_ABBREVIATIONS = frozenset("md hd tk bk".split())
 # An ordinal before a marked full stop is 1-3 decimal digits (any script's, such as full-width
 # ones), optionally in dotted groups ("2.3."; see ordinal_token), or an upper-case Roman numeral
 # from I to CCCXCIX, as in PARAGRAPH_NUMBER. A four-digit year ("im Jahr 1990.") still ends a sentence.
@@ -146,10 +164,38 @@ def latin_continues(line: str, stop: int, end: int) -> bool:
                     and (following.isdecimal() or line.startswith(NUMBER_TOKENS, end))))
 
 
+def primary_subtag(language: str) -> str:
+    """The primary subtag of a w:lang value, in lower case: "tr" for "tr-TR", "TR_tr" or "tr"."""
+    return language.replace("_", "-").split("-", 1)[0].lower()
+
+
 @lru_cache(maxsize=256)
 def ordinal_language(language: str) -> bool:
     """Whether a w:lang value ("de-DE", "tr_TR", "NB") names an ordinal-dot language (ORDINAL_LANGUAGES)."""
-    return language.replace("_", "-").split("-", 1)[0].lower() in ORDINAL_LANGUAGES
+    return primary_subtag(language) in ORDINAL_LANGUAGES
+
+
+@lru_cache(maxsize=256)
+def turkish_language(language: str) -> bool:
+    """Whether a w:lang value ("tr-TR", "tr_TR", "TR") names Turkish (TURKISH_LANGUAGES)."""
+    return primary_subtag(language) in TURKISH_LANGUAGES
+
+
+def turkish_continues(line: str, stop: int, end: int) -> bool:
+    """Whether the full stop at ``stop`` of a Turkish run, whose boundary ends at ``end``, ends a
+    Turkish abbreviation (TURKISH_ABBREVIATIONS, or TURKISH_NUMBER_ABBREVIATIONS before a digit or
+    a number token), so the sentence goes on.
+
+    The abbreviation is a whole token, matched in any case: the Turkish capital "İ" reads as "i",
+    and so does "I", which keyboards without Turkish letters type for "İ" ("SIT.", "TIC.").
+    """
+    token = abbreviation_candidate(line, stop)
+    if not token:
+        return False
+    lower = token.replace("İ", "i").lower()
+    return lower in TURKISH_ABBREVIATIONS or (
+        lower in TURKISH_NUMBER_ABBREVIATIONS
+        and (line[end:end + 1].isdecimal() or line.startswith(NUMBER_TOKENS, end)))
 
 
 def opens_token(char: str) -> bool:
@@ -187,26 +233,36 @@ def ordinal_continues(line: str, start: int, stop: int, end: int) -> bool:
     return ordinal_token(line, first, stop) and (first == start or opens_token(line[first - 1]))
 
 
-def ordinal_stops(line: str) -> Iterator[int]:
-    """In increasing order, the offsets in ``line`` without its ORDINAL_STOP marks of the marked
-    full stops that whitespace follows, the only ones that can end a sentence (see
-    ordinal_continues).
+def ordinal_stops(line: str) -> Iterator[tuple[int, bool]]:
+    """In increasing order, the offsets in ``line`` without its marks of the marked
+    full stops MARKED_STOP finds, each with whether TURKISH_STOP marks it (see ordinal_continues
+    and turkish_continues).
 
     Read lazily alongside the boundaries, so a long run of marked full stops costs no memory per stop.
     """
     removed = last = 0
     for match in MARKED_STOP.finditer(line):
-        removed += line.count(ORDINAL_STOP, last, match.start())
-        yield match.start() - removed
+        start = match.start()
+        removed += line.count(ORDINAL_STOP, last, start) + line.count(TURKISH_STOP, last, start)
+        yield start - removed, line[start] == TURKISH_STOP
         removed += 1
         last = match.end()
 
 
 def plain_text(text: str) -> str:
-    """``text`` without the marks around superscript text and before ordinal-language full stops."""
+    """``text`` without the marks around superscript text and before ordinal-language and Turkish full stops."""
     if CITE_START in text:
         text = text.replace(CITE_START, "").replace(CITE_END, "")
-    return text.replace(ORDINAL_STOP, "") if ORDINAL_STOP in text else text
+    if ORDINAL_STOP in text:
+        text = text.replace(ORDINAL_STOP, "")
+    return text.replace(TURKISH_STOP, "") if TURKISH_STOP in text else text
+
+
+def unmarked(line: str) -> str:
+    """``line`` without its ORDINAL_STOP and TURKISH_STOP marks."""
+    if ORDINAL_STOP in line:
+        line = line.replace(ORDINAL_STOP, "")
+    return line.replace(TURKISH_STOP, "") if TURKISH_STOP in line else line
 
 
 def after_stop(text: str, start: int, end: int, after: bool) -> bool:
@@ -278,21 +334,23 @@ def sentences(text: str) -> list[str]:
     """Keep explicit Word line breaks; normalize other whitespace after joining runs.
 
     Superscript text marked with CITE_START and CITE_END is a citation where it follows a
-    terminator (see hold_citations). A full stop marked with ORDINAL_STOP, from a run in an
-    ordinal-dot language, does not end its sentence after an ordinal (see ordinal_continues).
-    The marks never reach the lines returned.
+    terminator (see hold_citations). A full stop marked with ORDINAL_STOP or TURKISH_STOP, from a
+    run in an ordinal-dot language, does not end its sentence after an ordinal (see
+    ordinal_continues), and one marked with TURKISH_STOP not after a Turkish abbreviation either
+    (see turkish_continues). The marks never reach the lines returned.
     """
     result = []
-    marked = ORDINAL_STOP in text
+    marked = ORDINAL_STOP in text or TURKISH_STOP in text
     for line in text.split("\n"):
         line = normalize(hold_citations(line))
-        # The next marked full stop that whitespace follows, at or after the boundary being read.
-        ordinals: Iterator[int] = iter(())
-        ordinal = -1
-        if marked and ORDINAL_STOP in line:
+        # The next marked full stop that whitespace follows, at or after the boundary being read,
+        # and whether TURKISH_STOP marks it.
+        ordinals: Iterator[tuple[int, bool]] = iter(())
+        ordinal, turkish = -1, False
+        if marked and (ORDINAL_STOP in line or TURKISH_STOP in line):
             ordinals = ordinal_stops(line)
-            ordinal = next(ordinals, -1)
-            line = line.replace(ORDINAL_STOP, "")
+            ordinal, turkish = next(ordinals, (-1, False))
+            line = unmarked(line)
         start = 0
         # A label holds no whitespace, so only the line's first boundary can end one.
         label = PARAGRAPH_NUMBER.match(line)
@@ -303,9 +361,11 @@ def sentences(text: str) -> list[str]:
                 continue
             # Chinese and Japanese terminators never end an abbreviation, so they always split.
             while 0 <= ordinal < match.start():
-                ordinal = next(ordinals, -1)
+                ordinal, turkish = next(ordinals, (-1, False))
             if match["latin"] and (latin_continues(line, match.start(), end)
-                                   or (ordinal == match.start() and ordinal_continues(line, start, ordinal, end))):
+                                   or (ordinal == match.start()
+                                       and (ordinal_continues(line, start, ordinal, end)
+                                            or (turkish and turkish_continues(line, ordinal, end))))):
                 continue
             result.append(line[start: end].strip())
             start = end

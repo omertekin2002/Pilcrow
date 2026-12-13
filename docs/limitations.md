@@ -333,6 +333,25 @@ comparing the work tree's copy, which holds only one side.
   language-specific abbreviations (`z. B.`, `bzw.`, `Nr. 5`) are not handled.
   Upgrading: documents whose text is in one of these languages and holds such an
   ordinal report stale companions once; others produce byte-identical companions.
+- Turkish address and legal abbreviations: in a run whose language is Turkish (primary
+  subtag `tr`, resolved as for ordinal numbers above), a `.` right after one of these
+  abbreviations, as a whole token, does not end the sentence: `mah`, `mh`, `cad`, `cd`,
+  `sok`, `sk`, `bulv`, `blv`, `apt`, `sit`, `mrk`, `merk`, `mrkz`, `av`, `sn`, `hz`,
+  `tic`, `san`, `ltd`, `doç`, `yrd`, `bkz` and `örn`; and after `md`, `hd`, `tk` and
+  `bk` only when the next word starts with a digit or is a field number token (`HMK md.
+  114`, `md. [SEQ]`). So `Altunizade Mah. Kısıklı Cad. No: 12`, `SELİMİYE MAH. HAREM
+  İSKELE CAD. HÜLYA APT. NO:3` and `Sayın Av. Osman Yılmaz’ın talebi.` are each one line,
+  and a table row of such addresses stays one `| … |` line. They match in any case, the
+  Turkish capital `İ` included, and `I` counts as `İ` (`SİT.`, `Sit.`, `SIT.`); like the
+  English abbreviations, a closer, note reference or superscript citation after the full
+  stop keeps the sentence going. `Şti.`, `A.Ş.` and `T.A.Ş.` are left out, because a
+  company name often ends a sentence with them, so `Acme Ltd. Şti. Geldi.` is still two
+  lines. English, untagged and `x-none` text, and every other language, ordinal-dot
+  languages included, split exactly as before. The trade-off: a Turkish sentence that
+  really ends with one of these abbreviations (`… Ltd. Sonra …`) shares a line with the
+  next. Upgrading: Turkish-language documents holding these abbreviations before a
+  capital letter or digit report stale companions once; others produce byte-identical
+  companions.
 - A paragraph number typed at the very start of a line stays on the line with its
   text: `12. The Customer shall pay.`, `2.3. Methods and data`, `IV. Results` and
   `xii. The term` are each one line, as is the saved `1.` of a locked `AUTONUM`
