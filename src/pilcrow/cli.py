@@ -89,8 +89,8 @@ def parser() -> argparse.ArgumentParser:
               "       %(prog)s [--format {text,markdown,html}] [--word-diff] --rev REV [--rev REV] PATH\n"
               "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] --conflict PATH\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--root ROOT] --conflict --all",
         description="Compare OLD with NEW; or every DOCX that differs between the folders OLD_DIR and NEW_DIR, "
                     "read from disk with no Git, as with --all; or PATH at REV with the PATH in the work tree; "
                     "or PATH at the first REV with PATH at the second, without reading the work tree. "
@@ -132,7 +132,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--format", choices=FORMATS, default="text",
                          help="text (the default); markdown, for pasting into a pull request, issue or chat; or "
                               "html, one self-contained page to open in a browser or send by email (redirect it "
-                              "to a file: > review.html). Not with --conflict yet")
+                              "to a file: > review.html)")
     command.add_argument("--word-diff", action="store_true",
                          help="print a changed sentence once, after '~ ', with removed words as [-...-] and added "
                               "words as {+...+}. Sentences pair in order only within a replaced block with as many "
@@ -237,7 +237,7 @@ def conflict_command(path: Path, output: str = "text", marks: bool = False) -> i
         return 2
     printed, status = conflict_report(directory, stages, str(path), operation, output, marks)
     if printed is not None:
-        write(printed)
+        write(htmlreport.document(f"Conflict: {path}", [printed]) if output == "html" else printed)
     return status
 
 
@@ -250,6 +250,7 @@ def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: 
     cannot be read is an error on stderr naming ``shown``, and then there is no
     report (None) and the status is 2. Otherwise the status is 1 when the report
     shows a change or one side deleted the document, and 0 when it does not.
+    With ``output`` ``html``, the report is the document's part of a page, not a page.
     """
     results = {}
     for stage in sorted(stages):
@@ -262,11 +263,11 @@ def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: 
         return None, 2  # no partial report
     if len(results) == 2:  # modify/delete or add/add
         partial = build_partial(results, marks)
-        return (partial_markdown(partial, shown, operation) if output == "markdown"
-                else partial_text(partial, shown, operation)), 1 if partial.changed else 0
+        render_partial = {"markdown": partial_markdown, "html": htmlreport.partial}.get(output, partial_text)
+        return render_partial(partial, shown, operation), 1 if partial.changed else 0
     conflict = build_conflict(results[1], results[2], results[3], marks)
-    return (conflict_markdown(conflict, shown, operation) if output == "markdown"
-            else conflict_text(conflict, shown, operation)), 1 if conflict.changed else 0
+    render = {"markdown": conflict_markdown, "html": htmlreport.conflict}.get(output, conflict_text)
+    return render(conflict, shown, operation), 1 if conflict.changed else 0
 
 
 def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
@@ -279,6 +280,9 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     stderr and the others are still reported. Exit codes: 2 if any document
     could not be reviewed, or Git or the repository failed, else 1 if any report
     shows a change or a side deleted a document, else 0.
+
+    With ``output`` ``html``, the reports are gathered and printed at the end as
+    one page, which says so when there is nothing to report or none could be read.
     """
     try:
         if not root.is_dir():
@@ -293,10 +297,12 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     for path in links:
         skipped(prefix + path)
     if not listing:
-        write("No conflicted DOCX documents.\n")
+        write(htmlreport.document(CONFLICTS, [htmlreport.message(NO_CONFLICTS)]) if output == "html"
+              else f"{NO_CONFLICTS}\n")
         return 0
     status = 0
     first = True
+    pages: list[str] = []  # with html, each document's part of the page
     for path, stages in listing:
         name = prefix + path
         problem = unmerged_problem(name, stages)
@@ -312,8 +318,13 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
         status = max(status, result)
         if printed is None:
             continue
-        write(printed if first else f"\n{printed}")
+        if output == "html":
+            pages.append(printed)
+        else:
+            write(printed if first else f"\n{printed}")
         first = False
+    if output == "html":
+        write(htmlreport.document(CONFLICTS, pages or [htmlreport.message(UNREVIEWABLE)]))
     return status
 
 
@@ -363,6 +374,10 @@ CONFLICT_HINT = "pilcrow review --conflict --all"
 NO_CHANGES = "No DOCX documents changed."
 # What an html page says in place of reports when every changed document failed to read.
 UNREADABLE = "No changed DOCX document could be read; nothing to compare."
+CONFLICTS = "Conflicted DOCX documents"  # the title of a --conflict --all page
+NO_CONFLICTS = "No conflicted DOCX documents."
+# What a --conflict --all html page says when no conflicted document could be reviewed.
+UNREVIEWABLE = "No conflicted DOCX document could be reviewed."
 
 
 def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], old: Callable[[str], Extraction],
@@ -733,9 +748,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if len(args.paths) == 2 and any(path.is_dir() for path in args.paths):
             return folder_review(args)
         if args.conflict:
-            if args.format == "html":
-                print("error: --format html is not available with --conflict yet", file=sys.stderr)
-                return 2
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
                                              ("--no-renames", args.no_renames),
                                              ("--root", args.root is not None and not args.all)) if used]
