@@ -1543,19 +1543,46 @@ class CLITests(unittest.TestCase):
         result = self.cli("review", word, resaved)
         self.assertIn("Prose: no changes", result.stdout)
         self.assertNotIn("Lists:", result.stdout)
+        # Returning to an earlier restart-bearing w:num after another w:num restarted the abstract
+        # numbering continues the current instance (1., 5., 6., 7.), matching LibreOffice's rewrite.
+        returned = self.write_numbered(
+            "returned.docx", [("A.", "1", 0), ("B.", "2", 0), ("C.", "1", 0), ("D.", "1", 0)],
+            abstract_num("0", level(0, "decimal", "%1.")),
+            num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>'))
+        returned_saved = self.write_numbered(
+            "returned_saved.docx", [("A.", "4", 0), ("B.", "5", 0), ("C.", "1", 0), ("D.", "1", 0)],
+            abstract_num("1", level(0, "decimal", "%1.")), num("1", "1"),
+            num("4", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("5", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>'))
+        self.assertEqual(self.list_signature(returned_saved), self.list_signature(returned))
 
     @unittest.skipIf(shutil.which("soffice") is None, "needs LibreOffice (soffice)")
     def test_a_libreoffice_round_trip_keeps_the_lists(self) -> None:
-        word = self.write_outline()
+        docs = {
+            "outline": self.write_outline(),
+            "returned numId": self.write_numbered(
+                "returned.docx", [("A.", "1", 0), ("B.", "2", 0), ("C.", "1", 0), ("D.", "1", 0)],
+                abstract_num("0", level(0, "decimal", "%1.")),
+                num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+                num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>')),
+            "level-1 then level-0 overrides": self.write_numbered(
+                "lvl1_first.docx", [("Sub.", "1", 1), ("Parent.", "1", 0)],
+                abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+                              '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>')),
+        }
         out = self.root / "out"
-        subprocess.run(["soffice", f"-env:UserInstallation={(self.root / 'profile').as_uri()}", "--headless",
-                        "--convert-to", "docx", "--outdir", str(out), str(word)],
-                       capture_output=True, timeout=180, check=True)
         env = {**os.environ, "PYTHONPATH": str(PROJECT / "src")}
-        result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(word), str(out / "word.docx")],
-                                capture_output=True, text=True, timeout=60, cwd=self.root, env=env)
-        self.assertIn("Prose: no changes", result.stdout, result.stderr)
-        self.assertNotIn("Lists:", result.stdout)
+        for label, doc in docs.items():
+            with self.subTest(label):
+                subprocess.run(["soffice", f"-env:UserInstallation={(self.root / 'profile').as_uri()}", "--headless",
+                                "--convert-to", "docx", "--outdir", str(out), str(doc)],
+                               capture_output=True, timeout=180, check=True)
+                result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(doc), str(out / doc.name)],
+                                        capture_output=True, text=True, timeout=60, cwd=self.root, env=env)
+                self.assertIn("Prose: no changes", result.stdout, result.stderr)
+                self.assertNotIn("Lists:", result.stdout)
 
     def test_list_changes_a_reader_sees_stay_stale(self) -> None:
         def definitions(*, start: str = "1", bullet: tuple[str, str] = ("bullet", "•"), sub: str = "%1.%2.",
@@ -1578,9 +1605,24 @@ class CLITests(unittest.TestCase):
             return items
 
         restarted = moved(3, "2")
+        # A w:num whose level-0 startOverride has not taken effect yet (first used at level 1)
+        # still restarts when used at level 0, whereas continuing num 1 does not.
+        deferred = [("One.", "1", 0), ("Two.", "1", 0), ("Three.", "1", 0), ("Four.", "1", 0),
+                    ("Sub.", "2", 1), ("Last.", "2", 0)]
+        continued = [*deferred[:-1], ("Last.", "1", 0)]
+        # Adding a level-1 startOverride when the list starts at level 1 consumes the restart on
+        # level 1 instead of level 0, changing the parent item from 1. to 2.
+        lvl1_first = [("Sub.", "1", 1), ("Parent.", "1", 0)]
+        lvl0_only = (abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                     num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'))
+        lvl0_and_1 = (abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                      num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+                                    '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>'))
         cases = {
             "restart numbering": (base, definitions(), restarted, definitions()),
             "continue numbering": (restarted, definitions(), base, definitions()),
+            "deferred level-0 restart vs continue": (deferred, definitions(), continued, definitions()),
+            "level-1 override added before level-0": (lvl1_first, lvl0_only, lvl1_first, lvl0_and_1),
             "start value": (base, definitions(), base, definitions(start="3")),
             "bullet to number": (base, definitions(), base, definitions(bullet=("decimal", "%1."))),
             "level text in a later w:num's override": (base, definitions(), base, definitions(paren="%1.%2]")),
@@ -7009,11 +7051,14 @@ class HeaderFooterTests(unittest.TestCase):
                                     ("header", "first", "header9"), ("footer", "first", "footer9"),
                                     ("header", "even", "header9"), ("footer", "even", "footer9")):
             with self.subTest(kind=kind, ref_type=ref_type):
+                part = f"word/{rid}.xml"
                 with_part = self.extraction(paragraph("Body.") + sect_pr((kind, ref_type, rid), title=True),
-                                            empty, extra=settings_part, relationships=SETTINGS_REL, name="with.docx")
-                without = self.extraction(paragraph("Body.") + sect_pr(title=True), empty,
+                                            {part: empty[part]}, extra=settings_part, relationships=SETTINGS_REL,
+                                            name="with.docx")
+                without = self.extraction(paragraph("Body.") + sect_pr(title=True), {},
                                           extra=settings_part, relationships=SETTINGS_REL, name="without.docx")
                 self.assertEqual(with_part.prose, "Body.\n")
+                self.assertNotIn(HEADER_FOOTER_NOTE, with_part.metadata["warnings"])
                 self.assertEqual(with_part.outputs(), without.outputs())
         # In a later section too, when the part it replaces is missing or itself empty: section 2's
         # empty header replaces none, section 3's replaces section 2's empty one.
@@ -7047,6 +7092,12 @@ class HeaderFooterTests(unittest.TestCase):
                 + sect_pr(("header", "first", "header2"), title=True))
         self.assertEqual(self.extract(body, parts)[0],
                          "One.\n\n[First-page header]\n\n(empty)\n\n[/First-page header]\n\nTwo.\n")
+        # Reusing section 1's suppressed empty part in section 3 to clear section 2's running head
+        # still shows the clearing (empty) block in section 3.
+        body = (section_end("One.", ("header", "default", "header2")) + section_end("Two.", ("header", "default", "header1"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header2")))
+        self.assertEqual(self.extract(body, parts)[0],
+                         "One.\n\n[Header]\n\nRunning head\n\n[/Header]\n\nTwo.\n\n[Header]\n\n(empty)\n\n[/Header]\n\nThree.\n")
 
     def test_a_part_with_only_an_image_a_field_or_a_text_box_is_not_empty(self) -> None:
         image_rels = {"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":

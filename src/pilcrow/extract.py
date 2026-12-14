@@ -778,18 +778,19 @@ def number_id(value: str) -> str:
     return value if number is None else str(number)
 
 
-def restarts(num: Element) -> bool:
-    """Whether a w:num restarts its abstract numbering's count: the first w:lvlOverride of some
-    level, the one that applies, holds a startOverride or a replacement w:lvl."""
-    overridden = set()
+def override_levels(num: Element) -> set[int]:
+    """The levels whose first w:lvlOverride on ``num`` (the one that applies) holds a
+    startOverride or a replacement w:lvl, so using ``num`` at that level restarts its count."""
+    overridden: set[int] = set()
+    restarting: set[int] = set()
     for override in num.findall("w:lvlOverride", NS):
         number = decimal(attr(override, "ilvl"))
         if number is None or number < 0 or number in overridden:
             continue
         overridden.add(number)
         if override.find("w:startOverride", NS) is not None or override.find("w:lvl", NS) is not None:
-            return True
-    return False
+            restarting.add(number)
+    return restarting
 
 
 def note_key(reference: Element) -> tuple[str, str]:
@@ -1178,9 +1179,11 @@ class Reader:
         # Numbering instance -> list entry; insertion order is first use, so ordinals ignore raw IDs.
         self.lists: dict[str, dict[str, Any]] = {}
         # Word counts list items per numbering instance, not per numId (see list_instance): each
-        # used numId's abstractNumId (None when unresolvable), the instance each abstractNumId
-        # currently counts in, and each used numId's recorded format per level.
+        # used numId's abstractNumId (None when unresolvable), its unfired overriding levels, the
+        # instance each abstractNumId currently counts in, and each used numId's recorded format
+        # per level.
         self.num_abstracts: dict[str, str | None] = {}
+        self.num_overrides: dict[str, set[int]] = {}
         self.abstract_instances: dict[str, str] = {}
         self.level_formats: dict[tuple[str | None, int], dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
@@ -2706,17 +2709,17 @@ class Reader:
         """The numbering instance an item of ``num_id`` at ``level`` counts in, as a ``lists`` key.
 
         Word keeps one count per w:abstractNum, so items of different w:num on one abstract
-        numbering continue each other's count. A w:num that restarts it (a startOverride or a
-        replacement w:lvl, in the w:lvlOverride that applies) starts a new instance where it is
-        first used; every other item counts in its abstract numbering's current instance. So the
-        items LibreOffice splits from one w:num into two on save, the second without the first's
-        startOverride, stay one list. An item whose level format differs from the one its instance
-        recorded starts a new instance instead, so the change is not hidden. A w:num without a
-        resolvable definition is its own list, as before.
+        numbering continue each other's count. A w:num with w:lvlOverride entries (startOverride
+        or replacement w:lvl) restarts its abstract numbering once, the first time it is used at an
+        overridden level; every other item (including later uses of that w:num and uses at
+        non-overridden levels before any override applies) counts in its abstract numbering's
+        current instance. So the items LibreOffice splits from one w:num into two on save, the
+        second without the first's startOverride, stay one list. An item whose level format differs
+        from the one its instance recorded starts a new instance instead, so the change is not
+        hidden. A w:num without a resolvable definition is its own list, as before.
         """
         name = num_id or ""
-        first, restart = name not in self.num_abstracts, False
-        if first:
+        if name not in self.num_abstracts:
             definition = self.nums.get(num_id) if num_id is not None else None
             reference = definition.find("w:abstractNumId", NS) if definition is not None else None
             abstract_id = None if reference is None else number_id(attr(reference, "val"))
@@ -2724,11 +2727,15 @@ class Reader:
             if definition is None or abstract is None or abstract.find("w:numStyleLink", NS) is not None:
                 abstract_id = None
             self.num_abstracts[name] = abstract_id
-            restart = definition is not None and restarts(definition)
+            self.num_overrides[name] = override_levels(definition) if definition is not None else set()
         abstract_id = self.num_abstracts[name]
         if abstract_id is None:
             return "num:" + name  # an unresolvable definition: one list per numId, as before
-        key = None if first and restart else self.abstract_instances.get(abstract_id)
+        overrides = self.num_overrides[name]
+        restarting = level in overrides
+        if restarting:
+            overrides.clear()
+        key = None if restarting else self.abstract_instances.get(abstract_id)
         held = self.lists[key]["levels"].get(level) if key is not None else None
         if key is None or (held is not None and (held["format"], held["text"]) != (found["format"], found["text"])):
             key = self.abstract_instances[abstract_id] = f"instance:{len(self.lists)}"
@@ -3094,7 +3101,7 @@ class Reader:
             self.section_ends[paragraph] = ""
         plan: list[list[tuple[str, str, str | None]]] = [[] for _ in range(len(sections) + 1)]
         current: dict[tuple[str, str], str | None] = {}
-        shown: set[str] = set()
+        planned: set[str] = set()
         for index, sect in enumerate(sections):
             previous = dict(current)
             if sect is not None:
@@ -3108,10 +3115,10 @@ class Reader:
             for kind, boundary in (("header", index), ("footer", index + 1)):
                 for ref_type in HEADER_FOOTER_TYPES:
                     part = current.get((kind, ref_type))
-                    if active[ref_type] and part is not None and part not in shown:
-                        shown.add(part)
-                        plan[boundary].append((header_footer_label(kind, ref_type), part,
-                                               previous.get((kind, ref_type))))
+                    inherited = previous.get((kind, ref_type))
+                    if active[ref_type] and part is not None and (part not in planned or part != inherited):
+                        planned.add(part)
+                        plan[boundary].append((header_footer_label(kind, ref_type), part, inherited))
         for boundary, (paragraph, _) in enumerate(breaks, start=1):
             if plan[boundary]:
                 self.section_ends[paragraph] = f"\x00s{boundary}\x00"
@@ -3242,7 +3249,6 @@ class Reader:
         self.part_roots = {"word/document.xml": main, **note_trees}
         prose = [self.render_part("word/document.xml", body)]
         if plan:
-            self.warn(HEADER_FOOTER_NOTE)
             # The first section's headers open the prose; the last section's footers close the body.
             prose = ["\x00s0\x00" if plan[0] else "", *prose, f"\x00s{len(plan) - 1}\x00" if plan[-1] else ""]
         # Each note's text as rendered, read where notes were always read so metadata keeps its
@@ -3275,23 +3281,34 @@ class Reader:
                         note_texts[note] = singular, self.render_part(part, note)
                     finally:
                         self.in_note = False
-        # Header and footer blocks, read in prose order once the body and notes are read. An
-        # empty part (no prose, nothing recorded) shows no block where the part it replaces is
-        # missing or empty too, since the pages look the same with no reference at all; one that
-        # blanks out an inherited part with content keeps its (empty) block. A replaced part
-        # that was never read (not shown before) counts as having content.
+        # Header and footer blocks, read in prose order once the body and notes are read. Each part
+        # is rendered once; a non-empty part shows once, where it first appears. An empty part (no
+        # prose, nothing recorded) shows no block where the part it replaces is missing or empty
+        # too, since the pages look the same with no reference at all; one that blanks out an
+        # inherited part with content keeps its (empty) block (including when a later section reuses
+        # an earlier empty part to clear a running header). A replaced part that was never read
+        # (not shown before) counts as having content.
         sections: list[str] = []
         empty: dict[str, bool] = {}
+        shown_parts: set[str] = set()
         for boundary in plan:
             rendered: list[str] = []
             for label, part, inherited in boundary:
-                before = self.recorded()
-                text = self.render_part(part, self.xml(part), label)
-                empty[part] = not text and self.recorded() == before
-                if empty[part] and (inherited is None or empty.get(inherited, False)):
+                if part not in empty:
+                    before = self.recorded()
+                    text = self.render_part(part, self.xml(part), label)
+                    empty[part] = not text and self.recorded() == before
+                    if not empty[part]:
+                        shown_parts.add(part)
+                        marker = label[0].upper() + label[1:]
+                        rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+                        continue
+                elif part in shown_parts:
+                    continue
+                if inherited is None or empty.get(inherited, False):
                     continue
                 marker = label[0].upper() + label[1:]
-                rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+                rendered.append("\n\n".join((f"[{marker}]", "(empty)", f"[/{marker}]")))
             sections.append("\n\n".join(rendered))
         # A comment's position among all comments, by the paraId that w15:commentEx refers to.
         # Raw comment IDs and paraIds change when Word re-saves, so neither is recorded.
@@ -3322,6 +3339,8 @@ class Reader:
         if unshown:
             kept = self.reachable(["word/document.xml"], unshown)
             supported.update(self.reachable(unshown, set()) - kept)
+        if any(sections) or unshown:
+            self.warn(HEADER_FOOTER_NOTE)
         quiet = self.quiet_parts(main_rels)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
