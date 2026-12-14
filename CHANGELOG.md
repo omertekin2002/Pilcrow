@@ -48,6 +48,19 @@ covers them all.
 
 ### Changed
 
+- `review --rev … --all`, `review OLD_DIR NEW_DIR` and `review --conflict --all`
+  now name every document they could not read or review in the report itself, at
+  its place in path order, as well as in the `error:` line on stderr:
+  `Could not be read: old/sub/bad.docx: cannot read DOCX: …`, one line per side
+  that failed (`Could not be reviewed: …` for a conflicted document). Markdown
+  gives it a `## Could not be read:` heading with the reason under it, and an
+  HTML page an entry of its own, both escaped like document text. Before, such a
+  document was left out of the report, so a page saved with `> review.html` and
+  opened or mailed by someone who never saw the terminal did not mention it, and
+  an HTML page where every document failed said only that none could be read.
+  The exit code (2) and stderr do not change, and reports in which every
+  document can be read are byte-identical
+  ([#194](https://github.com/omertekin2002/Pilcrow/issues/194)).
 - A superscript citation right after a sentence's full stop, as AMA, Vancouver,
   Nature and numeric Zotero or EndNote styles place it (`…a 12% effect.⁴ Later
   trials…`), now stays with that sentence, which ends after it, like a footnote
