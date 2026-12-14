@@ -838,7 +838,12 @@ work as above, and `--format html` puts every document on one page.
 
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
-reported. It exits 2 if any revision or document could not be read, 1 if any
+reported. The report names it too, at its place in path order, with the label
+and reason of the error, one line per side that failed:
+`Could not be read: main:docs/a.docx: cannot read DOCX: …` (a
+`## Could not be read:` heading with the reason under it in Markdown, and an
+entry of its own on an HTML page), so a report saved to a file or sent by email
+never leaves a changed document out. It exits 2 if any revision or document could not be read, 1 if any
 document changed, was added, was removed, was paired or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
 
@@ -899,7 +904,8 @@ never extracted. Word lock
 files (`~$*.docx`), `.pilcrow/`, `.git/` and the other excluded folders are left
 out, symlinks are skipped with a `note: skipped …` on stderr and never followed,
 and Git is not used, even when the folders sit in a repository. It is read-only,
-with the same exit codes as `--all`. The two folders must be different and
+with the same exit codes as `--all`, and a document that cannot be read is an
+error on stderr and a `Could not be read:` entry in the report, as there. The two folders must be different and
 neither may contain the other, and `--rev`, `--all`, `--conflict`,
 `--merge-base` and `--root` don't apply.
 
@@ -1013,7 +1019,8 @@ lines both sides changed (or the sentence saying none were), the review metadata
 both sides changed, and each side's report in its own box under the conflict.
 With `--conflict --all`, every conflicted document goes on one page, in path
 order; when none is conflicted the page says `No conflicted DOCX documents.`, and
-when none could be reviewed it says so, with the errors on stderr as always.
+a document that could not be reviewed gets an entry of its own naming it and
+why, with the errors on stderr as always.
 
 It exits 1 when a report shows a change or one side deleted the document, 0
 when nothing changed (all three stages, or an add/add whose two versions have
@@ -1042,7 +1049,11 @@ are skipped (conflicted companions stay a re-export after you resolve the
 DOCX), and a path whose stages are all symlinks gets a `note: skipped …` on
 stderr. A document that cannot be reviewed, such as one with only one stage
 left or a stage that cannot be read, is an error on stderr naming its path,
-and the others are still reported. When nothing in scope is conflicted, it
+and the others are still reported. The report also names it, at its place in
+path order, with the reason the error gives:
+`Could not be reviewed: b.docx, stage 3 (theirs): cannot read DOCX: …` (a
+`## Could not be reviewed:` heading in Markdown, and an entry of its own on an
+HTML page). When nothing in scope is conflicted, it
 prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
 document could not be reviewed, 1 if any report shows a change or a side
 deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with

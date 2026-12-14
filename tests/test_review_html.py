@@ -180,7 +180,7 @@ class ReviewHtmlTests(unittest.TestCase):
         self.assertEqual(page.stderr, text.stderr)
         self.assertEqual(self.pilcrow("review", "--format", "html", *args, code=code, cwd=cwd).stdout, page.stdout)
         md, printed = markdown.stdout.decode("utf-8"), page.stdout.decode("utf-8")
-        if md:  # nothing is printed only when every document failed; the page then says so
+        if md:  # nothing is printed only when a single review's input failed, and then there is no page
             self.assertEqual(parsed(self, printed).lines(), markdown_lines(md))
         return md, printed
 
@@ -269,7 +269,12 @@ class ReviewHtmlTests(unittest.TestCase):
                 self.assertIn(f"<h3>{heading}</h3>", page)
             for entry in ("Added:", "Removed:", "Renamed:", "compared as a likely rename"):
                 self.assertIn(entry, page)
-            self.assertNotIn("z.docx", page)  # the unreadable document is an error on stderr only
+            # The unreadable document is an error on stderr and an entry of its own, last in path order.
+            self.assertTrue(self.body(page).endswith(
+                f'<section class="doc">\n<h2>Could not be read: <code>{html.escape(str(Path("new", "z.docx")))}'
+                "</code></h2>\n<p>cannot read DOCX: not a ZIP-based DOCX package; finish saving, check permissions, "
+                "and retry</p>\n</section>"), page)
+            self.assertIn(f"## Could not be read: `{Path('new', 'z.docx')}`\n\ncannot read DOCX\\: ", md)
             self.assertEqual(page.count("<html"), 1)
             self.assertEqual([tag for tag, _ in parser.tags].count("body"), 1)
             self.assertIn(f"<title>Review: {Path('old')} → {Path('new')}</title>", page)
@@ -403,20 +408,29 @@ class ReviewHtmlTests(unittest.TestCase):
         self.commit(repo, "main")
         self.git(repo, "merge", "-q", "feature", code=1)
         # One document cannot be read: the other is still reported, and the error is on stderr.
-        _, page = self.formats("--conflict", "--all", code=2, cwd=repo)
+        md, page = self.formats("--conflict", "--all", code=2, cwd=repo)
         self.assertEqual(re.findall(r"<h2>Conflict: <code>(.*?)</code></h2>", page), ["a.docx"])
-        self.assertNotIn("b.docx", page)
+        # ...and named in the report, after a.docx, with the reason the error gives.
+        self.assertTrue(self.body(page).endswith(
+            '<section class="doc">\n<h2>Could not be reviewed: <code>b.docx, stage 3 (theirs)</code></h2>\n'
+            "<p>cannot read DOCX: it is a Git LFS pointer, not the document; Pilcrow reads committed documents "
+            "without Git LFS, so documents stored in Git LFS can&#x27;t be reviewed from history</p>\n</section>"), page)
+        self.assertTrue(md.endswith("\n## Could not be reviewed: `b.docx, stage 3 (theirs)`\n\ncannot read DOCX\\: "
+                                    "it is a Git LFS pointer, not the document; Pilcrow reads committed documents "
+                                    "without Git LFS, so documents stored in Git LFS can't be reviewed from history\n"),
+                        md)
         result = self.pilcrow("review", "--format", "html", "--conflict", "--all", code=2, cwd=repo)
         self.assertTrue(result.stderr.decode("utf-8").startswith("error: b.docx, stage 3 (theirs): "), result.stderr)
         # The single-path form prints no page, as with text.
         result = self.pilcrow("review", "--format", "html", "--conflict", "b.docx", code=2, cwd=repo)
         self.assertEqual(result.stdout, b"")
-        # Every conflicted document fails: still one page, which says so.
+        # Every conflicted document fails: still one page, which names each one.
         self.git(repo, "checkout", "-q", "--ours", "--", "a.docx")
         self.git(repo, "add", "a.docx")
         md, page = self.formats("--conflict", "--all", code=2, cwd=repo)
-        self.assertEqual(md, "")
-        self.assertEqual(parsed(self, page).lines(), ["No conflicted DOCX document could be reviewed."])
+        self.assertTrue(md.startswith("## Could not be reviewed: `b.docx, stage 3 (theirs)`\n"), md)
+        self.assertEqual(parsed(self, page).lines()[0], "Could not be reviewed: b.docx, stage 3 (theirs)")
+        self.assertEqual(page.count('<section class="doc">'), 1)
 
     def test_hostile_strings_in_a_conflict_are_escaped_and_inert(self) -> None:
         repo = self.repository()
@@ -455,8 +469,44 @@ class ReviewHtmlTests(unittest.TestCase):
         self.doc(self.old / "a.docx", "Readable.")
         (self.new / "a.docx").write_bytes(b"not a zip")
         md, page = self.formats("old", "new", code=2)
-        self.assertEqual(md, "")
-        self.assertEqual(parsed(self, page).lines(), ["No changed DOCX document could be read; nothing to compare."])
+        reason = "cannot read DOCX: not a ZIP-based DOCX package; finish saving, check permissions, and retry"
+        self.assertEqual(md, f"## Could not be read: `{Path('new', 'a.docx')}`\n\n{reason.replace(':', chr(92) + ':')}\n")
+        self.assertEqual(parsed(self, page).lines(), [f"Could not be read: {Path('new', 'a.docx')}", reason])
+
+    def test_hostile_names_of_unreadable_documents_are_escaped(self) -> None:
+        self.old.mkdir()
+        self.new.mkdir()
+        # Windows file names cannot hold < > * or ".
+        name = "a &amp; `b`" + (' *c* <"d">' if os.name != "nt" else "") + ".docx"
+        self.doc(self.old / name, "Readable.")
+        (self.new / name).write_bytes(b"not a zip")
+        label = str(Path("new", name))
+        text = self.pilcrow("review", "old", "new", code=2)
+        error = text.stderr.decode("utf-8").splitlines()[0]
+        self.assertEqual(error, f"error: {label}: cannot read DOCX: not a ZIP-based DOCX package; "
+                                "finish saving, check permissions, and retry")
+        self.assertEqual(text.stdout.decode("utf-8"), f"Could not be read: {error.removeprefix('error: ')}\n")
+        md, page = self.formats("old", "new", code=2)
+        self.assertTrue(md.startswith(f"## Could not be read: ``{label}``\n\n"), md)  # a longer code span
+        self.assertIn(f"<h2>Could not be read: <code>{html.escape(label, quote=True)}</code></h2>", page)
+        visible = TAGS.sub("", self.body(page))
+        for raw in ("<", ">", '"'):
+            self.assertNotIn(raw, visible)
+        self.assertEqual(parsed(self, page).lines()[0], f"Could not be read: {label}")
+        if shutil.which("git") is None:
+            return
+        # The same entry in review --rev ... --all, for a committed blob and for a work-tree file.
+        repo = self.repository()
+        self.doc(repo / name, "Readable.")
+        self.commit(repo, "one")
+        (repo / name).write_bytes(b"not a zip")
+        md, page = self.formats("--rev", "HEAD", "--all", code=2, cwd=repo)
+        self.assertTrue(md.startswith(f"## Could not be read: ``{name}``\n\n"), md)
+        self.assertIn(f"<h2>Could not be read: <code>{html.escape(name, quote=True)}</code></h2>", page)
+        self.commit(repo, "two")
+        md, page = self.formats("--rev", "HEAD~1", "--rev", "HEAD", "--all", code=2, cwd=repo)
+        self.assertTrue(md.startswith(f"## Could not be read: ``HEAD:{name}``\n\n"), md)
+        self.assertIn(f"<h2>Could not be read: <code>HEAD:{html.escape(name, quote=True)}</code></h2>", page)
 
     def test_hostile_document_text_is_escaped_and_inert(self) -> None:
         self.old.mkdir()

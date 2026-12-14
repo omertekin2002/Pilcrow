@@ -764,9 +764,12 @@ class ReviewConflictTests(unittest.TestCase):
         before = self.state()
         result = self.pilcrow("review", "--conflict", "--all", code=2)
         self.assertEqual(self.state(), before)
-        self.assertEqual(result.stdout.decode("utf-8"), self.out("a.docx"))
         stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
         self.assertEqual(stderr, self.error("b.docx") + self.error("single.docx"))
+        # Each one it could not review is still named in the report, in path order, with the error's reason.
+        self.assertEqual(result.stdout.decode("utf-8"),
+                         self.out("a.docx") + "".join(f"\nCould not be reviewed: {line.removeprefix('error: ')}\n"
+                                                      for line in stderr.splitlines()))
         self.assertTrue(stderr.startswith("error: b.docx, stage 3 (theirs): "), stderr)
         self.assertIn("it is a Git LFS pointer, not the document", stderr)
         self.assertIn("error: single.docx: the index holds only stage 2 (ours)", stderr)

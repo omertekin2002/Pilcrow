@@ -157,11 +157,35 @@ class ReviewFoldersTests(unittest.TestCase):
         self.doc(self.new, "c.docx", "Added.")
         result = self.pilcrow("review", "old", "new", code=2)
         printed = result.stdout.decode("utf-8")
-        self.assertTrue(printed.startswith(f"Review: {shown('old', 'b.docx')} → {shown('new', 'b.docx')}\n"), printed)
-        self.assertTrue(printed.endswith(f"\nAdded: {shown('new', 'c.docx')}\n"), printed)
-        self.assertNotIn("a.docx", printed)
         (line,) = result.stderr.decode("utf-8").splitlines()
         self.assertTrue(line.startswith(f"error: {shown('new', 'a.docx')}: cannot read DOCX"), line)
+        # The report names it too, at its place in path order, with the same label and reason.
+        single = self.out(Path("old", "b.docx"), Path("new", "b.docx"), code=1)
+        self.assertEqual(printed, f"Could not be read: {line.removeprefix('error: ')}\n\n"
+                                  f"Review: {shown('old', 'b.docx')} → {shown('new', 'b.docx')}\n" + self.body(single)
+                         + f"\nAdded: {shown('new', 'c.docx')}\n")
+
+    def test_an_entry_per_side_that_cannot_be_read(self) -> None:
+        # The only changed document cannot be read on either side: the report still names both.
+        (self.old / "sub").mkdir()
+        (self.new / "sub").mkdir()
+        (self.old / "sub" / "bad.docx").write_bytes(b"not a zip")
+        (self.new / "sub" / "bad.docx").write_bytes(b"")
+        result = self.pilcrow("review", "old", "new", code=2)
+        lines = result.stderr.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(result.stdout.decode("utf-8"),
+                         "".join(f"Could not be read: {line.removeprefix('error: ')}\n" for line in lines))
+        old, new = shown("old", "sub", "bad.docx"), shown("new", "sub", "bad.docx")
+        self.assertTrue(lines[0].startswith(f"error: {old}: cannot read DOCX: not a ZIP-based"), lines)
+        self.assertTrue(lines[1].startswith(f"error: {new}: cannot read DOCX: the file is empty"), lines)
+        md = self.pilcrow("review", "--format", "markdown", "old", "new", code=2)
+        self.assertEqual(md.stderr, result.stderr)
+        self.assertEqual(md.stdout.decode("utf-8"),
+                         f"## Could not be read: `{old}`\n\ncannot read DOCX\\: not a ZIP-based DOCX package; "
+                         "finish saving, check permissions, and retry\n\n"
+                         f"## Could not be read: `{new}`\n\ncannot read DOCX\\: the file is empty; if it is still "
+                         "being saved, finish saving and retry\n")
 
     def test_an_unreadable_candidate_stays_added_or_removed_with_a_note(self) -> None:
         self.doc(self.old, "a.docx", *CLAUSES)

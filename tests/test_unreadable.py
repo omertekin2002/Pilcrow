@@ -259,7 +259,10 @@ class CommandTests(unittest.TestCase):
         self.git("commit", "-q", "-m", message)
 
     def pilcrow(self, *args: str, writes: bool = False) -> str:
-        """Run a command that must fail with exit 2 and, unless it ``writes``, write nothing; return its stderr."""
+        """Run a command that must fail with exit 2 and, unless it ``writes``, write nothing; return its stderr.
+
+        Its stdout is kept in ``self.stdout``.
+        """
         before = tree(self.repo)
         result = subprocess.run([sys.executable, "-m", "pilcrow", *args], cwd=self.repo, env=self.env,
                                 capture_output=True, timeout=120)
@@ -267,6 +270,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", result.stderr)
         if not writes:
             self.assertEqual(tree(self.repo), before)
+        self.stdout = result.stdout.decode("utf-8")
         return result.stderr.decode("utf-8").replace("\r\n", "\n")  # Windows consoles end lines with CRLF
 
     def test_export_check_review_and_textconv_name_a_work_tree_file(self) -> None:
@@ -299,9 +303,14 @@ class CommandTests(unittest.TestCase):
         stderr = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all")
         for name, (_, _, history) in CASES.items():
             self.assertIn(f"error: HEAD:{name}: {history}\n", stderr)
+        # Every document that could not be read is also named in the report, in path order.
+        self.assertEqual(self.stdout, "\n".join(f"Could not be read: HEAD:{name}: {history}\n"
+                                                for name, (_, _, history) in sorted(CASES.items())))
         stderr = self.pilcrow("review", "--rev", "HEAD~1", "--all")
         for name, (_, worktree, _) in CASES.items():
             self.assertIn(f"error: {name}: {worktree}\n", stderr)
+        self.assertEqual(self.stdout, "\n".join(f"Could not be read: {name}: {worktree}\n"
+                                                for name, (_, worktree, _) in sorted(CASES.items())))
 
     def test_action_summary(self) -> None:
         printed = io.StringIO()

@@ -53,6 +53,7 @@ from .review import (
     code,
     conflict_markdown,
     conflict_text,
+    escape,
     markdown,
     partial_markdown,
     partial_text,
@@ -243,12 +244,13 @@ def conflict_command(path: Path, output: str = "text", marks: bool = False) -> i
 
 def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: str,
                     operation: tuple[str, str | None] | None, output: str = "text",
-                    marks: bool = False) -> tuple[str | None, int]:
+                    marks: bool = False, problems: list[tuple[str, str]] | None = None) -> tuple[str | None, int]:
     """The report of one conflicted DOCX whose ``stages`` can be reviewed, and its exit status.
 
     Each stage is read from the repository holding ``directory``; one that
     cannot be read is an error on stderr naming ``shown``, and then there is no
-    report (None) and the status is 2. Otherwise the status is 1 when the report
+    report (None) and the status is 2. Each such error's label and reason are
+    also appended to ``problems``, if given. Otherwise the status is 1 when the report
     shows a change or one side deleted the document, and 0 when it does not.
     With ``output`` ``html``, the report is the document's part of a page, not a page.
     """
@@ -259,6 +261,8 @@ def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: 
             results[stage] = extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}"))
         except (OSError, ValueError) as exc:  # DocumentError is a ValueError
             print(f"error: {label}: {exc}", file=sys.stderr)
+            if problems is not None:
+                problems.append((label, str(exc)))
     if len(results) != len(stages):
         return None, 2  # no partial report
     if len(results) == 2:  # modify/delete or add/add
@@ -277,12 +281,14 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     ``conflict_command`` prints for it, in path order, named by its path in the
     repository and separated by a blank line. A path whose stages are all
     symlinks is skipped with a note; one that cannot be reviewed is an error on
-    stderr and the others are still reported. Exit codes: 2 if any document
-    could not be reviewed, or Git or the repository failed, else 1 if any report
-    shows a change or a side deleted a document, else 0.
+    stderr and the others are still reported. It also gets an entry of its own
+    in the report, at its place in path order, naming it and why (``failures``),
+    so a report read without the terminal never leaves it out. Exit codes: 2 if
+    any document could not be reviewed, or Git or the repository failed, else 1
+    if any report shows a change or a side deleted a document, else 0.
 
     With ``output`` ``html``, the reports are gathered and printed at the end as
-    one page, which says so when there is nothing to report or none could be read.
+    one page, which says so when there is nothing to report.
     """
     try:
         if not root.is_dir():
@@ -305,26 +311,30 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     pages: list[str] = []  # with html, each document's part of the page
     for path, stages in listing:
         name = prefix + path
+        problems: list[tuple[str, str]] = []
         problem = unmerged_problem(name, stages)
         if problem is not None:
             print(f"error: {problem}", file=sys.stderr)
-            status = 2
-            continue
-        try:
-            printed, result = conflict_report(root, stages, name, operation, output, marks)
-        except Exception as exc:  # not only DocumentError: one document must never stop the others
-            print(f"error: {name}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+            problems.append((name, problem.removeprefix(f"{name}: ")))
             printed, result = None, 2
+        else:
+            try:
+                printed, result = conflict_report(root, stages, name, operation, output, marks, problems)
+            except Exception as exc:  # not only DocumentError: one document must never stop the others
+                reason = str(exc) or type(exc).__name__
+                print(f"error: {name}: {reason}", file=sys.stderr)
+                problems.append((name, reason))
+                printed, result = None, 2
         status = max(status, result)
         if printed is None:
-            continue
+            printed = failures(REVIEW_FAILED, problems, output)
         if output == "html":
             pages.append(printed)
         else:
             write(printed if first else f"\n{printed}")
         first = False
     if output == "html":
-        write(htmlreport.document(CONFLICTS, pages or [htmlreport.message(UNREVIEWABLE)]))
+        write(htmlreport.document(CONFLICTS, pages))
     return status
 
 
@@ -372,12 +382,27 @@ def skipped(name: str) -> None:
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
 NO_CHANGES = "No DOCX documents changed."
-# What an html page says in place of reports when every changed document failed to read.
-UNREADABLE = "No changed DOCX document could be read; nothing to compare."
 CONFLICTS = "Conflicted DOCX documents"  # the title of a --conflict --all page
 NO_CONFLICTS = "No conflicted DOCX documents."
-# What a --conflict --all html page says when no conflicted document could be reviewed.
-UNREVIEWABLE = "No conflicted DOCX document could be reviewed."
+# How a multi-document report names a side it could not read, or a conflict it could not review.
+READ_FAILED = "Could not be read"
+REVIEW_FAILED = "Could not be reviewed"
+
+
+def failures(kind: str, problems: Sequence[tuple[str, str]], output: str = "text") -> str:
+    """A multi-document report's entry for a document that could not be read or reviewed.
+
+    Each of ``problems`` is the label and reason of one error printed on stderr;
+    each becomes a line ``KIND: LABEL: REASON`` (text), a ``## KIND: `LABEL` ``
+    heading with the reason under it (Markdown), or a ``section.doc`` part of
+    the page (html), with every string escaped as document text is.
+    """
+    if output == "html":
+        return "\n".join(htmlreport.entry(f"{kind}: <code>{htmlreport.esc(label)}</code>", [htmlreport.message(reason)])
+                         for label, reason in problems)
+    if output == "markdown":
+        return "\n".join(f"## {kind}: {code(label)}\n\n{escape(reason)}\n" for label, reason in problems)
+    return "".join(f"{kind}: {label}: {reason}\n" for label, reason in problems)
 
 
 def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], old: Callable[[str], Extraction],
@@ -471,12 +496,13 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
     may raise. A removed and an added document that ``pairing`` pairs print as
     one entry at the added path; each candidate it could not read is a note on
     stderr. A document that cannot be read is an error on stderr and the others
-    are still reported. Exit codes: 2 if any document could not be read, else 1
-    if any document changed, was added, was removed, was paired or is
-    conflicted, else 0.
+    are still reported; it also gets an entry naming each side that failed and
+    why (``failures``), at its place in the listing. Exit codes: 2 if any
+    document could not be read, else 1 if any document changed, was added, was
+    removed, was paired or is conflicted, else 0.
 
     With ``output`` ``html``, the entries are gathered and printed at the end as
-    one page titled ``title``, which says so when no document could be read.
+    one page titled ``title``.
     """
     pairs: dict[str, Pair] = {}
     if pairing is not None:
@@ -527,29 +553,33 @@ def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_
             status = max(status, 1)
         else:
             results = []
+            problems: list[tuple[str, str]] = []
             for label, load in ((old_name, old), (new_name, new)):
                 try:
                     results.append(load(path))
                 except Exception as exc:  # not only DocumentError: one document must never stop the others
-                    print(f"error: {label}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+                    reason = str(exc) or type(exc).__name__
+                    print(f"error: {label}: {reason}", file=sys.stderr)
+                    problems.append((label, reason))
                     status = 2
-            if len(results) != 2:
-                continue
-            report = build(results[0], results[1], marks)
-            if output == "html":
-                printed = htmlreport.report(report, old_name, new_name)
+            if problems:
+                printed = failures(READ_FAILED, problems, output)
             else:
-                printed = (markdown(report, old_name, new_name) if output == "markdown"
-                           else f"Review: {old_name} → {new_name}\n\n{text(report)}")
-            if report.changed:
-                status = max(status, 1)
+                report = build(results[0], results[1], marks)
+                if output == "html":
+                    printed = htmlreport.report(report, old_name, new_name)
+                else:
+                    printed = (markdown(report, old_name, new_name) if output == "markdown"
+                               else f"Review: {old_name} → {new_name}\n\n{text(report)}")
+                if report.changed:
+                    status = max(status, 1)
         if output == "html":
             pages.append(printed)
         else:
             write(printed if first else f"\n{printed}")
         first = False
     if output == "html":
-        write(htmlreport.document(title, pages or [htmlreport.message(UNREADABLE)]))
+        write(htmlreport.document(title, pages))
     return status
 
 
