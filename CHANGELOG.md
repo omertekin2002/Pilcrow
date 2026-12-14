@@ -13,6 +13,8 @@ covers them all.
 
 ## Unreleased
 
+## v0.1.17 — 2026-12-14
+
 ### Added
 
 - `pilcrow review OLD_DIR NEW_DIR` reviews every DOCX that differs between two
