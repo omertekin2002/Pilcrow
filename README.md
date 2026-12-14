@@ -537,7 +537,7 @@ would contain and writes nothing. Coverage warnings go to stderr, so they can
 appear in the terminal alongside the diff. Because Git converts each revision on
 demand, this also works for history committed before you used Pilcrow, with no
 companions. It shows prose only: changes recorded in `.meta.json`, such as
-comments, list formats, images in groups, shapes or OLE object previews, WordArt text, dropdown
+comments, list formats, images in groups, shapes or OLE object previews, WordArt text, form control state, dropdown
 entry lists, and tracked-change authors, do not appear, so it does not replace companions,
 `pilcrow check`, or review in Word. Whether
 GitHub Desktop uses the driver is **untested**.
@@ -609,9 +609,9 @@ an edit just before a superscript, or inside a struck clause, is one `~ superscr
 Edited image alt text reads `~ image 1 (word/document.xml) alt text: "A red cat"
 → "A blue dog"`, and edited WordArt text `~ WordArt 1 (word/document.xml):
 "SALE" → "CLOSED"`.
-Ticking a legacy form checkbox reads `~ field 1 (FORMCHECKBOX "Check1")
+Ticking a legacy form checkbox reads `~ field 1 (FORMCHECKBOX)
 in word/document.xml: unchecked → checked`, and choosing another dropdown entry
-`~ field 2 (FORMDROPDOWN "Drop1") in word/document.xml: "Yes" → "No"`; the
+`~ field 2 (FORMDROPDOWN) in word/document.xml: "Yes" → "No"`; the
 new state also shows as the changed prose line the field sits on. A comment is called resolved, reopened,
 re-anchored, or edited only when its author, text, and anchor identify exactly
 one comment on each side; otherwise the report says it was removed and added.
@@ -666,8 +666,27 @@ literally: it cannot add headings, emphasis, links, images, HTML, or tables. A
 renderer may still turn a bare URL, an `@name`, or a `#123` into a link
 afterwards, as GitHub does in any comment.
 
+For a reader who never opens a terminal, such as a co-author, a supervisor or a
+client, add `--format html` (first ships in v0.1.17) and redirect the output to a
+file. It prints one self-contained page you can open in any browser or attach to
+an email:
+
+```sh
+pilcrow review --format html --rev HEAD~1 --rev HEAD report.docx > review.html
+```
+
+The page holds the same headings, sections, lines, warnings and closing sentence
+as the Markdown report, with the same exit code and stderr. Removed, added and
+changed lines keep their `-`, `+` and `~` markers and are also coloured, in light
+and dark mode, and with `--word-diff` the `[-…-]` and `{+…+}` marks are struck
+through and underlined. It works with `OLD NEW`, `--rev`, `--rev … --all`, two
+folders (one page for all their documents), `--conflict` and `--conflict --all`
+(see [Review a conflicted document](#review-a-conflicted-document)). All
+document text is escaped, and the page has no scripts, loads nothing from the
+network, and carries a Content-Security-Policy that forbids both.
+
 To see which words changed inside a sentence, add `--word-diff`. It works with
-both forms and both formats, and changes only how the prose diff is printed:
+both forms and every format, and changes only how the prose diff is printed:
 
 ```sh
 pilcrow review --word-diff --rev HEAD report.docx
@@ -793,7 +812,7 @@ documents** below). A symlink named `*.docx` is not a document: a side where
 the path is a link counts as having none, so a link on both sides is not listed,
 a document replaced by a link is removed and the reverse is added, and each such
 path gets a `note: skipped …` on stderr. `--format markdown` and `--word-diff`
-work as above.
+work as above, and `--format html` puts every document on one page.
 
 - **One `--rev`** compares that revision with the working copy, including
   uncommitted edits. Untracked documents count as added unless Git ignores them.
@@ -819,7 +838,12 @@ work as above.
 
 It is read-only, like the single-document form. A document that cannot be read
 is an error on stderr naming its path, and the other documents are still
-reported. It exits 2 if any revision or document could not be read, 1 if any
+reported. The report names it too, at its place in path order, with the label
+and reason of the error, one line per side that failed:
+`Could not be read: main:docs/a.docx: cannot read DOCX: …` (a
+`## Could not be read:` heading with the reason under it in Markdown, and an
+entry of its own on an HTML page), so a report saved to a file or sent by email
+never leaves a changed document out. It exits 2 if any revision or document could not be read, 1 if any
 document changed, was added, was removed, was paired or is conflicted, and 0 otherwise. When no document
 changed, it prints `No DOCX documents changed.` and exits 0.
 
@@ -851,10 +875,39 @@ listing:
   on stderr; it does not make the exit 2.
 - **`--no-renames`** turns pairing off and lists both documents as removed and
   added, as v0.1.14 and earlier do. It needs `--rev … --all` (added after
-  v0.1.14).
+  v0.1.14) or two folders (see below).
 
 In CI, the GitHub Action can publish these reports for every changed document in
 the job summary; see [Review report in the job summary](#review-report-in-the-job-summary-optional).
+
+### Review two folders (no Git needed)
+
+If your versions live in folders rather than in Git, such as a backup from last
+month next to today's copy, give `review` two folders (first ships in v0.1.17):
+
+```sh
+pilcrow review backup-2026-11 current
+pilcrow review --format markdown backup-2026-11 current
+pilcrow review --format html backup-2026-11 current > review.html
+```
+
+It reviews every DOCX that differs between the two folders, as `--all` does for
+a branch: one report per changed document, in path order, each named by its
+folder as you typed it and its path inside, such as
+`Review: backup-2026-11/contracts/a.docx → current/contracts/a.docx`. A document
+in only one folder is one `Added:` or `Removed:` line, and **renamed documents**
+are paired as above, so a file moved with the same bytes is one `Renamed:` line
+and a moved and edited one is compared as a likely rename (`--no-renames` turns
+that off). Documents are matched by their exact path, and only those whose bytes
+differ are read as documents; identical files are compared byte for byte and
+never extracted. Word lock
+files (`~$*.docx`), `.pilcrow/`, `.git/` and the other excluded folders are left
+out, symlinks are skipped with a `note: skipped …` on stderr and never followed,
+and Git is not used, even when the folders sit in a repository. It is read-only,
+with the same exit codes as `--all`, and a document that cannot be read is an
+error on stderr and a `Could not be read:` entry in the report, as there. The two folders must be different and
+neither may contain the other, and `--rev`, `--all`, `--conflict`,
+`--merge-base` and `--root` don't apply.
 
 ### Review a conflicted document
 
@@ -953,7 +1006,21 @@ Prose:
 …
 ```
 
-`--format markdown` and `--word-diff` apply to these reports too.
+`--format markdown` and `--word-diff` apply to these reports too. So does
+`--format html` (first ships in v0.1.17), for a co-author who should see what
+each of you changed without a terminal:
+
+```sh
+pilcrow review --conflict --format html report.docx > conflict.html
+```
+
+The page holds what the Markdown report holds: the stages and operation, the
+lines both sides changed (or the sentence saying none were), the review metadata
+both sides changed, and each side's report in its own box under the conflict.
+With `--conflict --all`, every conflicted document goes on one page, in path
+order; when none is conflicted the page says `No conflicted DOCX documents.`, and
+a document that could not be reviewed gets an entry of its own naming it and
+why, with the errors on stderr as always.
 
 It exits 1 when a report shows a change or one side deleted the document, 0
 when nothing changed (all three stages, or an add/add whose two versions have
@@ -982,7 +1049,11 @@ are skipped (conflicted companions stay a re-export after you resolve the
 DOCX), and a path whose stages are all symlinks gets a `note: skipped …` on
 stderr. A document that cannot be reviewed, such as one with only one stage
 left or a stage that cannot be read, is an error on stderr naming its path,
-and the others are still reported. When nothing in scope is conflicted, it
+and the others are still reported. The report also names it, at its place in
+path order, with the reason the error gives:
+`Could not be reviewed: b.docx, stage 3 (theirs): cannot read DOCX: …` (a
+`## Could not be reviewed:` heading in Markdown, and an entry of its own on an
+HTML page). When nothing in scope is conflicted, it
 prints `No conflicted DOCX documents.` and exits 0. Otherwise it exits 2 if any
 document could not be reviewed, 1 if any report shows a change or a side
 deleted a document, and 0 otherwise. `--conflict --all` cannot be combined with
@@ -1023,7 +1094,16 @@ swapping a picture or editing its alt text changes one prose line, and `review
 picture watermarks and documents converted from `.doc`) read the same way, with
 their shape's alt text as the label. Pixels, size, position, and cropping are not
 compared, and pictures in groups, canvases, and shapes, and VML WordArt, groups,
-shapes with an image fill, and OLE object previews, keep their placeholder. Every image is also recorded in
+shapes with an image fill, and OLE object previews, keep their placeholder. A shape
+that holds no text, such as an arrow, a line, Word's horizontal line or the empty
+rectangle Word pastes for an image it could not fetch, shows where it sits as
+`[Shape: <alt text>]`, or just `[Shape]`; its kind, size, position, and formatting
+are not compared. An ActiveX form control, as Word keeps each field of a web form
+pasted into a document, shows where it sits as `[Form control]`; its kind, value,
+size and preview picture are not shown or compared, but its state (class ID,
+properties and the binary part Word stores its value in) is fingerprinted in
+metadata, so ticking a pasted checkbox or changing a pasted text field's value makes
+companions stale. Every image is also recorded in
 metadata by content hash, with its alt text, so swapping, adding, removing, or
 reordering one, or editing its alt text, makes companions stale. Embedded objects
 are not rendered. Legacy VML WordArt is not rendered either; its text is recorded
@@ -1041,7 +1121,12 @@ operators, is shown in prose as its Unicode character (`α`, `≤`, `→`), and 
 in `[Math: …]`, tracked-change text, comment text and comment anchors, so changing
 α to β shows in the prose diff. Symbols in other fonts (Wingdings, Webdings, …), and
 Symbol characters whose only Unicode equivalent is in the Private Use Area (the
-bracket and brace pieces), stay `[Unsupported sym]` in prose.
+bracket and brace pieces), stay `[Unsupported sym]` in prose. A `w:sym` in an
+ordinary text font, such as `Times New Roman`, is how text pasted from some legal
+databases arrives, one character at a time; it reads as that character, exactly as
+typed text would, so the passage reads as words and an edit to it shows in the prose
+diff. The document's font table decides which fonts are symbol fonts (see
+[limitations](docs/limitations.md)).
 Strikethrough, double strikethrough, superscript and subscript change what text
 means on the page (a struck clause reads as deleted; `10⁵` is not `105`), so they
 are recorded in metadata as `formatting` entries, each with its kind, text, part,
@@ -1152,6 +1237,8 @@ the glyphs Word's content-control checkboxes use, and a dropdown as its selected
 entry's text (nothing when no entry is selected). So `Agree: ☐ Terms: Net 30`
 becomes `Agree: ☒ Terms: Net 60` in the prose diff when the box is ticked and
 another entry chosen. A changed list of dropdown entries is in metadata only.
+A form field's name is not compared: readers never see it, and LibreOffice renames
+unnamed and duplicate fields (`Bookmark`, `Check1 Copy 1`) on every save.
 A text form field's value is its display text, already in the prose.
 Content-control checkboxes need nothing extra, because their glyph is prose text.
 Comments stay out of the prose; their text, author, and anchored text (the

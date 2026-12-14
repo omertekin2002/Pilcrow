@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from . import __version__
+from . import __version__, htmlreport
 from .extract import MAX_PACKAGE_BYTES, DocumentError, Extraction, extract
 from .files import (
     OUTPUT,
@@ -16,6 +16,7 @@ from .files import (
     blob_location,
     changed,
     companions,
+    compare_trees,
     conflict_stages,
     conflicted,
     eligible,
@@ -52,6 +53,7 @@ from .review import (
     code,
     conflict_markdown,
     conflict_text,
+    escape,
     markdown,
     partial_markdown,
     partial_text,
@@ -83,13 +85,15 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("path", type=Path, help="any DOCX file, such as the temporary file Git passes")
     command = commands.add_parser(
         "review", help="describe prose and review changes between two DOCX files in words (read-only)",
-        usage="%(prog)s [--format {text,markdown}] [--word-diff] OLD NEW\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --rev REV [--rev REV] PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
+        usage="%(prog)s [--format {text,markdown,html}] [--word-diff] OLD NEW\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--no-renames] OLD_DIR NEW_DIR\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] --rev REV [--rev REV] PATH\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--merge-base] [--no-renames] [--root ROOT] "
               "--rev REV [--rev REV] --all\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] --conflict PATH\n"
-              "       %(prog)s [--format {text,markdown}] [--word-diff] [--root ROOT] --conflict --all",
-        description="Compare OLD with NEW; or PATH at REV with the PATH in the work tree; "
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] --conflict PATH\n"
+              "       %(prog)s [--format {text,markdown,html}] [--word-diff] [--root ROOT] --conflict --all",
+        description="Compare OLD with NEW; or every DOCX that differs between the folders OLD_DIR and NEW_DIR, "
+                    "read from disk with no Git, as with --all; or PATH at REV with the PATH in the work tree; "
                     "or PATH at the first REV with PATH at the second, without reading the work tree. "
                     "One --rev may instead be a Git range, as in git diff: A..B compares A with B, and "
                     "A...B compares the merge base of A and B with B; an empty side means HEAD. "
@@ -98,8 +102,8 @@ def parser() -> argparse.ArgumentParser:
                     "base, and which prose lines both sides changed, read from the index; with --conflict --all, "
                     "every conflicted DOCX within --root.")
     command.add_argument("paths", type=Path, nargs="*", metavar="PATH",
-                         help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes), "
-                              "or with --rev one DOCX path relative to the current directory")
+                         help="OLD and NEW (any DOCX files, such as the temporary ones git difftool passes, "
+                              "or two folders), or with --rev one DOCX path relative to the current directory")
     command.add_argument("--rev", action="append", default=[], metavar="REV",
                          help="read PATH as committed at this Git revision; give it once or twice, as in git diff, "
                               "or once as a range: A..B (A to B) or A...B (from the merge base of A and B to B), "
@@ -115,8 +119,8 @@ def parser() -> argparse.ArgumentParser:
                          help="with --all: compare from the merge base of the first REV and the second (or HEAD), "
                               "as git diff --merge-base does; with a range, A..B --merge-base is A...B")
     command.add_argument("--no-renames", action="store_true",
-                         help="with --rev ... --all: never pair a removed document with an added one; list both "
-                              "as removed and added")
+                         help="with --rev ... --all or two folders: never pair a removed document with an added "
+                              "one; list both as removed and added")
     command.add_argument("--root", type=Path, default=None,
                          help="with --all or --conflict --all: the scope to review (default: current directory)")
     command.add_argument("--conflict", action="store_true",
@@ -127,7 +131,9 @@ def parser() -> argparse.ArgumentParser:
                               "when both sides added it (add/add, no base), compare ours with theirs. "
                               "With --all instead of PATH, report every conflicted DOCX within --root, in path order")
     command.add_argument("--format", choices=FORMATS, default="text",
-                         help="text (the default) or markdown, for pasting into a pull request, issue or chat")
+                         help="text (the default); markdown, for pasting into a pull request, issue or chat; or "
+                              "html, one self-contained page to open in a browser or send by email (redirect it "
+                              "to a file: > review.html)")
     command.add_argument("--word-diff", action="store_true",
                          help="print a changed sentence once, after '~ ', with removed words as [-...-] and added "
                               "words as {+...+}. Sentences pair in order only within a replaced block with as many "
@@ -202,7 +208,10 @@ def review_command(paths: list[Path], revisions: list[str], output: str = "text"
         return 2  # no partial report
     report = build(results[0], results[1], marks)
     old, new = sides[0][0], sides[1][0]
-    write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
+    if output == "html":
+        write(htmlreport.document(f"Review: {old} → {new}", [htmlreport.report(report, old, new)]))
+    else:
+        write(markdown(report, old, new) if output == "markdown" else f"Review: {old} → {new}\n\n{text(report)}")
     return 1 if report.changed else 0
 
 
@@ -229,19 +238,21 @@ def conflict_command(path: Path, output: str = "text", marks: bool = False) -> i
         return 2
     printed, status = conflict_report(directory, stages, str(path), operation, output, marks)
     if printed is not None:
-        write(printed)
+        write(htmlreport.document(f"Conflict: {path}", [printed]) if output == "html" else printed)
     return status
 
 
 def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: str,
                     operation: tuple[str, str | None] | None, output: str = "text",
-                    marks: bool = False) -> tuple[str | None, int]:
+                    marks: bool = False, problems: list[tuple[str, str]] | None = None) -> tuple[str | None, int]:
     """The report of one conflicted DOCX whose ``stages`` can be reviewed, and its exit status.
 
     Each stage is read from the repository holding ``directory``; one that
     cannot be read is an error on stderr naming ``shown``, and then there is no
-    report (None) and the status is 2. Otherwise the status is 1 when the report
+    report (None) and the status is 2. Each such error's label and reason are
+    also appended to ``problems``, if given. Otherwise the status is 1 when the report
     shows a change or one side deleted the document, and 0 when it does not.
+    With ``output`` ``html``, the report is the document's part of a page, not a page.
     """
     results = {}
     for stage in sorted(stages):
@@ -250,15 +261,17 @@ def conflict_report(directory: Path, stages: dict[int, tuple[str, str]], shown: 
             results[stage] = extract(read_object(directory, stages[stage][1], MAX_PACKAGE_BYTES, f"stage {stage}"))
         except (OSError, ValueError) as exc:  # DocumentError is a ValueError
             print(f"error: {label}: {exc}", file=sys.stderr)
+            if problems is not None:
+                problems.append((label, str(exc)))
     if len(results) != len(stages):
         return None, 2  # no partial report
     if len(results) == 2:  # modify/delete or add/add
         partial = build_partial(results, marks)
-        return (partial_markdown(partial, shown, operation) if output == "markdown"
-                else partial_text(partial, shown, operation)), 1 if partial.changed else 0
+        render_partial = {"markdown": partial_markdown, "html": htmlreport.partial}.get(output, partial_text)
+        return render_partial(partial, shown, operation), 1 if partial.changed else 0
     conflict = build_conflict(results[1], results[2], results[3], marks)
-    return (conflict_markdown(conflict, shown, operation) if output == "markdown"
-            else conflict_text(conflict, shown, operation)), 1 if conflict.changed else 0
+    render = {"markdown": conflict_markdown, "html": htmlreport.conflict}.get(output, conflict_text)
+    return render(conflict, shown, operation), 1 if conflict.changed else 0
 
 
 def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
@@ -268,9 +281,14 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     ``conflict_command`` prints for it, in path order, named by its path in the
     repository and separated by a blank line. A path whose stages are all
     symlinks is skipped with a note; one that cannot be reviewed is an error on
-    stderr and the others are still reported. Exit codes: 2 if any document
-    could not be reviewed, or Git or the repository failed, else 1 if any report
-    shows a change or a side deleted a document, else 0.
+    stderr and the others are still reported. It also gets an entry of its own
+    in the report, at its place in path order, naming it and why (``failures``),
+    so a report read without the terminal never leaves it out. Exit codes: 2 if
+    any document could not be reviewed, or Git or the repository failed, else 1
+    if any report shows a change or a side deleted a document, else 0.
+
+    With ``output`` ``html``, the reports are gathered and printed at the end as
+    one page, which says so when there is nothing to report.
     """
     try:
         if not root.is_dir():
@@ -285,27 +303,38 @@ def conflict_all(root: Path, output: str = "text", marks: bool = False) -> int:
     for path in links:
         skipped(prefix + path)
     if not listing:
-        write("No conflicted DOCX documents.\n")
+        write(htmlreport.document(CONFLICTS, [htmlreport.message(NO_CONFLICTS)]) if output == "html"
+              else f"{NO_CONFLICTS}\n")
         return 0
     status = 0
     first = True
+    pages: list[str] = []  # with html, each document's part of the page
     for path, stages in listing:
         name = prefix + path
+        problems: list[tuple[str, str]] = []
         problem = unmerged_problem(name, stages)
         if problem is not None:
             print(f"error: {problem}", file=sys.stderr)
-            status = 2
-            continue
-        try:
-            printed, result = conflict_report(root, stages, name, operation, output, marks)
-        except Exception as exc:  # not only DocumentError: one document must never stop the others
-            print(f"error: {name}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+            problems.append((name, problem.removeprefix(f"{name}: ")))
             printed, result = None, 2
+        else:
+            try:
+                printed, result = conflict_report(root, stages, name, operation, output, marks, problems)
+            except Exception as exc:  # not only DocumentError: one document must never stop the others
+                reason = str(exc) or type(exc).__name__
+                print(f"error: {name}: {reason}", file=sys.stderr)
+                problems.append((name, reason))
+                printed, result = None, 2
         status = max(status, result)
         if printed is None:
-            continue
-        write(printed if first else f"\n{printed}")
+            printed = failures(REVIEW_FAILED, problems, output)
+        if output == "html":
+            pages.append(printed)
+        else:
+            write(printed if first else f"\n{printed}")
         first = False
+    if output == "html":
+        write(htmlreport.document(CONFLICTS, pages))
     return status
 
 
@@ -352,31 +381,43 @@ def skipped(name: str) -> None:
 
 
 CONFLICT_HINT = "pilcrow review --conflict --all"
+NO_CHANGES = "No DOCX documents changed."
+CONFLICTS = "Conflicted DOCX documents"  # the title of a --conflict --all page
+NO_CONFLICTS = "No conflicted DOCX documents."
+# How a multi-document report names a side it could not read, or a conflict it could not review.
+READ_FAILED = "Could not be read"
+REVIEW_FAILED = "Could not be reviewed"
 
 
-def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], base: str,
-                   head: str | None) -> Pairing | None:
+def failures(kind: str, problems: Sequence[tuple[str, str]], output: str = "text") -> str:
+    """A multi-document report's entry for a document that could not be read or reviewed.
+
+    Each of ``problems`` is the label and reason of one error printed on stderr;
+    each becomes a line ``KIND: LABEL: REASON`` (text), a ``## KIND: `LABEL` ``
+    heading with the reason under it (Markdown), or a ``section.doc`` part of
+    the page (html), with every string escaped as document text is.
+    """
+    if output == "html":
+        return "\n".join(htmlreport.entry(f"{kind}: <code>{htmlreport.esc(label)}</code>", [htmlreport.message(reason)])
+                         for label, reason in problems)
+    if output == "markdown":
+        return "\n".join(f"## {kind}: {code(label)}\n\n{escape(reason)}\n" for label, reason in problems)
+    return "".join(f"{kind}: {label}: {reason}\n" for label, reason in problems)
+
+
+def likely_renames(root: Path, listing: list[tuple[str, str]], ids: dict[str, str], old: Callable[[str], Extraction],
+                   new: Callable[[str], Extraction], worktree: bool) -> Pairing | None:
     """Pair the removed and added documents of a ``review --all`` listing (see ``renames.listed``), or None.
 
-    Removed documents are read from ``base``; added ones from ``head``, or from
-    the work tree, where the files are hashed for their blob IDs in one Git
-    process. Without both a removed and an added document nothing is read and
-    the result is None.
+    ``old`` reads a removed document and ``new`` an added one. When the new
+    side is the ``worktree``, the added files are hashed for their blob IDs in
+    one Git process. Without both a removed and an added document nothing is
+    read and the result is None.
     """
     added = [path for letter, path in listing if letter == "A"]
-    if head is None and added and any(letter == "D" for letter, _ in listing):  # only if listed() will pair
+    if worktree and added and any(letter == "D" for letter, _ in listing):  # only if listed() will pair
         ids = {**ids, **blob_ids(root, added)}
-
-    def committed(commit: str, path: str) -> Extraction:
-        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
-
-    def worktree(path: str) -> Extraction:
-        source = root / path
-        no_symlinks(source, root)
-        return extract(source)
-
-    return listed(listing, ids, functools.partial(committed, base),
-                  functools.partial(committed, head) if head is not None else worktree)
+    return listed(listing, ids, old, new)
 
 
 def review_all(revisions: list[str], root: Path, output: str = "text", marks: bool = False,
@@ -422,70 +463,157 @@ def review_all(revisions: list[str], root: Path, output: str = "text", marks: bo
         return 2
     for path in links:
         skipped(prefix + path)
+    title = f"Review: {names[0]} → {names[1] if head is not None else 'work tree'}"
     if not listing:
-        write("No DOCX documents changed.\n")
+        write(htmlreport.document(title, [htmlreport.message(NO_CHANGES)]) if output == "html" else f"{NO_CHANGES}\n")
         return 0
+
+    def committed(commit: str, path: str) -> Extraction:
+        # From the repository that listed the path, even if a nested one now sits on it.
+        return extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES))
+
+    def worktree(path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    old = functools.partial(committed, commits[0])
+    new = worktree if head is None else functools.partial(committed, head)
+    pairing = likely_renames(root, listing, ids, old, new, head is None) if renames else None
+    return report_listing(listing, pairing, lambda path: f"{names[0]}:{prefix}{path}",
+                          (lambda path: prefix + path) if head is None else (lambda path: f"{names[1]}:{prefix}{path}"),
+                          old, new, output, marks, title)
+
+
+def report_listing(listing: list[tuple[str, str]], pairing: Pairing | None, old_label: Callable[[str], str],
+                   new_label: Callable[[str], str], old: Callable[[str], Extraction], new: Callable[[str], Extraction],
+                   output: str = "text", marks: bool = False, title: str = "Review") -> int:
+    """Print one entry per document of a non-empty listing, in its order, and return the exit status.
+
+    ``listing`` holds ``(letter, path)`` entries as ``files.changed`` lists
+    them, plus ``C`` for a conflicted document. ``old_label`` and ``new_label``
+    name a path on each side; ``old`` and ``new`` read it from that side, and
+    may raise. A removed and an added document that ``pairing`` pairs print as
+    one entry at the added path; each candidate it could not read is a note on
+    stderr. A document that cannot be read is an error on stderr and the others
+    are still reported; it also gets an entry naming each side that failed and
+    why (``failures``), at its place in the listing. Exit codes: 2 if any
+    document could not be read, else 1 if any document changed, was added, was
+    removed, was paired or is conflicted, else 0.
+
+    With ``output`` ``html``, the entries are gathered and printed at the end as
+    one page titled ``title``.
+    """
     pairs: dict[str, Pair] = {}
-    pairing = likely_renames(root, listing, ids, commits[0], head) if renames else None
     if pairing is not None:
         pairs = {found.added.path: found for found in pairing.pairs}
         for candidate, problem in pairing.unreadable:
-            label = (f"{names[0]}:{prefix}{candidate.path}" if ("D", candidate.path) in listing
-                     else prefix + candidate.path if head is None else f"{names[1]}:{prefix}{candidate.path}")
+            label = (old_label(candidate.path) if ("D", candidate.path) in listing else new_label(candidate.path))
             print(f"note: {label}: not compared as a likely rename: {str(problem) or type(problem).__name__}",
                   file=sys.stderr)
     moved = {found.removed.path for found in pairs.values()}
     status = 0
     first = True
+    pages: list[str] = []  # with html, each document's part of the page
     for letter, path in listing:
-        name = prefix + path
-        old_label = f"{names[0]}:{name}"
-        new_label = name if head is None else f"{names[1]}:{name}"
+        old_name, new_name = old_label(path), new_label(path)
         if letter == "D" and path in moved:
             continue  # printed with the added document it pairs with
         if letter == "A" and path in pairs:
             found = pairs[path]
-            old_label = f"{names[0]}:{prefix}{found.removed.path}"
-            if found.identical:
-                printed = (f"## Renamed: {code(old_label)} → {code(new_label)} ({IDENTICAL})\n" if output == "markdown"
-                           else f"Renamed: {old_label} → {new_label} ({IDENTICAL})\n")
+            old_name = old_label(found.removed.path)
+            if found.identical and output == "html":
+                printed = htmlreport.entry(f"Renamed: {htmlreport.names(old_name, new_name)} ({IDENTICAL})")
+            elif found.identical:
+                printed = (f"## Renamed: {code(old_name)} → {code(new_name)} ({IDENTICAL})\n" if output == "markdown"
+                           else f"Renamed: {old_name} → {new_name} ({IDENTICAL})\n")
             else:
                 report = build(found.removed.read(), found.added.read(), marks)
-                printed = (markdown(report, old_label, new_label, heading(found, old_label, new_label))
-                           if output == "markdown"
-                           else f"Review: {old_label} → {new_label} ({LIKELY}: {evidence(found)})\n\n{text(report)}")
+                if output == "html":
+                    printed = htmlreport.report(report, old_name, new_name, f"{LIKELY}: {evidence(found)}")
+                elif output == "markdown":
+                    printed = markdown(report, old_name, new_name, heading(found, old_name, new_name))
+                else:
+                    printed = f"Review: {old_name} → {new_name} ({LIKELY}: {evidence(found)})\n\n{text(report)}"
             status = max(status, 1)
         elif letter == "C":
-            printed = (f"- Conflicted: {code(name)} (review it with {code(CONFLICT_HINT)})\n" if output == "markdown"
-                       else f"Conflicted: {name} (review it with {CONFLICT_HINT})\n")
+            if output == "html":
+                printed = htmlreport.entry(f"Conflicted: <code>{htmlreport.esc(new_name)}</code> "
+                                           f"(review it with <code>{CONFLICT_HINT}</code>)")
+            else:
+                printed = (f"- Conflicted: {code(new_name)} (review it with {code(CONFLICT_HINT)})\n"
+                           if output == "markdown" else f"Conflicted: {new_name} (review it with {CONFLICT_HINT})\n")
             status = max(status, 1)
         elif letter in ("A", "D"):
-            kind, label = ("Added", new_label) if letter == "A" else ("Removed", old_label)
-            printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
+            kind, label = ("Added", new_name) if letter == "A" else ("Removed", old_name)
+            if output == "html":
+                printed = htmlreport.entry(f"{kind}: <code>{htmlreport.esc(label)}</code>")
+            else:
+                printed = f"## {kind}: {code(label)}\n" if output == "markdown" else f"{kind}: {label}\n"
             status = max(status, 1)
         else:
             results = []
-            for label, commit in ((old_label, commits[0]), (new_label, head)):
+            problems: list[tuple[str, str]] = []
+            for label, load in ((old_name, old), (new_name, new)):
                 try:
-                    if commit is None:
-                        source = root / path
-                        no_symlinks(source, root)
-                        results.append(extract(source))
-                    else:  # from the repository that listed the path, even if a nested one now sits on it
-                        results.append(extract(read_blob(root, commit, path, MAX_PACKAGE_BYTES)))
+                    results.append(load(path))
                 except Exception as exc:  # not only DocumentError: one document must never stop the others
-                    print(f"error: {label}: {str(exc) or type(exc).__name__}", file=sys.stderr)
+                    reason = str(exc) or type(exc).__name__
+                    print(f"error: {label}: {reason}", file=sys.stderr)
+                    problems.append((label, reason))
                     status = 2
-            if len(results) != 2:
-                continue
-            report = build(results[0], results[1], marks)
-            printed = (markdown(report, old_label, new_label) if output == "markdown"
-                       else f"Review: {old_label} → {new_label}\n\n{text(report)}")
-            if report.changed:
-                status = max(status, 1)
-        write(printed if first else f"\n{printed}")
+            if problems:
+                printed = failures(READ_FAILED, problems, output)
+            else:
+                report = build(results[0], results[1], marks)
+                if output == "html":
+                    printed = htmlreport.report(report, old_name, new_name)
+                else:
+                    printed = (markdown(report, old_name, new_name) if output == "markdown"
+                               else f"Review: {old_name} → {new_name}\n\n{text(report)}")
+                if report.changed:
+                    status = max(status, 1)
+        if output == "html":
+            pages.append(printed)
+        else:
+            write(printed if first else f"\n{printed}")
         first = False
+    if output == "html":
+        write(htmlreport.document(title, pages))
     return status
+
+
+def review_folders(old: Path, new: Path, output: str = "text", marks: bool = False, renames: bool = True) -> int:
+    """Review every eligible DOCX that differs between the folders ``old`` and ``new``; never write files.
+
+    No Git is used: both trees are walked on the file system (``files.compare_trees``),
+    and only documents whose bytes differ are read. Each document is named by
+    its folder as given, joined with its path in the folder. The report, rename
+    pairing and exit codes are those of ``review --rev ... --all``.
+    """
+    links: tuple[list[str], list[str]] = ([], [])
+    try:
+        listing, ids = compare_trees(old, new, links)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for root, found in zip((old, new), links, strict=True):
+        for path in found:
+            skipped(str(root / path))
+    title = f"Review: {old} → {new}"
+    if not listing:
+        write(htmlreport.document(title, [htmlreport.message(NO_CHANGES)]) if output == "html" else f"{NO_CHANGES}\n")
+        return 0
+
+    def read(root: Path, path: str) -> Extraction:
+        source = root / path
+        no_symlinks(source, root)
+        return extract(source)
+
+    load_old, load_new = functools.partial(read, old), functools.partial(read, new)
+    pairing = listed(listing, ids, load_old, load_new) if renames else None
+    return report_listing(listing, pairing, lambda path: str(old / path), lambda path: str(new / path),
+                          load_old, load_new, output, marks, title)
 
 
 def companion_names(root: Path, path: str) -> list[str]:
@@ -610,6 +738,34 @@ def export_staged(root: Path) -> int:
     return status
 
 
+def folder_review(args: argparse.Namespace) -> int:
+    """Check ``review OLD NEW`` when either is a folder, then review the two folders."""
+    old, new = args.paths
+    for path, other in ((old, new), (new, old)):
+        if not path.is_dir():
+            print(f"error: {other} is a folder but {path} is not; give two DOCX files or two folders",
+                  file=sys.stderr)
+            return 2
+    given = [flag for flag, used in (("--rev", args.rev), ("--conflict", args.conflict), ("--all", args.all),
+                                     ("--merge-base", args.merge_base), ("--root", args.root is not None)) if used]
+    if given:
+        args.usage_error(f"two folders are compared as they are on disk; drop {', '.join(given)}")
+    try:
+        first, second = old.resolve(), new.resolve()
+    except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop before 3.13
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if first == second:
+        print(f"error: {old} and {new} are the same folder; give two different folders", file=sys.stderr)
+        return 2
+    for inner, outer, resolved_inner, resolved_outer in ((old, new, first, second), (new, old, second, first)):
+        if resolved_outer in resolved_inner.parents:
+            print(f"error: {inner} is inside {outer}; give two folders that do not contain each other",
+                  file=sys.stderr)
+            return 2
+    return review_folders(old, new, args.format, args.word_diff, not args.no_renames)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # A piped stdout on Windows uses the ANSI code page; escape file names it
     # cannot encode, as stderr already does, instead of failing the document.
@@ -619,6 +775,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "textconv":
         return textconv(args.path)
     if args.command == "review":
+        if len(args.paths) == 2 and any(path.is_dir() for path in args.paths):
+            return folder_review(args)
         if args.conflict:
             given = [flag for flag, used in (("--rev", args.rev), ("--merge-base", args.merge_base),
                                              ("--no-renames", args.no_renames),
@@ -657,7 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return review_all(revisions, root.resolve(), args.format, args.word_diff, fork, spelling,
                               not args.no_renames)
         if args.no_renames:
-            args.usage_error("--no-renames needs --rev REV --all")
+            args.usage_error("--no-renames needs --rev REV --all, or two folders")
         if args.merge_base:
             args.usage_error("--merge-base needs --all")
         if args.root is not None:

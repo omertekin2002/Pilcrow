@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -358,13 +359,14 @@ def dropdown(*entries: str, result: str | None = "0", default: str | None = None
     return form_field("FORMDROPDOWN", data, name=name)
 
 
-def checkbox_entry(checked: bool, name: str = "Check1", part: str = "word/document.xml") -> dict[str, Any]:
+def checkbox_entry(checked: bool, part: str = "word/document.xml") -> dict[str, Any]:
+    """A checkbox's field entry: a form field's name is not recorded (#184)."""
     return {"command": "FORMCHECKBOX", "sha256": hashlib.sha256(b"FORMCHECKBOX").hexdigest(), "part": part,
-            "form": {"type": "checkbox", "name": name, "checked": checked}}
+            "form": {"type": "checkbox", "checked": checked}}
 
 
-def dropdown_form(entries: list[str], selected: str | None, name: str = "Drop1") -> dict[str, Any]:
-    return {"type": "dropdown", "name": name, "entries": entries, "selected": selected}
+def dropdown_form(entries: list[str], selected: str | None) -> dict[str, Any]:
+    return {"type": "dropdown", "entries": entries, "selected": selected}
 
 
 def field_char(kind: str) -> str:
@@ -474,7 +476,7 @@ VOLATILE_FIELD_NOTE = ("Page numbers, dates, times and document statistics from 
                        "[DATE], …, because Word and LibreOffice recompute them on open, print or save; "
                        "their values are not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
-                   "metadata; text form field settings are not compared.")
+                   "metadata; form field names and text form field settings are not compared.")
 SEQ_FIELD_NOTE = ("Caption numbers from SEQ fields are shown as [SEQ], because Word renumbers them when a "
                   "caption is inserted; their values are not compared.")
 STYLEREF_FIELD_NOTE = ("Chapter numbers from STYLEREF fields are shown as [STYLEREF], because Word renumbers "
@@ -1421,7 +1423,9 @@ class CLITests(unittest.TestCase):
         self.write_lists(body, numbering(
             abstract_num("0", level(0, "decimal", "%1."), level(2, "lowerRoman", "%3.")),
             abstract_num("1", level(0), level(1, "bullet", "o")),
-            num("3", "1"), num("5", "1"), num("7", "0"), num("9", "1"),
+            # Its own abstract numbering: a w:num that shared 1 without overrides would continue list 2.
+            abstract_num("2", level(0)),
+            num("3", "1"), num("5", "2"), num("7", "0"), num("9", "1"),
         ), extra=extra, relationships=relationships)
         self.cli("export", "essay.docx")
         self.assertEqual(self.exported_lists(), [
@@ -1488,6 +1492,166 @@ class CLITests(unittest.TestCase):
                 self.cli("export", "essay.docx")
                 self.assertEqual(self.exported(), before)
 
+    def write_numbered(self, name: str, items: list[tuple[str, str, int]], *definitions: str,
+                       between: dict[int, str] | None = None) -> Path:
+        """A DOCX of ``items`` (text, numId, ilvl), with a plain paragraph before item ``i`` for each ``between`` entry."""
+        body = paragraph("Intro.") + "".join((paragraph((between or {})[i]) if i in (between or {}) else "")
+                                             + list_item(text, num_id, ilvl) for i, (text, num_id, ilvl) in enumerate(items))
+        path = self.root / name
+        make_docx(path, body, extra={"word/numbering.xml": numbering(*definitions)}, relationships=NUMBERING_REL)
+        return path
+
+    def list_signature(self, path: Path) -> str:
+        from pilcrow.extract import extract
+
+        meta = json.loads(extract(path).outputs()[".meta.json"])
+        return json.dumps({"lists": meta["lists"], "list_runs": meta["list_runs"]}, sort_keys=True)
+
+    # A numbered list whose second level reads 4.1., restarted later, as Word writes it: one w:num
+    # per list, with a startOverride on every level the restart sets.
+    OUTLINE = (level(0, "decimal", "%1.", "4"), level(1, "decimal", "%1.%2."))
+    OUTLINE_ITEMS = [(f"Item {i}.", "1", i % 2) for i in range(6)] + [("Restarted.", "2", 0), ("Restarted two.", "2", 1)]
+
+    def write_outline(self, name: str = "word.docx") -> Path:
+        return self.write_numbered(
+            name, self.OUTLINE_ITEMS, abstract_num("0", *self.OUTLINE),
+            num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'
+                          '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            between={6: "Middle."})
+
+    def test_libreoffice_numbering_rewrites_keep_the_lists(self) -> None:
+        # What LibreOffice 26.2 writes for write_outline on a save without edits (#174): new IDs, a
+        # copy of the abstract numbering, the list's first item alone in a w:num that keeps its
+        # startOverride, the others in one without overrides (the redundant level 1 override is
+        # dropped), and the restarted list's second item back in that override-free w:num, where
+        # Word continues the restarted count.
+        word = self.write_outline()
+        items = [(text, "4" if i == 0 else "5" if i == 6 else "1", ilvl)
+                 for i, (text, _, ilvl) in enumerate(self.OUTLINE_ITEMS)]
+        resaved = self.write_numbered(
+            "resaved.docx", items, abstract_num("1", *self.OUTLINE), abstract_num("2", *self.OUTLINE),
+            num("1", "1"), num("2", "2"),
+            num("4", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="4"/></w:lvlOverride>'),
+            num("5", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            between={6: "Middle."})
+        self.assertEqual(self.list_signature(resaved), self.list_signature(word))
+        self.assertEqual(json.loads(self.list_signature(word))["list_runs"], [
+            {"list": 1, "part": "word/document.xml", "level": i % 2, "items": 1} for i in range(6)
+        ] + [{"list": 2, "part": "word/document.xml", "level": 0, "items": 1},
+             {"list": 2, "part": "word/document.xml", "level": 1, "items": 1}])
+        result = self.cli("review", word, resaved)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Lists:", result.stdout)
+        # Returning to an earlier restart-bearing w:num after another w:num restarted the abstract
+        # numbering continues the current instance (1., 5., 6., 7.), matching LibreOffice's rewrite.
+        returned = self.write_numbered(
+            "returned.docx", [("A.", "1", 0), ("B.", "2", 0), ("C.", "1", 0), ("D.", "1", 0)],
+            abstract_num("0", level(0, "decimal", "%1.")),
+            num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>'))
+        returned_saved = self.write_numbered(
+            "returned_saved.docx", [("A.", "4", 0), ("B.", "5", 0), ("C.", "1", 0), ("D.", "1", 0)],
+            abstract_num("1", level(0, "decimal", "%1.")), num("1", "1"),
+            num("4", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+            num("5", "1", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>'))
+        self.assertEqual(self.list_signature(returned_saved), self.list_signature(returned))
+
+    @unittest.skipIf(shutil.which("soffice") is None, "needs LibreOffice (soffice)")
+    def test_a_libreoffice_round_trip_keeps_the_lists(self) -> None:
+        docs = {
+            "outline": self.write_outline(),
+            "returned numId": self.write_numbered(
+                "returned.docx", [("A.", "1", 0), ("B.", "2", 0), ("C.", "1", 0), ("D.", "1", 0)],
+                abstract_num("0", level(0, "decimal", "%1.")),
+                num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+                num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride>')),
+            "level-1 then level-0 overrides": self.write_numbered(
+                "lvl1_first.docx", [("Sub.", "1", 1), ("Parent.", "1", 0)],
+                abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+                              '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>')),
+        }
+        out = self.root / "out"
+        env = {**os.environ, "PYTHONPATH": str(PROJECT / "src")}
+        for label, doc in docs.items():
+            with self.subTest(label):
+                subprocess.run(["soffice", f"-env:UserInstallation={(self.root / 'profile').as_uri()}", "--headless",
+                                "--convert-to", "docx", "--outdir", str(out), str(doc)],
+                               capture_output=True, timeout=180, check=True)
+                result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(doc), str(out / doc.name)],
+                                        capture_output=True, text=True, timeout=60, cwd=self.root, env=env)
+                self.assertIn("Prose: no changes", result.stdout, result.stderr)
+                self.assertNotIn("Lists:", result.stdout)
+
+    def test_list_changes_a_reader_sees_stay_stale(self) -> None:
+        def definitions(*, start: str = "1", bullet: tuple[str, str] = ("bullet", "•"), sub: str = "%1.%2.",
+                        paren: str = "%1.%2)") -> tuple[str, ...]:
+            return (abstract_num("0", level(0, "decimal", "%1.", start), level(1, "decimal", sub)),
+                    abstract_num("1", level(0, *bullet)),
+                    abstract_num("2", level(0, "decimal", "%1.")),
+                    num("1", "0"), num("2", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'),
+                    num("3", "1"), num("4", "2"),
+                    num("5", "0", f'<w:lvlOverride w:ilvl="1">{level(1, "decimal", paren)}</w:lvlOverride>'))
+
+        base = [("One.", "1", 0), ("Two.", "1", 0), ("Bullet.", "3", 0), ("Three.", "1", 0),
+                # A later w:num replaces level 1; the plain item after it shows the abstract level 1.
+                ("Paren.", "5", 1), ("After paren.", "1", 1)]
+
+        def moved(index: int, num_id: str | None = None, ilvl: int | None = None) -> list[tuple[str, str, int]]:
+            items = list(base)
+            text, old_num, old_level = items[index]
+            items[index] = (text, num_id or old_num, old_level if ilvl is None else ilvl)
+            return items
+
+        restarted = moved(3, "2")
+        # A w:num whose level-0 startOverride has not taken effect yet (first used at level 1)
+        # still restarts when used at level 0, whereas continuing num 1 does not.
+        deferred = [("One.", "1", 0), ("Two.", "1", 0), ("Three.", "1", 0), ("Four.", "1", 0),
+                    ("Sub.", "2", 1), ("Last.", "2", 0)]
+        continued = [*deferred[:-1], ("Last.", "1", 0)]
+        # Adding a level-1 startOverride when the list starts at level 1 consumes the restart on
+        # level 1 instead of level 0, changing the parent item from 1. to 2.
+        lvl1_first = [("Sub.", "1", 1), ("Parent.", "1", 0)]
+        lvl0_only = (abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                     num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'))
+        lvl0_and_1 = (abstract_num("0", level(0, "decimal", "%1."), level(1, "decimal", "%1.%2.")),
+                      num("1", "0", '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+                                    '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="1"/></w:lvlOverride>'))
+        cases = {
+            "restart numbering": (base, definitions(), restarted, definitions()),
+            "continue numbering": (restarted, definitions(), base, definitions()),
+            "deferred level-0 restart vs continue": (deferred, definitions(), continued, definitions()),
+            "level-1 override added before level-0": (lvl1_first, lvl0_only, lvl1_first, lvl0_and_1),
+            "start value": (base, definitions(), base, definitions(start="3")),
+            "bullet to number": (base, definitions(), base, definitions(bullet=("decimal", "%1."))),
+            "level text in a later w:num's override": (base, definitions(), base, definitions(paren="%1.%2]")),
+            "level text only the item after that w:num shows": (base, definitions(), base, definitions(sub="%1-%2")),
+            "another abstract numbering": (base, definitions(), moved(1, "4"), definitions()),
+            "another level": (base, definitions(), moved(1, ilvl=1), definitions()),
+        }
+        for label, (old_items, old_definitions, new_items, new_definitions) in cases.items():
+            with self.subTest(label):
+                old = self.write_numbered("old.docx", old_items, *old_definitions)
+                new = self.write_numbered("new.docx", new_items, *new_definitions)
+                self.assertNotEqual(self.list_signature(old), self.list_signature(new))
+                shutil.copyfile(old, self.root / "essay.docx")
+                self.cli("export", "essay.docx")
+                shutil.copyfile(new, self.root / "essay.docx")
+                self.cli("check", "essay.docx", code=1)
+                self.assertIn("Lists:", self.cli("review", old, new, code=1).stdout)
+
+    def test_w_nums_without_overrides_on_one_abstract_numbering_are_one_list(self) -> None:
+        definitions = (abstract_num("0", level(0, "decimal", "%1.")), num("1", "0"), num("2", "0"))
+        old = self.write_numbered("old.docx", [("One.", "1", 0), ("Two.", "1", 0), ("Three.", "1", 0)], *definitions)
+        new = self.write_numbered("new.docx", [("One.", "1", 0), ("Two.", "2", 0), ("Three.", "1", 0)], *definitions)
+        self.assertEqual(self.list_signature(new), self.list_signature(old))
+        self.assertEqual(json.loads(self.list_signature(new))["list_runs"],
+                         [{"list": 1, "part": "word/document.xml", "level": 0, "items": 3}])
+        result = self.cli("review", old, new)
+        self.assertIn("Prose: no changes", result.stdout)
+        self.assertNotIn("Lists:", result.stdout)
+
     def test_custom_formats_notes_cells_and_odd_values(self) -> None:
         def custom(pattern: str) -> str:
             return (
@@ -1544,6 +1708,76 @@ class CLITests(unittest.TestCase):
         result = self.cli("export", "essay.docx")
         self.assertIn("Unrendered package part: word/numbering.xml", result.stderr)
         self.assertIn(UNKNOWN_LIST_NOTE, result.stderr)
+
+    def unrendered_parts(self, extra: dict[str, str], relationships: str = "") -> list[str]:
+        """Export a one-paragraph document with ``extra`` parts; the parts it warns are unrendered."""
+        make_docx(self.root / "essay.docx", paragraph("Hello."), extra=extra, relationships=relationships)
+        self.cli("export", "essay.docx")
+        prose, meta = self.exported()
+        self.assertEqual(prose, b"Hello.\n")
+        prefix, suffix = "Unrendered package part: ", "; changes to its content are not compared."
+        warned = [wn for wn in json.loads(meta)["warnings"] if wn.startswith(prefix)]
+        for warning in warned:
+            self.assertTrue(warning.endswith(suffix), warning)
+        return sorted(wn.removeprefix(prefix).removesuffix(suffix) for wn in warned)
+
+    def test_package_parts_without_document_content_are_not_warned(self) -> None:
+        # Word writes these into nearly every document: Word 2010's copy of the styles, comment
+        # authors' identities, an empty bibliography store, and a glossary's support parts.
+        microsoft = "http://schemas.microsoft.com/office"
+        support = {name: f"<{name}/>" for name in ("settings", "webSettings", "fontTable", "styles", "stylesWithEffects")}
+        glossary_rels = "".join(rel(f"g{name}", name, f"{name}.xml") for name in support) + rel("gtheme", "theme", "theme/theme1.xml")
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        parts = {
+            "word/stylesWithEffects.xml": f'<w:styles xmlns:w="{W}"/>',
+            "word/people.xml": f'<w15:people xmlns:w15="{microsoft}/word/2012/wordml"/>',
+            "word/glossary/document.xml": f'<w:glossaryDocument xmlns:w="{W}"><w:docParts/></w:glossaryDocument>',
+            "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{glossary_rels}</Relationships>',
+            "word/glossary/theme/theme1.xml": "<theme/>",
+            **{f"word/glossary/{name}.xml": xml for name, xml in support.items()},
+            "customXml/item1.xml": ('<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography" '
+                                    'SelectedStyle="\\APASixthEditionOfficeOnline.xsl" StyleName="APA"/>'),
+            "customXml/itemProps1.xml": '<ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"/>',
+            "customXml/_rels/item1.xml.rels": props_rels,
+        }
+        related = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="stylesWithEffects.xml"/>'
+                   f'<Relationship Id="people" Type="{microsoft}/2011/relationships/people" Target="people.xml"/>'
+                   + rel("glossary", "glossaryDocument", "glossary/document.xml")
+                   + rel("custom", "customXml", "../customXml/item1.xml"))
+        # Found by relationship, and by part name where Word's usual relationships are missing.
+        for relationships in (related, ""):
+            with self.subTest(related=bool(relationships)):
+                self.assertEqual(self.unrendered_parts(parts, relationships), ["word/glossary/document.xml"])
+        # Parts found by relationship are quiet under any name; the glossary document still warns.
+        renamed = {"word/swe.xml": parts["word/stylesWithEffects.xml"], "word/glossary/document.xml": parts["word/glossary/document.xml"],
+                   "word/glossary/_rels/document.xml.rels": f'<Relationships xmlns="{PKG_R}">{rel("s", "styles", "glossaryStyles.xml")}</Relationships>',
+                   "word/glossary/glossaryStyles.xml": "<styles/>"}
+        relationships = (f'<Relationship Id="swe" Type="{microsoft}/2007/relationships/stylesWithEffects" Target="swe.xml"/>'
+                         + rel("glossary", "glossaryDocument", "glossary/document.xml"))
+        self.assertEqual(self.unrendered_parts(renamed, relationships), ["word/glossary/document.xml"])
+
+    def test_customxml_items_that_may_hold_content_still_warn(self) -> None:
+        bibliography = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+        props_rels = f'<Relationships xmlns="{PKG_R}">{rel("props", "customXmlProps", "itemProps1.xml")}</Relationships>'
+        source = "<b:Source><b:Tag>Ada43</b:Tag><b:SourceType>Book</b:SourceType><b:Title>Notes</b:Title></b:Source>"
+        items = {
+            "a filled bibliography": f'<b:Sources xmlns:b="{bibliography}">{source}</b:Sources>',
+            "another data store": '<p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties"/>',
+            "a Sources root in another namespace": '<b:Sources xmlns:b="urn:example:sources"/>',
+            "an unparseable store": f'<b:Sources xmlns:b="{bibliography}">',
+        }
+        for case, item in items.items():
+            with self.subTest(case=case):
+                extra = {"customXml/item1.xml": item, "customXml/_rels/item1.xml.rels": props_rels,
+                         "customXml/itemProps1.xml": "<ds:datastoreItem xmlns:ds='urn:example:ds'/>"}
+                self.assertEqual(self.unrendered_parts(extra), ["customXml/item1.xml", "customXml/itemProps1.xml"])
+        # An empty bibliography store's item properties are quiet only through its relationship.
+        unrelated = {"customXml/item1.xml": f'<b:Sources xmlns:b="{bibliography}"/>', "customXml/itemProps2.xml": "<props/>"}
+        self.assertEqual(self.unrendered_parts(unrelated), ["customXml/itemProps2.xml"])
+        # Other parts Word does not render keep warning.
+        kept = {"word/customizations.xml": "<customizations/>", "word/vbaProject.bin": "macros",
+                "word/activeX/activeX1.xml": "<ax/>", "word/ink/ink1.xml": "<ink/>", "word/media/image1.png": "png"}
+        self.assertEqual(self.unrendered_parts(kept), sorted(kept))
 
     def test_unresolvable_lists_are_unknown_with_a_warning(self) -> None:
         unknown = {"level": 0, "format": "unknown", "text": "", "start": 0}
@@ -1698,11 +1932,26 @@ class CLITests(unittest.TestCase):
             with self.subTest(xml=xml):
                 meta = self.export_form(f"<w:p>{xml}</w:p>")
                 self.assertEqual(meta["fields"][0]["form"]["checked"], checked)
-        self.assertEqual(meta["fields"][0]["form"]["name"], "")
+        self.assertNotIn("name", meta["fields"][0]["form"])
         # w:default is the state when w:checked is absent, so changing it is stale too.
         source = self.root / "essay.docx"
         make_docx(source, f"<w:p>{checkbox(None, '1')}</w:p>")
         self.cli("check", source, "--root", self.root, code=1)
+
+    def test_form_fields_renamed_as_libreoffice_names_them_keep_companions_fresh(self) -> None:
+        # LibreOffice names unnamed form fields and renames duplicates on save (#184).
+        def form(*names: str | None) -> str:
+            boxes = [checkbox(state, name=name) for state, name in zip(("0", "1", "1"), names[:3], strict=True)]
+            return "".join(f"<w:p>{box}</w:p>" for box in boxes) + (
+                f"<w:p>{dropdown('Yes', 'No', result='1', name=names[3])}</w:p>")
+
+        source = self.root / "essay.docx"
+        self.export_form(form(None, "Onay7", "Onay7", None))
+        before = self.exported()
+        make_docx(source, form("Bookmark", "Onay7", "Onay7 Copy 1", "Bookmark Copy 1"))
+        self.cli("check", source, "--root", self.root)
+        self.cli("export", source, "--root", self.root)
+        self.assertEqual(before, self.exported())
 
     def test_choosing_another_dropdown_entry_changes_prose_and_metadata(self) -> None:
         source = self.root / "essay.docx"
@@ -1813,8 +2062,8 @@ class CLITests(unittest.TestCase):
         meta = self.export_form(body, extra=extra, relationships=relationships)
         # Like every field, one inside a tracked deletion is not recorded; an insertion's is.
         self.assertEqual(meta["fields"], [
-            checkbox_entry(True, "InBox"), checkbox_entry(True, "Inserted"),
-            checkbox_entry(False, "InNote", "word/footnotes.xml"), checkbox_entry(True, "InHeader", "header"),
+            checkbox_entry(True), checkbox_entry(True),
+            checkbox_entry(False, "word/footnotes.xml"), checkbox_entry(True, "header"),
         ])
 
     def test_recorded_form_data_no_longer_warns_but_text_inputs_still_do(self) -> None:
@@ -3284,16 +3533,19 @@ class EquationTextTests(unittest.TestCase):
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
             # Re-pinned when pictures got prose lines (#132): only the figure's line moved, and
             # its placeholder warning left the metadata.
+            # Re-pinned when form field names were left out (#184): only the checkbox's form
+            # entry and the form field note moved.
             ".prose.md": "c1ee888fc144e8ac21aba837d28abf3155a6678239b383fbf117aed793e84599",
-            ".meta.json": "7d86b6b2744264288892c31bb60ebd24c3aadd957b748b2d2f193e922ef97c1f",
+            ".meta.json": "cda9e1136028595e64d19f8b2fdb8019676f5c4edd4dbf8a86b66a20bf4463bf",
         })
         # Without a w:sym, the companions are those Pilcrow wrote before #88.
         self.assertEqual(outputs(""), {
             # Re-pinned when single-line table rows became one line (#111); metadata did not move.
             # Re-pinned when numbered list items read "1." (#113): only the nested decimal item moved.
-            # Re-pinned when pictures got prose lines (#132), as above.
+            # Re-pinned when pictures got prose lines (#132), as above, and when form field
+            # names were left out (#184), as above.
             ".prose.md": "4209dba25e3d0fd7569be917fb3adf48ecf7256c7fa639a37edbdb6073cc62cc",
-            ".meta.json": "a3599dbe38c4967eccdcfeec50b1f2ef45824be4844732a79e09a0a80a31b655",
+            ".meta.json": "781479ae8c6145c83ddd167151bc2dfdd9717c89d674a3365834e6afc61044ff",
         })
 
 
@@ -3405,6 +3657,263 @@ class SymbolTextTests(unittest.TestCase):
         prose, meta = self.extract(body)
         self.assertEqual(prose, "Shown\n")
         self.assertNotIn(SYMBOL_NOTE, meta["warnings"])
+
+
+FONT_TABLE_REL = f'<Relationship Id="fonts" Type="{R}/fontTable" Target="fontTable.xml"/>'
+
+
+def font_table(*fonts: tuple[str, str | None]) -> str:
+    """A word/fontTable.xml listing each (name, w:charset value or None for no w:charset)."""
+    entries = "".join(f'<w:font w:name="{escape(name)}">'
+                      + ("" if charset is None else f'<w:charset w:val="{charset}"/>') + "</w:font>"
+                      for name, charset in fonts)
+    return f'<w:fonts xmlns:w="{W}">{entries}</w:fonts>'
+
+
+def spelled(text: str, font: str = "Times New Roman", *, lower: bool = False) -> str:
+    """``text`` written one w:sym per character, as text pasted from some legal databases arrives."""
+    return "".join(symbol(f"{ord(c):04x}" if lower else f"{ord(c):04X}", font) for c in text)
+
+
+class TextFontSymbolTests(unittest.TestCase):
+    """A w:sym in an ordinary text font reads as its character, and an empty w:pict as nothing (#180)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="pilcrow-textsym-")
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "essay.docx"
+
+    def extract(self, body: str, **options: Any) -> tuple[str, dict[str, Any]]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        result = extract(self.path)
+        return result.prose, result.metadata
+
+    def outputs(self, body: str, **options: Any) -> dict[str, bytes]:
+        from pilcrow.extract import extract
+
+        make_docx(self.path, body, **options)
+        return extract(self.path).outputs()
+
+    def assert_text_only(self, meta: dict[str, Any]) -> None:
+        self.assertNotIn("objects", meta)
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w], meta["warnings"])
+
+    def test_a_paragraph_spelled_in_symbols_reads_as_its_words(self) -> None:
+        words = "Bu taraıfın şartı geçerli. Next one."
+        mixed = (run("Kanun: ") + spelled(words[:12]) + spelled(words[12:], lower=True)
+                 + run(" ends here."))
+        prose, meta = self.extract(f"<w:p>{mixed}</w:p>")
+        self.assertEqual(prose, f"Kanun: {words.split('. ')[0]}.\nNext one. ends here.\n")
+        self.assert_text_only(meta)
+        # A symbol joins the w:t text next to it into one word.
+        prose, _ = self.extract(f"<w:p>{run('tara')}{spelled(chr(0x131))}{run('f')}</w:p>")
+        self.assertEqual(prose, "taraıf\n")
+
+    def test_the_same_paragraph_as_w_t_text_gives_the_same_companions(self) -> None:
+        text = "The tıme has come. Aşık  veysel’s line."
+        for lower in (False, True):
+            with self.subTest(lower=lower):
+                sym = self.outputs(f"<w:p>{spelled(text, lower=lower)}</w:p>"
+                                   f"<w:p>{run('Plain ')}{spelled('x')}</w:p>")
+                plain = self.outputs(f"<w:p>{''.join(run(c) for c in text)}</w:p>"
+                                     f"<w:p>{run('Plain ')}{run('x')}</w:p>")
+                self.assertEqual(sym, plain)
+
+    def test_the_font_table_decides_which_fonts_are_symbol_fonts(self) -> None:
+        cases = [
+            # (font, font table entries, mapped)
+            ("Times New Roman", None, True),
+            ("Calibri", None, True),
+            ("Wingdings", None, False),
+            ("wingdings 2", None, False),
+            ("Webdings", None, False),
+            ("Marlett", None, False),
+            ("MT Extra", None, False),
+            ("Zapf Dingbats", None, False),
+            ("ZapfDingbats", None, False),
+            ("Pi Font", [("Pi Font", "02")], False),
+            ("pi font", [("PI FONT", "02")], False),
+            ("Times New Roman", [("Times New Roman", "A2")], True),
+            ("Times New Roman", [("Times New Roman", "00")], True),
+            ("Times New Roman", [("Times New Roman", "02")], False),
+            ("Wingdings", [("Wingdings", "00")], True),
+            ("Wingdings", [("Wingdings", None)], False),
+            ("Custom", [("Custom", None)], True),
+            ("Custom", [("Other", "02")], True),
+            # The first entry of a name wins.
+            ("Twice", [("Twice", "02"), ("Twice", "A2")], False),
+        ]
+        for font, table, mapped in cases:
+            for related in (True, False):
+                with self.subTest(font=font, table=table, related=related):
+                    options: dict[str, Any] = {}
+                    if table is not None:
+                        options = {"extra": {"word/fontTable.xml": font_table(*table)},
+                                   "relationships": FONT_TABLE_REL if related else ""}
+                    prose, meta = self.extract(f"<w:p>{run('Mark ')}{symbol('0041', font)}</w:p>", **options)
+                    if mapped:
+                        self.assertEqual(prose, "Mark A\n")
+                        self.assert_text_only(meta)
+                    else:
+                        self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                        self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                        self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml",
+                                                            "font": font, "char": "0041"}])
+
+    def test_the_related_font_table_wins_over_the_part_name(self) -> None:
+        extra = {"word/fonts2.xml": font_table(("Pi Font", "02")),
+                 "word/fontTable.xml": font_table(("Pi Font", "00"))}
+        relationship = f'<Relationship Id="fonts" Type="{R}/fontTable" Target="fonts2.xml"/>'
+        prose, _ = self.extract(f"<w:p>{symbol('0041', 'Pi Font')}</w:p>", extra=extra, relationships=relationship)
+        self.assertEqual(prose, "[Unsupported sym]\n")
+        # An unreadable font table is no table: only the built-in list decides.
+        broken = {"word/fontTable.xml": "<w:fonts"}
+        prose, _ = self.extract(f"<w:p>{symbol('0041', 'Pi Font')}{symbol('0041', 'Wingdings')}</w:p>",
+                                extra=broken, relationships=FONT_TABLE_REL)
+        self.assertEqual(prose, "A[Unsupported sym]\n")
+
+    def test_symbol_wingdings_and_webdings_are_unchanged(self) -> None:
+        table = {"extra": {"word/fontTable.xml": font_table(("Symbol", "02"), ("Wingdings", "02"))},
+                 "relationships": FONT_TABLE_REL}
+        for options in ({}, table):
+            with self.subTest(options=bool(options)):
+                prose, meta = self.extract(f"<w:p>{symbol()}{symbol('0041')}{symbol('F0FC', 'Wingdings')}"
+                                           f"{symbol('F061', 'Webdings')}{symbol('0100')}</w:p>", **options)
+                self.assertEqual(prose, "αΑ[Unsupported sym][Unsupported sym][Unsupported sym]\n")
+                self.assertEqual(len(meta["objects"]), 5)
+                self.assertTrue({SYMBOL_NOTE, SYMBOL_WARNING} <= set(meta["warnings"]), meta["warnings"])
+
+    def test_codes_that_name_no_text_keep_the_placeholder(self) -> None:
+        for code in ("F000", "F0E0", "e000", "F8FF", "0009", "0000", "007F", "0085", "D800", "dfff",
+                     "", "XYZ", "00041", "0x41", " 0041"):
+            with self.subTest(code=code):
+                prose, meta = self.extract(f"<w:p>{run('Mark ')}{symbol(code, 'Times New Roman')}</w:p>")
+                self.assertEqual(prose, "Mark [Unsupported sym]\n")
+                self.assertIn(SYMBOL_WARNING, meta["warnings"])
+                self.assertEqual(meta["objects"], [{"kind": "symbol", "part": "word/document.xml",
+                                                    "font": "Times New Roman", "char": code.upper()}])
+        # Short and full-width codes name characters, as Word reads them.
+        prose, meta = self.extract(f"<w:p>{symbol('41', 'Arial')}{symbol('ff21', 'Arial')}{symbol('e9', 'Arial')}</w:p>")
+        self.assertEqual(prose, "AＡé\n")
+        self.assert_text_only(meta)
+
+    def test_tracked_changes_comments_notes_headers_and_text_boxes_read_the_text(self) -> None:
+        body = (f'<w:p>{run("Old ")}<w:ins w:id="1" w:author="Ada">{run("New ")}{spelled("word")}</w:ins>'
+                f'<w:del w:id="2" w:author="Ada"><w:r><w:delText>was </w:delText></w:r>{spelled("gone")}</w:del></w:p>'
+                f'<w:p>{start("3")}{run("Rate ")}{spelled("holds")}{end("3")}</w:p>'
+                + anchored("Box: ", modern_text_box(f"<w:p>{run('In ')}{spelled('box')}</w:p>"))
+                + '<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>'
+                + '<w:sectPr><w:headerReference w:type="default" r:id="headerRef"/></w:sectPr>')
+        extra = {
+            "word/comments.xml": (f'<w:comments xmlns:w="{W}"><w:comment w:id="3" w:author="Ada">'
+                                  f'<w:p>{run("Use ")}{spelled("this")}</w:p></w:comment></w:comments>'),
+            "word/header1.xml": f'<w:hdr xmlns:w="{W}"><w:p>{run("Header ")}{spelled("text")}</w:p></w:hdr>',
+            "word/footnotes.xml": (f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p>{run("Note ")}'
+                                   f'{spelled("text")}</w:p></w:footnote></w:footnotes>'),
+        }
+        relationships = (COMMENTS_REL + f'<Relationship Id="headerRef" Type="{R}/header" Target="header1.xml"/>'
+                         f'<Relationship Id="footnotes" Type="{R}/footnotes" Target="footnotes.xml"/>')
+        prose, meta = self.extract(body, extra=extra, relationships=relationships)
+        for line in ("Old New word", "Rate holds", "In box", "Note text", "Header text"):
+            self.assertIn(line, prose)
+        self.assertNotIn("Unsupported", prose)
+        self.assertNotIn("gone", prose)
+        self.assert_text_only(meta)
+        changes = [{key: entry[key] for key in ("kind", "text")} for entry in meta["review"] if entry["kind"] != "comment"]
+        self.assertEqual(changes, [{"kind": "ins", "text": "New word"}, {"kind": "del", "text": "was gone"}])
+        (comment,) = [entry for entry in meta["review"] if entry["kind"] == "comment"]
+        self.assertEqual((comment["text"], comment["anchor"]), ("Use this", "Rate holds"))
+
+    def test_equations_fields_hidden_text_and_formatting_treat_it_as_run_text(self) -> None:
+        prose, meta = self.extract(f"<w:p>{equation(math_run('a+') + spelled('b') + math_run('=1'))}</w:p>")
+        self.assertEqual(prose, "[Math: a+b=1]\n")
+        self.assertFalse([w for w in meta["warnings"] if "sym" in w], meta["warnings"])
+        # Inside a field nested in another field's code, it is hidden like a w:t.
+        nested = ('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> IF </w:instrText></w:r>'
+                  '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{spelled("7")}<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+                  f'<w:r><w:fldChar w:fldCharType="separate"/></w:r>{run("Shown")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>')
+        self.assertEqual(self.extract(nested)[0], "Shown\n")
+        # Hidden (w:vanish) text is included, as it is for w:t, with the same warning.
+        hidden = '<w:r><w:rPr><w:vanish/></w:rPr><w:sym w:font="Arial" w:char="0078"/></w:r>'
+        prose, meta = self.extract(f"<w:p>{run('Seen ')}{hidden}</w:p>")
+        plain_prose, plain_meta = self.extract(f"<w:p>{run('Seen ')}<w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r></w:p>")
+        self.assertEqual((prose, meta["warnings"]), (plain_prose, plain_meta["warnings"]))
+        # Struck and superscript symbols are formatting spans, like the same w:t text.
+        struck = '<w:r><w:rPr><w:strike/></w:rPr><w:sym w:font="Arial" w:char="0078"/></w:r>'
+        _, meta = self.extract(f"<w:p>{run('Value ')}{struck}</w:p>")
+        _, plain_meta = self.extract(f"<w:p>{run('Value ')}<w:r><w:rPr><w:strike/></w:rPr><w:t>x</w:t></w:r></w:p>")
+        self.assertEqual(meta["formatting"], plain_meta["formatting"])
+        self.assertTrue(meta["formatting"])
+
+    def test_a_deleted_table_row_of_spaces_is_not_visible_content(self) -> None:
+        def row(content: str) -> str:
+            return f'<w:tr><w:trPr><w:del w:id="9" w:author="Ada"/></w:trPr><w:tc><w:p>{content}</w:p></w:tc></w:tr>'
+
+        def table(content: str) -> str:
+            return f"<w:tbl><w:tr><w:tc>{paragraph('Kept.')}</w:tc></w:tr>{row(content)}</w:tbl>"
+
+        for sym, text in ((spelled(" "), " "), (spelled("x"), "x"), ("<w:r><w:pict/></w:r>", "")):
+            with self.subTest(sym=sym):
+                as_symbol = self.outputs(table(sym))
+                as_text = self.outputs(table(f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>' if text else ""))
+                self.assertEqual(as_symbol, as_text)
+
+    def test_an_empty_pict_shows_nothing(self) -> None:
+        for pict in ("<w:pict/>", "<w:pict>  \n </w:pict>", "<w:lastRenderedPageBreak/><w:pict/>",
+                     "<w:pict/><w:lastRenderedPageBreak/>"):
+            with self.subTest(pict=pict):
+                with_pict = self.outputs(f"<w:p>{run('Before ')}<w:r>{pict}</w:r>{run('after.')}</w:p>"
+                                         f"<w:p><w:r>{pict}</w:r></w:p>{paragraph('Next.')}")
+                without = self.outputs(f"<w:p>{run('Before ')}{run('after.')}</w:p><w:p/>{paragraph('Next.')}")
+                self.assertEqual(with_pict, without)
+        prose, meta = self.extract(f"<w:p>{run('Text ')}<w:r><w:pict/></w:r></w:p>")
+        self.assertEqual(prose, "Text\n")
+        self.assertFalse([w for w in meta["warnings"] if "pict" in w], meta["warnings"])
+        self.assertEqual(meta["images"], [])
+        self.assertNotIn("objects", meta)
+
+    def test_a_pict_with_content_reads_as_before(self) -> None:
+        contents = {
+            "rect": f'<v:rect xmlns:v="{V}" style="width:10pt;height:10pt"/>',
+            "shape": f'<v:shape xmlns:v="{V}" style="width:10pt;height:10pt"><v:fill/></v:shape>',
+            "group": f'<v:group xmlns:v="{V}"><v:rect style="width:10pt"/><v:oval style="width:10pt"/></v:group>',
+            "control": '<w:control r:id="missing" w:name="Box"/>',
+            "unknown": '<w:future/>',
+        }
+        for name, content in contents.items():
+            with self.subTest(name):
+                prose, meta = self.extract(f"<w:p>{run('Figure ')}<w:r><w:pict>{content}</w:pict></w:r></w:p>")
+                self.assertNotEqual(prose, "Figure\n")
+                self.assertIn("[", prose)
+
+    @unittest.skipIf(shutil.which("soffice") is None, "needs LibreOffice (soffice)")
+    def test_a_libreoffice_round_trip_reviews_clean(self) -> None:
+        root = Path(self.temp.name)
+        word = root / "word.docx"
+        body = (f"<w:p>{run('Madde: ')}{spelled('Bu tara')}{spelled(chr(0x131) + chr(0x15F) + chr(0x11F) + ' son.')}</w:p>"
+                f"<w:p>{run('Line ')}<w:r><w:pict/></w:r>{run('ends.')}</w:p>"
+                f"<w:p><w:r><w:lastRenderedPageBreak/><w:pict/></w:r>{run('Alone.')}</w:p>")
+        make_docx(word, body, extra={"word/fontTable.xml": font_table(("Times New Roman", "A2"))},
+                  relationships=FONT_TABLE_REL)
+        out = root / "out"
+        subprocess.run(["soffice", f"-env:UserInstallation={(root / 'profile').as_uri()}", "--headless",
+                        "--convert-to", "docx", "--outdir", str(out), str(word)],
+                       capture_output=True, timeout=180, check=True)
+        from pilcrow.extract import extract
+
+        original = extract(word)
+        self.assertEqual(original.prose, "Madde: Bu taraışğ son.\n\nLine ends.\n\nAlone.\n")
+        self.assertEqual(extract(out / "word.docx").prose, original.prose)
+        env = {**os.environ, "PYTHONPATH": str(PROJECT / "src")}
+        result = subprocess.run([sys.executable, "-m", "pilcrow", "review", str(word), str(out / "word.docx")],
+                                capture_output=True, text=True, timeout=60, cwd=root, env=env)
+        self.assertIn("Prose: no changes", result.stdout, result.stderr)
+        self.assertNotIn("Unsupported", result.stdout)
+        self.assertNotIn("Warnings", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class FormFieldTextTests(unittest.TestCase):
@@ -4178,8 +4687,9 @@ class RecognisedConstructTests(unittest.TestCase):
         group = (f'<wpg:wgp xmlns:wpg="{WPG}"><wpg:cNvGrpSpPr/><wpg:grpSpPr/><pic:pic xmlns:pic="{PIC}"><pic:blipFill>'
                  '<a:blip r:embed="img"/></pic:blipFill></pic:pic></wpg:wgp>')
         chartex = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+        # A drawing holding only a shape without a text box is a [Shape] line since #176
+        # (test_images.ShapeLineTests); next to a chart it still warns.
         others = {
-            "a shape without a text box": (WPS, shape, "wsp"),
             "a grouped picture": (WPG, group, "wgp"),
             "a chartex chart": (chartex, f'<cx:chart xmlns:cx="{chartex}" r:id="chart"/>', "chart"),
             "a chart next to a shape": (C, f'<c:chart xmlns:c="{C}" r:id="chart"/>{shape}', "wsp"),
@@ -4566,9 +5076,10 @@ class NestedFieldTests(unittest.TestCase):
 
     def test_documents_without_nested_code_fields_keep_their_companions(self) -> None:
         # Pins the companions, from before nested code fields were hidden (re-pinned when the
-        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96), of fields that are not
-        # nested in a code: a PAGE field, a TOC with a PAGEREF in its result, stray code text, a
-        # simple field, a form checkbox, and an unclosed field, in the body and a footer.
+        # PAGE, PAGEREF, DATE and NUMPAGES results became tokens, #96, and when form field names
+        # were left out, #184), of fields that are not nested in a code: a PAGE field, a TOC with
+        # a PAGEREF in its result, stray code text, a simple field, a form checkbox, and an
+        # unclosed field, in the body and a footer.
         footer = f'<w:ftr xmlns:w="{W}"><w:p>{run("Page ")}{complex_field(code(" PAGE "), run("2"))}</w:p></w:ftr>'
         toc = complex_field(code(r' TOC \o "1-3" '),
                             run("Introduction ") + complex_field(code(r" PAGEREF _Toc1 \h "), run("3")))
@@ -4585,7 +5096,7 @@ class NestedFieldTests(unittest.TestCase):
         outputs = extract(self.path).outputs()
         self.assertEqual({name: hashlib.sha256(data).hexdigest() for name, data in outputs.items()}, {
             ".prose.md": "9913bd52dfa03b24e47d7288d54dd91d29c1b763a915d72931c73855de733adc",
-            ".meta.json": "b9104e8177a4c20de2d929a74007c3c05fe7ef1daa2a4f3394c33406a7002e4f",
+            ".meta.json": "983d0ce779134f15bc2b18003baff520749940d9e235d727a667b401c766ec2d",
         })
 
 
@@ -5069,6 +5580,34 @@ class VolatileFieldTests(unittest.TestCase):
         self.assertEqual(prose, "A [PAGE]\n\nB [PAGE]\n\nC [DATE]\n")
         # Metadata keeps the command as written.
         self.assertEqual([field["command"] for field in meta["fields"]], ["page", "Page", "date"])
+
+    def test_mergeformat_does_not_change_a_fields_fingerprint(self) -> None:
+        # #172: LibreOffice drops Word's default \* MERGEFORMAT switch, which only keeps the
+        # result's manual formatting on update; the fingerprint ignores it, nothing else does.
+        def fields(*instructions: str) -> list[dict[str, Any]]:
+            body = "".join("<w:p>" + complex_field(code(f" {instruction} "), run("1")) + "</w:p>"
+                           for instruction in instructions)
+            return self.extract(body)[1]["fields"]
+
+        same = ("PAGE", r"PAGE \* MERGEFORMAT", r"PAGE \*MERGEFORMAT", r"PAGE \* mergeformat",
+                r"PAGE \* MERGEFORMATINET", r"PAGE  \*   MERGEFORMAT  ", r"\* MERGEFORMAT PAGE")
+        recorded = fields(*same)
+        self.assertEqual({entry["sha256"] for entry in recorded}, {field_entry("PAGE")["sha256"]})
+        # The recorded command is still the instruction's first word.
+        self.assertEqual([entry["command"] for entry in recorded], ["PAGE"] * 6 + ["\\*"])
+        # Other format switches can change the shown result, so they still count.
+        for instruction in (r"PAGE \* roman", r"PAGE \* CHARFORMAT", r"PAGE \* Upper", r"PAGE \# 0"):
+            with self.subTest(instruction=instruction):
+                self.assertEqual(fields(instruction), [field_entry(instruction)])
+        # Only the switch goes: a later switch keeps its place, and a quoted argument holding
+        # the switch's text keeps it.
+        self.assertEqual(fields(r'DATE \* MERGEFORMAT \@ "d MMMM"')[0]["sha256"],
+                         field_entry(r'DATE \@ "d MMMM"')["sha256"])
+        quoted = r'HYPERLINK "https://example.invalid/a\* MERGEFORMAT"'
+        self.assertEqual(fields(quoted), [field_entry(quoted)])
+        self.assertNotEqual(field_entry(quoted)["sha256"], field_entry('HYPERLINK "https://example.invalid/a"')["sha256"])
+        # A \* switch whose argument is something else is not the MERGEFORMAT switch.
+        self.assertEqual(fields(r"PAGE \* MERGEFORMATX"), [field_entry(r"PAGE \* MERGEFORMATX")])
 
     def test_non_volatile_results_still_render(self) -> None:
         body = ("<w:p>" + run("See ") + complex_field(code(r" REF _Ref1 \h "), run("section 2")) + "</w:p>"
@@ -6476,6 +7015,104 @@ class HeaderFooterTests(unittest.TestCase):
         self.assertEqual(prose, "Section one.\n\n[Footer]\n\nFoot one\n\n[/Footer]\n\n"
                                 "[Header]\n\nHead two\n\n[/Header]\n\nSection two.\n")
         self.assertIn(TRACKED_FORMATTING, meta["warnings"])
+
+    def page_field(self, instruction: str) -> str:
+        """A footer-style paragraph: "Page " and a complex PAGE field with ``instruction``."""
+        return f'<w:p>{run("Page ")}{complex_field(code(instruction), run("1"))}</w:p>'
+
+    def test_a_libreoffice_empty_first_page_header_and_dropped_mergeformat_change_nothing(self) -> None:
+        # The #172 reproduction. Word: Different First Page with no first-page reference, so the
+        # first page shows no header, and a default header holding PAGE \* MERGEFORMAT.
+        # LibreOffice: an explicit empty first-page header part, and the field without the switch.
+        from pilcrow.review import review
+
+        body = paragraph("Body text.")
+        word = self.extraction(
+            body + sect_pr(("header", "default", "header1"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(r" PAGE   \* MERGEFORMAT "))}, name="word.docx")
+        libreoffice = self.extraction(
+            body + sect_pr(("header", "default", "header1"), ("header", "first", "header2"), title=True),
+            {"word/header1.xml": hf_part("hdr", self.page_field(" PAGE ")),
+             "word/header2.xml": hf_part("hdr", '<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr></w:p>')},
+            name="lo.docx")
+        self.assertEqual(word.prose, "[Header]\n\nPage [PAGE]\n\n[/Header]\n\nBody text.\n")
+        self.assertEqual(libreoffice.outputs(), word.outputs())
+        report, changed = review(word, libreoffice)
+        self.assertFalse(changed, report)
+        self.assertTrue(report.startswith("Prose: no changes\n"), report)
+
+    def test_an_empty_part_shows_no_block_where_no_reference_would_show_nothing(self) -> None:
+        # #172: an empty header or footer part (no prose, nothing recorded) in the first section,
+        # where a missing reference would also show nothing, reads like that missing reference.
+        empty = {"word/header9.xml": hf_part("hdr", "<w:p/>", paragraph(" ")),
+                 "word/footer9.xml": hf_part("ftr", "<w:p><w:r><w:tab/></w:r></w:p>")}
+        settings_part = {"word/settings.xml": settings("")}
+        for kind, ref_type, rid in (("header", "default", "header9"), ("footer", "default", "footer9"),
+                                    ("header", "first", "header9"), ("footer", "first", "footer9"),
+                                    ("header", "even", "header9"), ("footer", "even", "footer9")):
+            with self.subTest(kind=kind, ref_type=ref_type):
+                part = f"word/{rid}.xml"
+                with_part = self.extraction(paragraph("Body.") + sect_pr((kind, ref_type, rid), title=True),
+                                            {part: empty[part]}, extra=settings_part, relationships=SETTINGS_REL,
+                                            name="with.docx")
+                without = self.extraction(paragraph("Body.") + sect_pr(title=True), {},
+                                          extra=settings_part, relationships=SETTINGS_REL, name="without.docx")
+                self.assertEqual(with_part.prose, "Body.\n")
+                self.assertNotIn(HEADER_FOOTER_NOTE, with_part.metadata["warnings"])
+                self.assertEqual(with_part.outputs(), without.outputs())
+        # In a later section too, when the part it replaces is missing or itself empty: section 2's
+        # empty header replaces none, section 3's replaces section 2's empty one.
+        parts = {**empty, "word/header8.xml": hf_part("hdr", "<w:p/>"),
+                 "word/footer1.xml": hf_part("ftr", paragraph("Foot"))}
+        body = (section_end("One.", ("footer", "default", "footer1")) + section_end("Two.", ("header", "default", "header9"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header8")))
+        prose, _ = self.extract(body, parts)
+        self.assertEqual(prose, "One.\n\n[Footer]\n\nFoot\n\n[/Footer]\n\nTwo.\n\nThree.\n")
+        # Section breaks whose blocks are all left out leave no gap, at the start or in the middle.
+        body = (section_end("One.", ("header", "default", "header9")) + section_end("", ("header", "default", "header8"))
+                + paragraph("Three.") + sect_pr())
+        self.assertEqual(self.extract(body, parts)[0], "One.\n\nThree.\n")
+        body = "<w:p><w:pPr>" + sect_pr(("header", "default", "header9")) + "</w:pPr></w:p>" + paragraph("Two.") + sect_pr()
+        self.assertEqual(self.extract(body, parts)[0], "Two.\n")
+
+    def test_an_empty_part_that_blanks_out_an_inherited_header_keeps_its_block(self) -> None:
+        # #172: the header text on those pages changes, so prose still shows it.
+        parts = {"word/header1.xml": hf_part("hdr", paragraph("Running head")),
+                 "word/header2.xml": hf_part("hdr", "<w:p/>"),
+                 "word/header3.xml": hf_part("hdr", "<w:p/>")}
+        body = (section_end("One.", ("header", "default", "header1")) + section_end("Two.", ("header", "default", "header2"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header3")))
+        prose, _ = self.extract(body, parts)
+        # Section 3's empty header replaces section 2's empty one, so it shows no block.
+        self.assertEqual(prose, "[Header]\n\nRunning head\n\n[/Header]\n\nOne.\n\n"
+                                "[Header]\n\n(empty)\n\n[/Header]\n\nTwo.\n\nThree.\n")
+        # An inherited first-page header Word never showed before (no Different First Page in
+        # section 1) is not read, so an empty part replacing it keeps its block.
+        body = (section_end("One.", ("header", "first", "header1")) + paragraph("Two.")
+                + sect_pr(("header", "first", "header2"), title=True))
+        self.assertEqual(self.extract(body, parts)[0],
+                         "One.\n\n[First-page header]\n\n(empty)\n\n[/First-page header]\n\nTwo.\n")
+        # Reusing section 1's suppressed empty part in section 3 to clear section 2's running head
+        # still shows the clearing (empty) block in section 3.
+        body = (section_end("One.", ("header", "default", "header2")) + section_end("Two.", ("header", "default", "header1"))
+                + paragraph("Three.") + sect_pr(("header", "default", "header2")))
+        self.assertEqual(self.extract(body, parts)[0],
+                         "One.\n\n[Header]\n\nRunning head\n\n[/Header]\n\nTwo.\n\n[Header]\n\n(empty)\n\n[/Header]\n\nThree.\n")
+
+    def test_a_part_with_only_an_image_a_field_or_a_text_box_is_not_empty(self) -> None:
+        image_rels = {"word/media/logo.png": "logo", "word/_rels/header1.xml.rels":
+                      f'<Relationships xmlns="{PKG_R}">{image_rel("logo", "media/logo.png")}</Relationships>'}
+        for name, content, extra, shown in (
+                ("image", f"<w:p><w:r>{picture('logo')}</w:r></w:p>", image_rels, "[Image"),
+                ("field", f'<w:p>{complex_field(code(" PAGE "), run("1"))}</w:p>', {}, "[PAGE]"),
+                # A field with no saved result still records its fingerprint, so its block stays.
+                ("empty field", f'<w:p>{complex_field(code(" REF _Ref1 "), "")}</w:p>', {}, "(empty)"),
+                ("text box", f"<w:p><w:r>{vml_text_box(paragraph('Boxed.'))}</w:r></w:p>", {}, "[Text box]")):
+            with self.subTest(name=name):
+                prose, _ = self.extract(paragraph("Body.") + sect_pr(("header", "default", "header1")),
+                                        {"word/header1.xml": hf_part("hdr", content)}, extra=extra)
+                self.assertTrue(prose.startswith("[Header]\n\n"), prose)
+                self.assertIn(shown, prose)
 
     def test_documents_without_headers_or_footers_keep_their_companions(self) -> None:
         # The NoteTests pin's document without its header, with section breaks: unchanged by #98.

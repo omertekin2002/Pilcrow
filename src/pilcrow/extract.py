@@ -12,6 +12,7 @@ import json
 import posixpath
 import re
 import struct
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -21,7 +22,17 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from defusedxml import ElementTree as ET
 
-from .prose import normalize, sentences
+from .prose import (
+    CITE_END,
+    CITE_START,
+    ORDINAL_STOP,
+    TURKISH_STOP,
+    normalize,
+    ordinal_language,
+    plain_text,
+    sentences,
+    turkish_language,
+)
 
 if TYPE_CHECKING:
     # Only the node type; all parsing goes through defusedxml.
@@ -36,6 +47,18 @@ M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
 W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
 NS = {"w": W}
+# Word's bibliography store, a customXml item Word writes into every document; empty unless the
+# document cites sources (b:Source entries).
+BIBLIOGRAPHY = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+# Package parts that hold no document content, so they are neither rendered nor warned about:
+# settings, fonts and themes, Word 2010's compatibility copy of the styles, and the co-authoring
+# identities of comment authors (whose names each comment already records).
+QUIET_PARTS = frozenset({"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml",
+                         "word/stylesWithEffects.xml", "word/people.xml"})
+QUIET_RELATIONSHIPS = frozenset({"stylesWithEffects", "people"})
+# A glossary (building blocks) document's own support parts; the glossary document itself holds
+# content and still warns.
+GLOSSARY_SUPPORT = frozenset({"settings", "webSettings", "fontTable", "styles", "stylesWithEffects", "theme"})
 # Image references: DrawingML blips (r:embed internal, r:link external), the SVG copy
 # Word stores in a blip's extension list, and legacy VML image data.
 BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
@@ -74,8 +97,40 @@ CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 CHART = f"{{{CHART_NS}}}chart"
 DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds"
 OLE_OBJECT = "{urn:schemas-microsoft-com:office:office}OLEObject"
+# An ActiveX form control, as Word writes each field of a web form pasted into a document: a
+# w:object (or w:pict) holding the control's VML preview (v:shapetype, a v:shape whose
+# v:imagedata is a WMF picture of it) and a w:control whose r:id points at its activeX part
+# (an ax:ocx with its class ID, persistence and properties, and an r:id to its state's binary
+# part). It shows in prose as a [Form control] line; its state is fingerprinted in objects.
+CONTROL = f"{{{W}}}control"
+CONTROL_LINE = "[Form control]"
+CONTROL_NOTE = ("Form controls (ActiveX) are shown as [Form control] lines; their state is fingerprinted, "
+                "not shown, so a changed value makes check stale.")
+ACTIVEX = "http://schemas.microsoft.com/office/2006/activeX"
+CONTROL_WRAPPERS = frozenset({f"{{{W}}}object", f"{{{W}}}pict"})
 # Shape content that a rendered text box still leaves out of the prose.
 UNRENDERED_SHAPE_PARTS = frozenset({"pic", "chart", "relIds", "imagedata"})
+# A shape that holds no text: a DrawingML shape (wps:wsp, connectors included) with no text box,
+# picture fill or ink, or a legacy VML shape holding only presentation markup (VML_SHAPE_PARTS),
+# with no text box, picture, image fill or WordArt. It shows in prose as a [Shape: <alt text>] line.
+WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+WPS_SHAPE = f"{{{WPS}}}wsp"
+# What makes a DrawingML shape more than a textless shape: a text box (or a linked box's
+# continuation) and a picture fill.
+WPS_CONTENT = frozenset({f"{{{WPS}}}txbx", f"{{{WPS}}}linkedTxbx", f"{{{W}}}txbxContent", BLIP, SVG_BLIP})
+VML_SHAPES = frozenset(f"{{{VML}}}{name}" for name in
+                       ("rect", "roundrect", "oval", "line", "polyline", "arc", "curve", "shape"))
+OFFICE = "urn:schemas-microsoft-com:office:office"
+VML_SHAPE_PARTS = (frozenset(f"{{{VML}}}{name}" for name in ("fill", "stroke", "shadow", "path", "formulas", "f",
+                                                              "handles", "h"))
+                   | frozenset(f"{{{OFFICE}}}{name}" for name in ("lock", "extrusion", "callout", "skew", "complex", "fill",
+                                                               "left", "top", "right", "bottom", "column"))
+                   | frozenset(f"{{{W10}}}{name}" for name in ("wrap", "anchorlock", "bordertop", "borderleft",
+                                                                "borderright", "borderbottom")))
+# A VML element attribute that points at an image part or file.
+VML_REFERENCES = frozenset({f"{{{R}}}id", O_RELID, "src"})
+SHAPE_NOTE = ("Shapes without text are shown as [Shape] lines with their alt text; "
+              "their kind, size, position and formatting are not compared.")
 TEXT_BOX_NOTE = ("Text box text is shown in [Text box] blocks after its anchoring paragraph; "
                  "position, anchoring, wrapping and shape formatting are not compared.")
 # A SmartArt diagram's data model (the r:dm part): its points, and the parOf connections
@@ -100,6 +155,15 @@ CHART_NOTE = ("Chart titles, axis titles, series names and text categories are s
 CHART_AXES = frozenset(f"{{{CHART_NS}}}{name}" for name in ("catAx", "valAx", "dateAx", "serAx"))
 # Category lines shown per chart; the rest are counted in one "(N more)" line.
 MAX_CHART_CATEGORIES = 200
+# A table row that starts or ends part-way across the table (w:gridBefore, w:gridAfter in its
+# w:trPr) shows an (empty) cell per skipped grid column, as a LibreOffice save writes one. Each
+# count is capped at the table's w:tblGrid column count, or at Word's 63-column limit without a
+# grid, and a document shows at most MAX_SKIPPED_GRID_CELLS such cells, so hostile values cannot
+# blow up prose.
+MAX_SKIPPED_GRID_COLUMNS = 63
+MAX_SKIPPED_GRID_CELLS = 100_000
+SKIPPED_GRID_WARNING = ("Some table rows skip more grid columns (w:gridBefore, w:gridAfter) than prose shows "
+                        "as (empty) cells; inspect the DOCX.")
 LIST_NOTE = ("List boundaries and indentation are retained; bullet and number formats are recorded in "
              "metadata, but counter values and bullet glyphs are not reconstructed.")
 UNKNOWN_LIST_NOTE = ("Some list numbering formats could not be resolved (no numbering part, an unknown "
@@ -125,7 +189,7 @@ HEADER_FOOTER_NOTE = ("Headers and footers are shown in [Header] and [Footer] bl
                       "does not show (no Different First Page or Different Odd & Even Pages) and unreferenced "
                       "ones are left out and not compared.")
 FORM_FIELD_NOTE = ("Legacy form field checkbox and dropdown state is shown in prose and recorded in field "
-                   "metadata; text form field settings are not compared.")
+                   "metadata; form field names and text form field settings are not compared.")
 # Fields whose saved result Word and LibreOffice recompute without an edit (dates and times on
 # open, print or save; page numbers and counts whenever pagination moves). Prose shows a
 # [COMMAND] token in place of their result, so a save without edits changes nothing.
@@ -159,6 +223,9 @@ FIELD_TOKEN_NOTES = {"[SEQ]": SEQ_FIELD_NOTE, "[STYLEREF]": STYLEREF_FIELD_NOTE,
                      **{f"[{command}]": LISTNUM_FIELD_NOTE for command in AUTONUM_FIELDS}}
 # A field instruction's words: a quoted argument (with \" and \\ escapes) or a run of non-spaces.
 FIELD_WORD = re.compile(r'"(?:[^"\\]|\\.)*"?|[^\s"]+')
+# The general format switches that only keep a field result's manual formatting when Word
+# updates it, never changing its text: left out of field fingerprints.
+MERGEFORMAT_SWITCHES = frozenset({"mergeformat", "mergeformatinet"})
 # HYPERLINK field switches that take an argument: \l anchor, \o tooltip, \t target frame, and
 # the general \* format switch (with \@ and \# for completeness).
 HYPERLINK_ARGUMENT_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*", "\\@", "\\#"})
@@ -216,6 +283,8 @@ NOTE_SEPARATORS = frozenset({"separator", "continuationSeparator", "continuation
 NOTE_PLACEHOLDER = re.compile("\x00([0-9]+)\x00")
 # Stands in for the header and footer blocks at a section boundary until they are read.
 SECTION_PLACEHOLDER = re.compile("\x00s([0-9]+)\x00")
+# A placeholder with the block separator before it, if any.
+SECTION_BOUNDARY = re.compile("(\n\n)?\x00s([0-9]+)\x00")
 # Header and footer reference types in the order a section's blocks show them.
 HEADER_FOOTER_TYPES = ("default", "first", "even")
 # Body-level containers whose paragraphs are still body paragraphs, so their section breaks count.
@@ -233,7 +302,7 @@ UNFORMATTED = ""
 # Visible text before a formatted span that its entry keeps as context, in characters.
 FORMATTING_CONTEXT = 30
 # Legacy form field data (w:ffData) by element: the children whose meaning is recorded, or that
-# only set behaviour (macros, help text, enabled state). Anything else, such as w:textInput and
+# only set behaviour (the field's name, macros, help text, enabled state). Anything else, such as w:textInput and
 # its children, keeps the unsupported construct warning.
 FORM_DATA = {
     w("ffData"): frozenset(map(w, ("name", "enabled", "calcOnExit", "entryMacro", "exitMacro", "helpText",
@@ -275,6 +344,13 @@ SYMBOL_FONT: dict[int, str] = {
     0xF1: "⟩", 0xF2: "∫", 0xF3: "⌠", 0xF5: "⌡",
 }
 SYMBOL_CODE = re.compile("[0-9A-Fa-f]{1,4}")
+# Fonts whose characters are glyphs, not the letters their codes name, when the document's font
+# table does not say (w:charset 02, the symbol character set, says so). A w:sym in any other
+# font is text pasted one character at a time, read as that character (see Reader.font_text).
+SYMBOL_FONTS = frozenset(name.casefold() for name in (
+    "Symbol", "Wingdings", "Wingdings 2", "Wingdings 3", "Webdings", "Marlett", "MT Extra",
+    "ZapfDingbats", "Zapf Dingbats"))
+SYMBOL_CHARSET = "02"
 # An equation's text, or a picture line, is held between these marks inside a paragraph until its
 # sentences are split, so neither is ever broken across lines.
 # XML 1.0 text cannot contain either character, so document text never holds them.
@@ -323,6 +399,33 @@ def volatile_token(instruction: str, locked: bool = False) -> str | None:
     return f"[{command}]" if command in VOLATILE_FIELDS else None
 
 
+def field_fingerprint(instruction: str) -> str:
+    """A normalized field instruction as its fingerprint counts it: without any unquoted
+    \\* MERGEFORMAT or \\* MERGEFORMATINET switch (any case, with or without a space after
+    \\*), which never changes the result's text. Other instructions are returned unchanged."""
+    words = list(FIELD_WORD.finditer(instruction))
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(words):
+        word = words[index][0]
+        if word.startswith("\\*") and word[2:].casefold() in MERGEFORMAT_SWITCHES:
+            spans.append((words[index].start(), words[index].end()))
+        elif (word == "\\*" and index + 1 < len(words)
+              and words[index + 1][0].casefold() in MERGEFORMAT_SWITCHES):
+            index += 1
+            spans.append((words[index - 1].start(), words[index].end()))
+        index += 1
+    if not spans:
+        return instruction
+    kept: list[str] = []
+    start = 0
+    for begin, end in spans:
+        kept.append(instruction[start:begin])
+        start = end
+    kept.append(instruction[start:])
+    return normalize(" ".join(kept))
+
+
 def field_argument(word: str) -> str:
     """A field instruction word as an argument: a quoted one without its quotes, with \\" and
     \\\\ unescaped; an unquoted one as written."""
@@ -365,12 +468,12 @@ def ruby_parts(node: Element) -> tuple[list[Element], list[Element]]:
 def with_guide(base: str, guide: str) -> str:
     """Ruby text as read: the base, then its guide in parentheses; a guide with no visible text
     (empty, or only spaces or breaks) shows nothing."""
-    return f"{base}({guide})" if guide.strip() else base
+    return f"{base}({guide})" if plain_text(guide).strip() else base
 
 
 def plain(text: str) -> str:
-    """``text`` without the marks around equation text and picture lines."""
-    return text.replace(MATH_START, "").replace(MATH_END, "")
+    """``text`` without the marks around equation text, picture lines and superscript text."""
+    return plain_text(text.replace(MATH_START, "").replace(MATH_END, ""))
 
 
 def math_sentences(text: str) -> list[str]:
@@ -603,6 +706,21 @@ def symbol_text(node: Element) -> str | None:
     return SYMBOL_FONT.get(value - 0xF000 if 0xF020 <= value <= 0xF0FF else value)
 
 
+def text_code(code: str) -> str | None:
+    """The character a w:sym code names as text: a Unicode scalar value (one to four hex digits,
+    any letter case) that is not a control character, a surrogate or in the Private Use Area,
+    where symbol fonts put their glyphs. None otherwise."""
+    if not SYMBOL_CODE.fullmatch(code):
+        return None
+    char = chr(int(code, 16))
+    return None if unicodedata.category(char) in {"Cc", "Cs", "Co"} else char
+
+
+def empty_pict(node: Element) -> bool:
+    """Whether ``node`` is a w:pict with no child elements, which Word shows as nothing."""
+    return node.tag == w("pict") and not len(node)
+
+
 def decimal(value: str) -> int | None:
     """Read an ST_DecimalNumber (xsd:integer): a sign and leading zeroes are valid.
 
@@ -658,6 +776,21 @@ def number_id(value: str) -> str:
     """One spelling per numbering ID, so "1", "+1" and "01" name the same definition."""
     number = decimal(value)
     return value if number is None else str(number)
+
+
+def override_levels(num: Element) -> set[int]:
+    """The levels whose first w:lvlOverride on ``num`` (the one that applies) holds a
+    startOverride or a replacement w:lvl, so using ``num`` at that level restarts its count."""
+    overridden: set[int] = set()
+    restarting: set[int] = set()
+    for override in num.findall("w:lvlOverride", NS):
+        number = decimal(attr(override, "ilvl"))
+        if number is None or number < 0 or number in overridden:
+            continue
+        overridden.add(number)
+        if override.find("w:startOverride", NS) is not None or override.find("w:lvl", NS) is not None:
+            restarting.add(number)
+    return restarting
 
 
 def note_key(reference: Element) -> tuple[str, str]:
@@ -733,6 +866,20 @@ def row_line(cells: list[tuple[str | None, str | None, str]]) -> str:
         prefix += "" if merge is None else f"{MERGE_PREFIXES[1]}{merge_value(merge)}] "
         shown.append(prefix + cell_text(text))
     return "| " + " | ".join(shown) + " |"
+
+
+def skipped_columns(props: Element | None, name: str, cap: int) -> int:
+    """A row's own w:gridBefore or w:gridAfter count (``name``) from its w:trPr, at most ``cap``.
+
+    Only a direct child counts, never the old value inside a w:trPrChange, and only a positive
+    integer value: a missing, zero, negative or non-integer one counts as 0."""
+    node = None if props is None else props.find(f"w:{name}", NS)
+    value = "" if node is None else attr(node, "val")
+    if not (value.isascii() and value.isdigit()):
+        return 0
+    digits = value.lstrip("0")
+    # More than nine digits is over any cap; int() of a very long string is slow or refused.
+    return cap if len(digits) > 9 else min(cap, int(digits or "0"))
 
 
 def row_marks(row: Element) -> list[Element]:
@@ -829,6 +976,90 @@ def picture_shapes(node: Element) -> list[Element]:
     return list(node.iter(PICTURE)) if node.tag == w("drawing") else [child for child in node if child.tag == VML_SHAPE]
 
 
+def textless_drawing(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing whose every graphic holds only DrawingML shapes (wps:wsp,
+    connectors included) with no text box, linked text box, picture fill or ink."""
+    if node.tag != w("drawing"):
+        return False
+    frames = list(node.iter(GRAPHIC_DATA))
+    return (bool(frames) and all(len(frame) and all(item.tag == WPS_SHAPE for item in frame) for frame in frames)
+            and not any(item.tag in WPS_CONTENT or item.tag.endswith("}contentPart") for item in node.iter()))
+
+
+def vml_textless(node: Element) -> bool:
+    """Whether every element below ``node`` is VML presentation markup (VML_SHAPE_PARTS) that points
+    at no image, and no v:fill below it is an image fill."""
+    for part in node.iter():
+        if part is node:
+            continue
+        if part.tag not in VML_SHAPE_PARTS or any(key in part.attrib for key in VML_REFERENCES):
+            return False
+        if part.tag == VML_FILL and part.get("type") in {"frame", "tile", "pattern"}:
+            return False
+    return True
+
+
+def textless_pict(node: Element) -> bool:
+    """Whether ``node`` is a w:pict holding only shape types and at least one VML shape (v:rect,
+    v:line, v:shape, …, a horizontal line included) with no text box, picture, image fill or
+    WordArt: nothing below them but presentation markup (see vml_textless)."""
+    if node.tag != w("pict"):
+        return False
+    shapes = [child for child in node if child.tag != VML_SHAPETYPE]
+    return (bool(shapes) and all(shape.tag in VML_SHAPES and not any(key in shape.attrib for key in VML_REFERENCES)
+                                 for shape in shapes)
+            and all(vml_textless(child) for child in node))
+
+
+def textless_shape(node: Element) -> bool:
+    """Whether ``node`` is a w:drawing or w:pict holding only shapes without text."""
+    return textless_drawing(node) or textless_pict(node)
+
+
+def shape_alts(node: Element, alt: AltText = ("", "")) -> Iterator[AltText]:
+    """The alt text of each shape in a textless_shape element, in document order: a drawing's
+    wp:docPr, a VML shape's alt."""
+    alt = alt_text(node, alt)
+    if node.tag == WPS_SHAPE or node.tag in VML_SHAPES:
+        yield alt
+        return
+    for child in node:
+        yield from shape_alts(child, alt)
+
+
+def bracket_label(description: str, title: str) -> str:
+    """An alt text label for a [Kind: label] line: the description, else the title, with ``\\``
+    and ``]`` escaped."""
+    return (description or title).replace("\\", "\\\\").replace("]", "\\]")
+
+
+def shape_line(alt: AltText) -> str:
+    """A shape's prose: ``[Shape: <label>]`` from its alt text (see bracket_label), or ``[Shape]``."""
+    label = bracket_label(*alt)
+    return f"[Shape: {label}]" if label else "[Shape]"
+
+
+def form_controls(node: Element) -> list[Element]:
+    """The w:control elements of a w:object or w:pict that holds ActiveX form controls and, beside
+    them, only VML markup (their previews: v:shapetype, a v:shape with v:imagedata) with no text
+    box or OLE object; [] for anything else."""
+    if node.tag not in CONTROL_WRAPPERS:
+        return []
+    controls = [child for child in node if child.tag == CONTROL]
+    if not controls or any(child.tag != CONTROL and not child.tag.startswith(f"{{{VML}}}") for child in node):
+        return []
+    if any(item.tag in {w("txbxContent"), OLE_OBJECT} for item in node.iter()):
+        return []
+    return controls
+
+
+def relationship_ids(node: Element) -> Iterator[str]:
+    """The relationship IDs ``node``'s own attributes refer to (r:id, r:embed, o:relid, …)."""
+    for key, value in node.attrib.items():
+        if key.startswith(f"{{{R}}}") or key == O_RELID:
+            yield value
+
+
 def branch_drawings(branch: Element) -> list[Element] | None:
     """The drawings of an mc:AlternateContent copy holding only w:drawing and w:pict elements
     (directly or in w:r runs with no other content than w:rPr), else None."""
@@ -853,12 +1084,14 @@ def picture_line(entry: dict[str, Any]) -> str:
     text, else its alt title, with ``\\`` and ``]`` escaped, and left out when it has neither."""
     sha = entry.get("sha256")
     kind = sha[:8] if sha else "linked" if "target" in entry else "missing"
-    label = (entry.get("alt") or entry.get("alt_title") or "").replace("\\", "\\\\").replace("]", "\\]")
+    label = bracket_label(entry.get("alt") or "", entry.get("alt_title") or "")
     return f"[Image {kind}: {label}]" if label else f"[Image {kind}]"
 
 
 def run_properties(properties: Element | None) -> dict[str, Any]:
-    """The strike and double strike (bool) and w:vertAlign value (str) a w:rPr sets directly."""
+    """The strike and double strike (bool), w:vertAlign value (str) and w:lang/@w:val (str,
+    "lang") a w:rPr sets directly. A w:lang without w:val (only w:eastAsia or w:bidi) sets no
+    language."""
     found: dict[str, Any] = {}
     if properties is None:
         return found
@@ -869,6 +1102,9 @@ def run_properties(properties: Element | None) -> dict[str, Any]:
     vertical = properties.find("w:vertAlign", NS)
     if vertical is not None:
         found["vertAlign"] = attr(vertical, "val").strip()
+    language = properties.find("w:lang", NS)
+    if language is not None and (value := attr(language, "val").strip()):
+        found["lang"] = value
     return found
 
 
@@ -940,19 +1176,42 @@ class Reader:
         # w:num by numId and w:abstractNum by abstractNumId; the first definition wins.
         self.nums: dict[str, Element] = {}
         self.abstract_nums: dict[str, Element] = {}
-        # Raw numId -> list entry; insertion order is first use, so ordinals ignore raw IDs.
+        # Numbering instance -> list entry; insertion order is first use, so ordinals ignore raw IDs.
         self.lists: dict[str, dict[str, Any]] = {}
+        # Word counts list items per numbering instance, not per numId (see list_instance): each
+        # used numId's abstractNumId (None when unresolvable), its unfired overriding levels, the
+        # instance each abstractNumId currently counts in, and each used numId's recorded format
+        # per level.
+        self.num_abstracts: dict[str, str | None] = {}
+        self.num_overrides: dict[str, set[int]] = {}
+        self.abstract_instances: dict[str, str] = {}
+        self.level_formats: dict[tuple[str | None, int], dict[str, Any]] = {}
         # Which list each list item belongs to, run-length encoded in traversal order.
         self.list_runs: list[dict[str, Any]] = []
         # List items and explicit line breaks rendered so far, so a table cell holding one keeps
         # its row in block form even if normalization drops the break.
         self.block_items = 0
+        # (empty) cells shown so far for skipped grid columns, bounded by MAX_SKIPPED_GRID_CELLS.
+        self.skipped_grid_cells = 0
         # Image references in traversal order, and hashed part (media, or the part a chart,
         # diagram, embedded object or imported chunk points to) -> (sha256, size).
         self.images: list[dict[str, Any]] = []
         self.media: dict[str, tuple[str, int]] = {}
         # Equation, symbol and object part fingerprints in traversal order.
         self.objects: list[dict[str, str | None]] = []
+        # Form controls: activeX part -> (class ID, fingerprint), the activeX parts and the
+        # binary parts they point to (fingerprinted, so they do not warn), the w:object or w:pict
+        # of each control shown, the parts their previews point to, and each story part holding
+        # one -> its whole tree, where other references to those previews are looked for.
+        self.control_hashes: dict[str, tuple[str | None, str | None]] = {}
+        self.control_parts: set[str] = set()
+        self.control_wrappers: set[Element] = set()
+        self.control_previews: set[str] = set()
+        self.control_roots: dict[str, Element] = {}
+        # The story part being read and its whole tree (a notes part, not one note).
+        self.source = "word/document.xml"
+        self.root: Element | None = None
+        self.part_roots: dict[str, Element] = {}
         # Inside an unselected mc:AlternateContent copy whose prose is still read.
         self.unselected = 0
         # Open complex fields, innermost last.
@@ -1016,6 +1275,9 @@ class Reader:
         # The kinds of the run being read, and the paragraph style its paragraph applies.
         self.run_kinds: tuple[str | None, str | None] = (None, None)
         self.paragraph_style = ""
+        # The mark put before each full stop of the run being read: ORDINAL_STOP in an ordinal-dot
+        # language (prose.ORDINAL_LANGUAGES), TURKISH_STOP in Turkish, and "" in any other.
+        self.run_stop_mark = ""
         # Inside text whose run formatting is not recorded: note references and equations.
         self.unformatted = 0
         # Inside a w:fldSimple, whose result, like a complex field's, is not recorded either.
@@ -1023,8 +1285,12 @@ class Reader:
         # Run properties from styles.xml: w:docDefaults, the default paragraph and character
         # styles, and each style's resolved strike, double strike and w:vertAlign, by style ID.
         self.run_defaults: Element | None = None
+        self.default_run_properties: dict[str, Any] | None = None
         self.default_styles: dict[str, str] = {}
         self.style_runs: dict[str, dict[str, Any]] = {}
+        # Font name (casefolded) -> its w:charset value in the font table, or None when the table
+        # gives none; the first entry of a name wins. Read when the first w:sym needs it.
+        self.font_charsets: dict[str, str | None] | None = None
 
     def xml(self, name: str) -> Element:
         # Reading at most the declared size bounds memory, so check that size first. Reading
@@ -1089,6 +1355,44 @@ class Reader:
     def warn(self, message: str) -> None:
         self.warnings.add(message)
 
+    def font_table(self) -> dict[str, str | None]:
+        """The font table's character set by font name (casefolded), from the part
+        ``word/document.xml`` relates to as its font table, or ``word/fontTable.xml``.
+
+        A missing or unreadable table is an empty one, so fonts fall back to SYMBOL_FONTS.
+        """
+        if self.font_charsets is None:
+            self.font_charsets = {}
+            targets = [target for kind, target, external in self.relationships("word/document.xml").values()
+                       if kind == "fontTable" and not external]
+            name = next((target for target in sorted(targets) if target in self.names), "word/fontTable.xml")
+            if name in self.names:
+                try:
+                    table = self.xml(name)
+                except DocumentError:
+                    table = None
+                for font in [] if table is None else table.findall("w:font", NS):
+                    charset = font.find("w:charset", NS)
+                    self.font_charsets.setdefault(attr(font, "name").casefold(),
+                                                  None if charset is None else attr(charset, "val"))
+        return self.font_charsets
+
+    def symbol_font(self, font: str) -> bool:
+        """Whether ``font`` draws glyphs rather than the letters its codes name: the font table
+        gives it the symbol character set, or gives no character set and it is in SYMBOL_FONTS."""
+        charset = self.font_table().get(font.casefold())
+        return charset.upper() == SYMBOL_CHARSET if charset is not None else font.casefold() in SYMBOL_FONTS
+
+    def font_text(self, node: Element) -> str | None:
+        """A w:sym's character when it is text written one character at a time: its font is not
+        a symbol font and its code names a character (text_code). None otherwise; the Symbol
+        font's characters are symbol_text's."""
+        font = attr(node, "font")
+        if font.casefold() == "symbol":
+            return None
+        char = text_code(attr(node, "char"))
+        return None if char is None or self.symbol_font(font) else char
+
     def raw_text(self, node: Element) -> str:
         # Start from a local copy of this story's open fields (after a sentinel for any enclosing
         # w:fldSimple), so tracked changes spanning a field's separate or end update volatile and
@@ -1135,7 +1439,7 @@ class Reader:
         if node.tag in SPACES:
             return " "
         if node.tag == w("sym"):
-            return symbol_text(node) or ""
+            return self.font_text(node) or symbol_text(node) or ""
         if node.tag == w("ruby"):
             base, guide = ruby_parts(node)
             return with_guide("".join(self.raw_pieces(child, fields) for child in base),
@@ -1256,16 +1560,31 @@ class Reader:
                 self.warn(IMAGE_NOTE)
         return found
 
-    def picture_drawings(self, node: Element) -> list[Element] | None:
-        """The drawings of a w:drawing that holds only pictures or a w:pict that holds only VML
-        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings (directly
-        or in picture-only runs); None for anything else."""
+    def drawings_of(self, node: Element, kind: Callable[[Element], bool]) -> list[Element] | None:
+        """The drawings of a w:drawing or w:pict that ``kind`` accepts, or of an mc:AlternateContent
+        whose chosen copy holds only such drawings (directly or in runs with nothing else but
+        w:rPr); None for anything else."""
         if node.tag in {w("drawing"), w("pict")}:
             drawings: list[Element] | None = [node]
         else:
             copy = self.image_branch(node) if node.tag == f"{{{MC}}}AlternateContent" else None
             drawings = None if copy is None else branch_drawings(copy)
-        return drawings if drawings and all(picture_only(drawing) for drawing in drawings) else None
+        return drawings if drawings and all(kind(drawing) for drawing in drawings) else None
+
+    def picture_drawings(self, node: Element) -> list[Element] | None:
+        """The drawings of a w:drawing that holds only pictures or a w:pict that holds only VML
+        pictures, or of an mc:AlternateContent whose chosen copy holds only such drawings (directly
+        or in picture-only runs); None for anything else."""
+        return self.drawings_of(node, picture_only)
+
+    def shape_prose(self, node: Element) -> str | None:
+        """The shape lines of a w:drawing or w:pict holding only shapes without text, or of an
+        mc:AlternateContent whose chosen copy holds only such drawings, joined by a space in
+        document order; None for anything else, which keeps its placeholder."""
+        drawings = self.drawings_of(node, textless_shape)
+        if drawings is None:
+            return None
+        return " ".join(shape_line(alt) for drawing in drawings for alt in shape_alts(drawing)) or None
 
     def picture_prose(self, node: Element, images: list[tuple[Element | None, dict[str, Any]]]) -> str | None:
         """The picture lines of a w:drawing that holds only pictures or a w:pict that holds only VML
@@ -1288,12 +1607,14 @@ class Reader:
         return " ".join(picture_line(first[picture]) for picture in pictures)
 
     def object_nodes(self, node: Element) -> Iterator[Element]:
-        """Outermost equations, w:sym, charts, diagrams, OLE objects, alt chunks and VML WordArt in ``node``, in document order.
+        """Outermost equations, w:sym, charts, diagrams, OLE objects, form controls, alt chunks and VML WordArt in ``node``, in document order.
 
         Like ``image_refs``: text box content is read when the box renders, only one
         copy of an mc:AlternateContent is read, and tracked deletions are skipped.
         """
-        if node.tag in EQUATIONS or node.tag in {w("sym"), w("altChunk"), CHART, DIAGRAM, OLE_OBJECT}:
+        if node.tag == w("sym") and self.font_text(node) is not None:
+            return  # text, like a w:t
+        if node.tag in EQUATIONS or node.tag in {w("sym"), w("altChunk"), CHART, DIAGRAM, OLE_OBJECT, CONTROL}:
             yield node
             return
         if node.tag == TEXTPATH and normalize(node.get("string", "")):
@@ -1311,8 +1632,8 @@ class Reader:
 
     def record_objects(self, node: Element) -> None:
         """Fingerprint each object in ``node``: an equation by its accepted-view hash, a symbol by
-        font and character, a chart, diagram, embedded object or imported chunk by its part, and
-        VML WordArt by its text."""
+        font and character, a chart, diagram, embedded object or imported chunk by its part, a
+        form control by its activeX part (see control_fingerprint), and VML WordArt by its text."""
         if self.unselected:
             return
         for found in self.object_nodes(node):
@@ -1327,6 +1648,8 @@ class Reader:
                 entry = self.object_part("embedded object", found.get(f"{{{R}}}id"))
                 entry["prog_id"] = found.get("ProgID", "")
                 self.objects.append(entry)
+            elif found.tag == CONTROL:
+                self.objects.append(self.form_control(found.get(f"{{{R}}}id")))
             elif found.tag == w("altChunk"):
                 self.objects.append(self.object_part("imported chunk", found.get(f"{{{R}}}id")))
             elif found.tag == TEXTPATH:
@@ -1353,6 +1676,113 @@ class Reader:
             self.warn(MISSING_OBJECT_NOTE)
             entry["sha256"] = None
         return entry
+
+    def form_control(self, rid: str | None) -> dict[str, str | None]:
+        """A form control's object entry: its class ID as written and the fingerprint of the
+        activeX part ``rid`` points to (see control_fingerprint), or its target if external.
+
+        Part names are not recorded, so renumbering the activeX parts with the same content is no change.
+        """
+        self.warn(CONTROL_NOTE)
+        entry: dict[str, str | None] = {"kind": "form control", "part": self.part, "class": None}
+        rel = self.rels.get(rid) if rid else None
+        if rel is not None and rel[2]:
+            entry["target"] = rel[1]  # never fetched, like linked images
+            return entry
+        if rel is not None and rel[1] in self.names:
+            self.control_parts.add(rel[1])
+            entry["class"], entry["sha256"] = self.control_fingerprint(rel[1])
+        else:
+            entry["sha256"] = None
+        if entry["sha256"] is None:
+            self.warn(MISSING_OBJECT_NOTE)
+        return entry
+
+    def control_fingerprint(self, name: str) -> tuple[str | None, str | None]:
+        """An activeX part's class ID (``ax:classid`` as written) and fingerprint.
+
+        The fingerprint hashes the part's canonical form (tag, sorted attributes, stripped text and
+        children, as JSON), with each relationship ID replaced by the SHA-256 of the part it points
+        to (an external target by its target): so it covers the class ID, persistence and
+        ``ax:ocxPr`` properties, and the bytes of the binary part that holds the control's state,
+        but not part names. A part that cannot be parsed within the XML caps is hashed from its raw
+        bytes. None when a relationship the part uses is missing or points to a missing part.
+        """
+        if name in self.control_hashes:
+            return self.control_hashes[name]
+        try:
+            root = self.xml(name)
+        except DocumentError:
+            self.control_hashes[name] = None, self.hash_part(name)[0]
+            return self.control_hashes[name]
+        try:
+            rels = self.relationships(name)
+        except DocumentError:  # a relationship escaping the package: as if it were missing
+            self.part_rels.pop(name, None)
+            rels = {}
+        missing = False
+
+        def target(rid: str) -> str:
+            nonlocal missing
+            rel = rels.get(rid)
+            if rel is not None and rel[2]:
+                return "external:" + rel[1]
+            if rel is None or rel[1] not in self.names:
+                missing = True
+                return ""
+            self.control_parts.add(rel[1])
+            if rel[1] not in self.media:
+                self.media[rel[1]] = self.hash_part(rel[1])
+            return self.media[rel[1]][0]
+
+        def form(node: Element) -> list[Any]:
+            attributes = sorted([key, target(value) if key.startswith(f"{{{R}}}") else value]
+                                for key, value in node.attrib.items())
+            return [node.tag, attributes, (node.text or "").strip(), [form(child) for child in node]]
+        data = json.dumps(form(root), ensure_ascii=False, separators=(",", ":"))
+        class_id = root.get(f"{{{ACTIVEX}}}classid")
+        self.control_hashes[name] = class_id, None if missing else hashlib.sha256(data.encode("utf-8")).hexdigest()
+        return self.control_hashes[name]
+
+    def control_prose(self, node: Element, controls: list[Element]) -> str:
+        """The [Form control] lines of a form_controls element, one per control, joined by a space;
+        its VML is the controls' preview, so the parts that preview points to need not warn
+        unless something else refers to them (see unclaimed_previews)."""
+        if not self.unselected:
+            self.control_wrappers.add(node)
+            if self.root is not None:
+                self.control_roots.setdefault(self.source, self.root)
+            for item in node.iter():
+                if item.tag == CONTROL:
+                    continue
+                for rid in relationship_ids(item):
+                    rel = self.rels.get(rid)
+                    if rel is not None and not rel[2]:
+                        self.control_previews.add(rel[1])
+        return " ".join([CONTROL_LINE] * len(controls))
+
+    def unclaimed_previews(self) -> set[str]:
+        """The parts form control previews point to that nothing else refers to: no other element
+        of a story part holding a shown control, and no other part's relationships."""
+        if not self.control_previews:
+            return set()
+        claimed: set[str] = set()
+        for part, root in self.control_roots.items():
+            rels = self.part_rels.get(part, {})
+            stack = [root]
+            while stack:
+                node = stack.pop()
+                if node in self.control_wrappers:
+                    continue
+                for rid in relationship_ids(node):
+                    rel = rels.get(rid)
+                    if rel is not None and not rel[2]:
+                        claimed.add(rel[1])
+                stack.extend(node)
+        for name in self.names:
+            if name not in self.control_roots and not name.endswith(".rels") and not name.endswith("/"):
+                claimed.update(self.linked_parts(name))
+        return self.control_previews - claimed
 
     def chart_tree(self, name: str) -> Element:
         """A chart part, parsed once within the XML caps for both its fingerprint and its [Chart] block."""
@@ -1394,6 +1824,8 @@ class Reader:
             return re.sub(r"\s", " ", node.text or "")
         if tag in SPACES:
             return " "
+        if tag == w("sym") and (char := self.font_text(node)) is not None:
+            return re.sub(r"\s", " ", char)
         if tag == w("sym"):
             text = symbol_text(node)
             self.warn(SYMBOL_WARNING if text is None else SYMBOL_NOTE)
@@ -1465,7 +1897,11 @@ class Reader:
     def emit(self, text: str, anchored: str | None = None) -> str:
         """Return prose ``text`` and add it (or ``anchored``) to the story text comment ranges cover.
 
-        Text inside a field nested in another field's code gives neither.
+        Text inside a field nested in another field's code gives neither. Superscript text
+        comes back between CITE_START and CITE_END, so a superscript citation after a full stop
+        can end its sentence (prose.hold_citations), and each full stop in a run of an
+        ordinal-dot language comes after ORDINAL_STOP (prose.ordinal_continues), or after
+        TURKISH_STOP in Turkish (prose.turkish_continues); the story never gets the marks.
         """
         if self.hiding():
             return ""
@@ -1477,6 +1913,16 @@ class Reader:
                 # placeholders record no formatting, and do not split a span around them.
                 plain_text = self.unformatted or self.simple_fields or self.open_field() is not None
                 self.fragments[-1].append((shown, *((UNFORMATTED, UNFORMATTED) if plain_text else self.run_kinds)))
+        if self.run_stop_mark and not self.unformatted and "." in text:
+            # A full stop in an ordinal-dot language may follow an ordinal ("am 3. Oktober"),
+            # and in Turkish an abbreviation ("Kısıklı Cad. No: 12"), which does not end its
+            # sentence (prose.ordinal_continues, prose.turkish_continues).
+            text = text.replace(".", self.run_stop_mark + ".")
+        if self.run_kinds[1] == "superscript" and not self.unformatted and text and "\n" not in text:
+            # A field's result counts, as do tabs, symbols and whitespace, so a citation Word
+            # splits into runs ("1,", " ", "2") is still one span; note references, equations,
+            # pictures and line breaks do not.
+            return CITE_START + text + CITE_END
         return text
 
     def unformatted_emit(self, text: str, anchored: str | None = None) -> str:
@@ -1720,11 +2166,12 @@ class Reader:
             self.comment_marker(node)
             return ""
         if tag == w("r"):
-            outer_kinds, self.run_kinds = self.run_kinds, self.run_formatting(node)
+            outer_kinds, outer_mark = self.run_kinds, self.run_stop_mark
+            self.run_kinds, self.run_stop_mark = self.run_formatting(node)
             try:
                 return "".join(self.inline(child) for child in node)
             finally:
-                self.run_kinds = outer_kinds
+                self.run_kinds, self.run_stop_mark = outer_kinds, outer_mark
         if tag == w("p"):
             outer_style, self.paragraph_style = self.paragraph_style, self.paragraph_style_id(node)
             try:
@@ -1810,14 +2257,26 @@ class Reader:
             return value
         if tag == f"{{{MC}}}AlternateContent" and (branch := self.branch(node)) is not None:
             return "".join(self.inline(child) for child in branch)
+        if tag == w("sym") and (char := self.font_text(node)) is not None:
+            # Text written one character at a time in an ordinary font reads as its w:t would.
+            return self.emit(re.sub(r"\s", " ", char))
+        if empty_pict(node):
+            return ""  # Word shows nothing for it
         if tag in EQUATIONS:
             self.record_objects(node)
             # Marked, so sentence splitting never breaks inside it; comment anchors get it unmarked.
             text = self.equation_text(node)
             return self.unformatted_emit(MATH_START + text + MATH_END, text)
-        images = self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"} else []
+        controls = form_controls(node) if tag in CONTROL_WRAPPERS else []
+        # A form control's preview picture is part of the control, not an image of its own.
+        images = (self.record_images(node) if tag in {w("drawing"), w("pict"), f"{{{MC}}}AlternateContent"}
+                  and not controls else [])
         if tag in {w("drawing"), w("pict"), w("object"), w("altChunk"), f"{{{MC}}}AlternateContent", w("sym")}:
             self.record_objects(node)
+        if controls:
+            # Marked like a picture line; its markup is not audited (see audit), so the note covers it.
+            text = self.control_prose(node, controls)
+            return self.unformatted_emit(MATH_START + text + MATH_END, text)
         if tag == w("sym") and (char := symbol_text(node)) is not None:
             if not self.hiding():
                 self.warn(SYMBOL_NOTE)
@@ -1839,6 +2298,11 @@ class Reader:
         if local in {"drawing", "pict", "AlternateContent"} and (pictures := self.picture_prose(node, images)) is not None:
             # Marked, like an equation, so sentence splitting never breaks a picture line.
             return self.unformatted_emit(MATH_START + pictures + MATH_END, pictures)
+        if local in {"drawing", "pict", "AlternateContent"} and (shapes := self.shape_prose(node)) is not None:
+            # Marked like a picture line; its markup is not audited (see audit), so the note covers it.
+            if not self.hiding():
+                self.warn(SHAPE_NOTE)
+            return self.unformatted_emit(MATH_START + shapes + MATH_END, shapes)
         if local in {"drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk", "sym"}:
             self.warn(f"Unsupported {local}: content is not rendered in prose; inspect the DOCX in Word.")
             self.features[local] += 1
@@ -1893,13 +2357,14 @@ class Reader:
             base = "".join(self.inline(child) for child in base_children)
         finally:
             closes, self.ruby_closes = self.ruby_closes, outer
+        shown = bool(plain_text(guide).strip())
         if not self.unselected:
             guide_story, base_story = self.story[start:middle], self.story[middle:]
-            self.story[start:] = base_story + (["(", *guide_story, ")"] if guide.strip() else [])
+            self.story[start:] = base_story + (["(", *guide_story, ")"] if shown else [])
             # The paragraph's fragments, in the same reading order.
             guide_parts, base_parts = fragments[fragment_start:fragment_middle], fragments[fragment_middle:]
             fragments[fragment_start:] = base_parts + ([("(", None, None), *guide_parts, (")", None, None)]
-                                                       if guide.strip() else [])
+                                                       if shown else [])
         for comment, at in self.open_ranges.items():
             if at > start:  # opened inside the ruby
                 self.open_ranges[comment] = start
@@ -1939,7 +2404,8 @@ class Reader:
     def record_field(self, instruction: str, form: dict[str, Any] | None = None) -> None:
         value = normalize(instruction)
         entry: dict[str, Any] = {"command": field_command(value),
-                                 "sha256": hashlib.sha256(value.encode()).hexdigest(), "part": self.part}
+                                 "sha256": hashlib.sha256(field_fingerprint(value).encode()).hexdigest(),
+                                 "part": self.part}
         if form is not None:
             # Only for checkbox and dropdown form fields, so other fields keep their metadata.
             entry["form"] = form
@@ -1963,18 +2429,17 @@ class Reader:
     def form_field(self, data: Element) -> dict[str, Any] | None:
         """The state of a legacy checkbox or dropdown form field from its w:ffData, else None.
 
-        A text input's visible value is already prose, so it records nothing here.
+        A text input's visible value is already prose, so it records nothing here. The field's
+        name (w:name) is left out: it is invisible, Word generates it, and LibreOffice renames
+        unnamed and duplicate fields ("Bookmark", "Check1 Copy 1") on every save.
         """
-        name = data.find("w:name", NS)
-        label = attr(name, "val") if name is not None else ""
         box = data.find("w:checkBox", NS)
         if box is not None:
             # The current state, else the default state; an absent w:val is on, as for any ST_OnOff.
             state = box.find("w:checked", NS)
             if state is None:
                 state = box.find("w:default", NS)
-            return {"type": "checkbox", "name": label,
-                    "checked": state is not None and on_off(attr(state, "val", "1"))}
+            return {"type": "checkbox", "checked": state is not None and on_off(attr(state, "val", "1"))}
         dropdown = data.find("w:ddList", NS)
         if dropdown is None:
             return None
@@ -1986,7 +2451,7 @@ class Reader:
         index = 0 if chosen is None else decimal(attr(chosen, "val"))
         # An index that names no entry is recorded as null, never guessed.
         selected = entries[index] if index is not None and 0 <= index < len(entries) else None
-        return {"type": "dropdown", "name": label, "entries": entries, "selected": selected}
+        return {"type": "dropdown", "entries": entries, "selected": selected}
 
     def paragraph_style_id(self, paragraph: Element) -> str:
         """The paragraph style a w:p applies: its w:pStyle, else (or when no such style exists,
@@ -1998,8 +2463,8 @@ class Reader:
     def style_run(self, style_id: str) -> dict[str, Any]:
         """A style's run properties through its w:basedOn chain: "strike" is whether the styles
         in the chain that turn strike on toggle it on (an odd number of them), as for any toggle
-        property; double strike (bool) and w:vertAlign (str) come from the nearest style that
-        sets them, and are absent when none does."""
+        property; double strike (bool), w:vertAlign (str) and the language ("lang", str) come
+        from the nearest style that sets them, and are absent when none does."""
         if style_id in self.style_runs:
             return self.style_runs[style_id]
         found: dict[str, Any] = {}
@@ -2018,8 +2483,17 @@ class Reader:
         self.style_runs[style_id] = found
         return found
 
-    def run_formatting(self, run: Element) -> tuple[str | None, str | None]:
-        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"].
+    def default_run(self) -> dict[str, Any]:
+        """The run properties w:docDefaults sets (run_properties), read once."""
+        if self.default_run_properties is None:
+            self.default_run_properties = run_properties(self.run_defaults)
+        return self.default_run_properties
+
+    def run_formatting(self, run: Element) -> tuple[tuple[str | None, str | None], str]:
+        """A run's effective (strike kind, vertical kind), as recorded in metadata["formatting"],
+        and the mark its full stops get from its language (w:lang/@w:val): ORDINAL_STOP for an
+        ordinal-dot language (prose.ORDINAL_LANGUAGES), TURKISH_STOP for Turkish, which is one, and
+        "" for any other.
 
         Direct formatting (w:rPr) wins, then the character style chain, the paragraph style chain
         and w:docDefaults. Strike is a toggle property (ECMA-376 17.7.3): direct formatting sets
@@ -2027,7 +2501,7 @@ class Reader:
         paragraph and character style chains) toggles the state, so a strike in both the
         paragraph and the character style, or in a style and the style it is based on, cancels
         out. Double strike is not a toggle property, so the nearest setting wins, as for
-        w:vertAlign. Table styles are not read.
+        w:vertAlign and the language ("x-none" names none). Table styles are not read.
         """
         direct = run.find("w:rPr", NS)
         own = run_properties(direct)
@@ -2036,14 +2510,16 @@ class Reader:
         character = self.style_run(style_id if style_id and style_id in self.styles
                                    else self.default_styles.get("character", ""))
         paragraph = self.style_run(self.paragraph_style)
-        defaults = run_properties(self.run_defaults)
+        defaults = self.default_run()
         layers = (own, character, paragraph, defaults)
         double = next((layer["dstrike"] for layer in layers if "dstrike" in layer), False)
         single = own["strike"] if "strike" in own else (
             bool(defaults.get("strike")) ^ paragraph["strike"] ^ character["strike"])
         strike = "double strikethrough" if double else "strikethrough" if single else None
         vertical = next((layer["vertAlign"] for layer in layers if "vertAlign" in layer), "")
-        return strike, VERTICAL.get(vertical)
+        language = next((layer["lang"] for layer in layers if "lang" in layer), "")
+        mark = "" if not ordinal_language(language) else TURKISH_STOP if turkish_language(language) else ORDINAL_STOP
+        return (strike, VERTICAL.get(vertical)), mark
 
     def properties(self, paragraph: Element) -> tuple[list[Element], str]:
         direct = paragraph.find("w:pPr", NS)
@@ -2074,8 +2550,8 @@ class Reader:
         """
         texts: list[str] = []
         boxes: list[Element | str] = []
-        outer = self.run_kinds, self.paragraph_style
-        self.run_kinds = (None, None)
+        outer = self.run_kinds, self.run_stop_mark, self.paragraph_style
+        self.run_kinds, self.run_stop_mark = (None, None), ""
         self.fragments.append([])
         try:
             for node in nodes:
@@ -2087,7 +2563,7 @@ class Reader:
                     self.comment_marker(node)
         finally:
             fragments = self.fragments.pop()
-            self.run_kinds, self.paragraph_style = outer
+            self.run_kinds, self.run_stop_mark, self.paragraph_style = outer
         self.record_formatting(fragments)
         self.emit("", " ")  # a paragraph boundary is a space in comment anchors; a joined one is nothing
         # Render the paragraph before its boxes so list first use follows prose order.
@@ -2211,10 +2687,13 @@ class Reader:
         num_id = self.list_id(props, num)
         if num_id == "0":
             return None  # numbering switched off by a style; nothing to fingerprint
-        key = num_id if num_id is not None else ""
+        found = self.level_formats.get((num_id, level))
+        if found is None:
+            found = self.level_formats[(num_id, level)] = self.list_level(num_id, level)
+        key = self.list_instance(num_id, level, found)
         entry = self.lists.setdefault(key, {"list": len(self.lists) + 1, "part": self.part, "levels": {}})
         if level not in entry["levels"]:
-            entry["levels"][level] = self.list_level(num_id, level)
+            entry["levels"][level] = found
         # The level is part of a run: items of one list can take different formats from their levels
         # without any difference in prose, when the level comes from the paragraph style.
         run = {"list": entry["list"], "part": self.part, "level": level}
@@ -2225,6 +2704,42 @@ class Reader:
             self.list_runs.append({**run, "items": 1})
         recorded: dict[str, Any] = entry["levels"][level]
         return recorded
+
+    def list_instance(self, num_id: str | None, level: int, found: dict[str, Any]) -> str:
+        """The numbering instance an item of ``num_id`` at ``level`` counts in, as a ``lists`` key.
+
+        Word keeps one count per w:abstractNum, so items of different w:num on one abstract
+        numbering continue each other's count. A w:num with w:lvlOverride entries (startOverride
+        or replacement w:lvl) restarts its abstract numbering once, the first time it is used at an
+        overridden level; every other item (including later uses of that w:num and uses at
+        non-overridden levels before any override applies) counts in its abstract numbering's
+        current instance. So the items LibreOffice splits from one w:num into two on save, the
+        second without the first's startOverride, stay one list. An item whose level format differs
+        from the one its instance recorded starts a new instance instead, so the change is not
+        hidden. A w:num without a resolvable definition is its own list, as before.
+        """
+        name = num_id or ""
+        if name not in self.num_abstracts:
+            definition = self.nums.get(num_id) if num_id is not None else None
+            reference = definition.find("w:abstractNumId", NS) if definition is not None else None
+            abstract_id = None if reference is None else number_id(attr(reference, "val"))
+            abstract = None if abstract_id is None else self.abstract_nums.get(abstract_id)
+            if definition is None or abstract is None or abstract.find("w:numStyleLink", NS) is not None:
+                abstract_id = None
+            self.num_abstracts[name] = abstract_id
+            self.num_overrides[name] = override_levels(definition) if definition is not None else set()
+        abstract_id = self.num_abstracts[name]
+        if abstract_id is None:
+            return "num:" + name  # an unresolvable definition: one list per numId, as before
+        overrides = self.num_overrides[name]
+        restarting = level in overrides
+        if restarting:
+            overrides.clear()
+        key = None if restarting else self.abstract_instances.get(abstract_id)
+        held = self.lists[key]["levels"].get(level) if key is not None else None
+        if key is None or (held is not None and (held["format"], held["text"]) != (found["format"], found["text"])):
+            key = self.abstract_instances[abstract_id] = f"instance:{len(self.lists)}"
+        return key
 
     def list_level(self, num_id: str | None, level: int) -> dict[str, Any]:
         """Resolve w:num -> w:abstractNum -> w:lvl, applying w:lvlOverride."""
@@ -2337,8 +2852,16 @@ class Reader:
         cell with several sentences or paragraphs, a line break, a list item, or a nested
         table, note, text box, chart or diagram block) keeps explicit [Row], [Cell] and [/Row]
         markers, as Markdown pipes cannot hold multi-line cells unambiguously.
+
+        A row that starts or ends part-way across the table (w:gridBefore, w:gridAfter) gets an
+        (empty) cell per skipped grid column before or after its own cells, exactly as the plain
+        empty w:tc a LibreOffice save writes for each, so the save changes nothing and each cell
+        stays under its column (see skipped_columns and MAX_SKIPPED_GRID_CELLS).
         """
         self.features["tables"] += 1
+        grid = node.find("w:tblGrid", NS)
+        columns = 0 if grid is None else len(grid.findall("w:gridCol", NS))
+        cap = columns or MAX_SKIPPED_GRID_COLUMNS
         blocks = ["[Table]"]
         # The current run of flat row lines, joined once when a block row or the table ends.
         flat_rows: list[str] = []
@@ -2360,6 +2883,17 @@ class Reader:
                 flat = (flat and self.block_items == items and "\n" not in text and "\x00" not in text
                         and all(value is None or value.isprintable() for value in values))
                 cells.append((*values, text))
+            if cells:
+                props = row.find("w:trPr", NS)
+                before, after = (skipped_columns(props, name, cap) for name in ("gridBefore", "gridAfter"))
+                budget = MAX_SKIPPED_GRID_CELLS - self.skipped_grid_cells
+                if before + after > budget:
+                    self.warn(SKIPPED_GRID_WARNING)
+                    before = min(before, budget)
+                    after = min(after, budget - before)
+                self.skipped_grid_cells += before + after
+                empty: tuple[str | None, str | None, str] = (None, None, "(empty)")
+                cells = [empty] * before + cells + [empty] * after
             if flat and cells:
                 flat_rows.append(row_line(cells))
                 continue
@@ -2403,6 +2937,10 @@ class Reader:
                 visible = True
             elif tag == w("t"):
                 visible = visible or bool((child.text or "").strip())
+            elif tag == w("sym") and (char := self.font_text(child)) is not None:
+                visible = visible or bool(char.strip())
+            elif empty_pict(child):
+                pass
             elif tag == f"{{{MC}}}AlternateContent":
                 branch = self.branch(child)
                 if branch is None:
@@ -2416,7 +2954,11 @@ class Reader:
             visible = self.deleted_content(child) or visible
         return visible
 
-    def audit(self, tree: Element) -> None:
+    def audit(self, tree: Element, rendered: bool = True) -> None:
+        """Warn for markup in ``tree`` that prose and metadata do not represent. ``rendered`` is
+        False for a part whose prose is never rendered (comments, read as raw text), where shapes
+        without text show no [Shape] line and so keep their warnings."""
+        shape_wrappers = frozenset({w("drawing"), w("pict")}) if rendered else frozenset()
         # This small allowlist is intentionally conservative: unknown constructs warn.
         known = set("document body p r t delText tab br cr noBreakHyphen softHyphen pPr rPr sectPr tbl tr tc tblPr trPr tcPr tblGrid gridCol sdt sdtContent sdtPr sdtEndPr customXml smartTag ins del moveFrom moveTo hyperlink bookmarkStart bookmarkEnd proofErr permStart permEnd commentRangeStart commentRangeEnd commentReference annotationRef footnoteReference endnoteReference footnotes footnote endnotes endnote footnoteRef endnoteRef comments comment hdr ftr fldChar instrText delInstrText fldSimple lastRenderedPageBreak moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd ptab ruby rt rubyBase rubyPr dir bdo tblPrEx sym".split())
         def visit_form(node: Element) -> None:
@@ -2456,14 +2998,20 @@ class Reader:
             if node.tag == f"{{{MC}}}AlternateContent" and (copy := self.image_branch(node)) is not None:
                 if len(copy) and all(self.recognised_drawing(child) for child in copy):
                     return  # the copy whose images and objects are recorded holds only recognised graphics
-                if (drawings := branch_drawings(copy)) is not None and all(picture_only(drawing) for drawing in drawings):
+                if (drawings := branch_drawings(copy)) is not None and (
+                        all(picture_only(drawing) for drawing in drawings)
+                        or (rendered and all(textless_shape(drawing) for drawing in drawings))):
                     for child in copy:
                         if child.tag == w("r"):
                             for prop in child.findall("w:rPr", NS):
                                 visit(prop, math)
-                    return  # a picture-only copy (including picture-only runs) shows its pictures in prose
-            if self.recognised_drawing(node) or (picture_pict(node) and not placeholder):
-                return  # inline() notes the picture, chart or diagram; its wrapper adds nothing
+                    return  # a picture-only or shape-only copy (including such runs) shows its lines in prose
+            if empty_pict(node):
+                return  # Word shows nothing for it, nor does prose
+            if self.recognised_drawing(node) or (
+                    (picture_pict(node) or (node.tag in shape_wrappers and textless_shape(node))
+                     or (rendered and node.tag in CONTROL_WRAPPERS and form_controls(node))) and not placeholder):
+                return  # inline() notes the picture, chart, diagram, shape or form control; its wrapper adds nothing
             if node.tag in {w("drawing"), w("pict"), w("txbxContent")}:
                 # A rendered text box: audit its Word content, not the shape markup around it.
                 # inline() warns for pictures or charts that share the shape.
@@ -2503,9 +3051,17 @@ class Reader:
         return bool(frames) and all(len(frame) and all(item.tag in RECOGNISED_GRAPHICS for item in frame)
                                     for frame in frames)
 
+    def recorded(self) -> tuple[int, ...]:
+        """How much metadata has been recorded so far, to tell whether reading a part added any."""
+        return (len(self.warnings), len(self.review), len(self.links), len(self.fields), len(self.lists),
+                len(self.list_runs), len(self.images), len(self.media), len(self.objects), len(self.formatting),
+                len(self.comment_ranges), len(self.comment_refs), len(self.note_refs), len(self.unshown_notes),
+                len(self.chart_hashes), self.block_items, sum(self.features.values()))
+
     def render_part(self, part: str, tree: Element, label: str | None = None) -> str:
         """Render a story part; metadata records ``label`` as its location when given."""
         self.part, self.rels = label or part, self.relationships(part)
+        self.source, self.root = part, self.part_roots.get(part, tree)
         self.story, self.open_ranges = [], {}
         self.audit(tree)
         value = self.blocks(tree)
@@ -2521,14 +3077,17 @@ class Reader:
             while len(self.field_stack) > base:
                 self.close_field()
 
-    def header_footer_plan(self, body: Element, main_rels: Relationships) -> list[list[tuple[str, str]]]:
-        """The header and footer blocks at each section boundary, as (label, part) in order.
+    def header_footer_plan(self, body: Element,
+                           main_rels: Relationships) -> list[list[tuple[str, str, str | None]]]:
+        """The header and footer blocks at each section boundary, as (label, part, inherited)
+        in order.
 
         Boundary 0 is the start of the body, boundary k the end of section k - 1 and the start
         of section k, and the last boundary the end of the body. Only what Word shows counts: a
         first-page reference needs w:titlePg, an even-page one w:evenAndOddHeaders; a section
         without a reference of a type inherits the previous section's; and a part shows once,
-        where it first shows.
+        where it first shows. ``inherited`` is the part the section would show without its own
+        reference of that type (the previous section's), or None when there is none.
         """
         targets = {rid: target for rid, (kind, target, external) in main_rels.items()
                    if kind in {"header", "footer"} and not external}
@@ -2540,10 +3099,11 @@ class Reader:
         sections.append(body.find("w:sectPr", NS))
         for paragraph, _ in breaks:
             self.section_ends[paragraph] = ""
-        plan: list[list[tuple[str, str]]] = [[] for _ in range(len(sections) + 1)]
+        plan: list[list[tuple[str, str, str | None]]] = [[] for _ in range(len(sections) + 1)]
         current: dict[tuple[str, str], str | None] = {}
-        shown: set[str] = set()
+        planned: set[str] = set()
         for index, sect in enumerate(sections):
+            previous = dict(current)
             if sect is not None:
                 for kind in ("header", "footer"):
                     for ref in sect.findall(f"w:{kind}Reference", NS):
@@ -2555,9 +3115,10 @@ class Reader:
             for kind, boundary in (("header", index), ("footer", index + 1)):
                 for ref_type in HEADER_FOOTER_TYPES:
                     part = current.get((kind, ref_type))
-                    if active[ref_type] and part is not None and part not in shown:
-                        shown.add(part)
-                        plan[boundary].append((header_footer_label(kind, ref_type), part))
+                    inherited = previous.get((kind, ref_type))
+                    if active[ref_type] and part is not None and (part not in planned or part != inherited):
+                        planned.add(part)
+                        plan[boundary].append((header_footer_label(kind, ref_type), part, inherited))
         for boundary, (paragraph, _) in enumerate(breaks, start=1):
             if plan[boundary]:
                 self.section_ends[paragraph] = f"\x00s{boundary}\x00"
@@ -2568,8 +3129,13 @@ class Reader:
     def linked_parts(self, part: str) -> list[str]:
         """The package parts ``part`` relates to, without failing on relationships no rendered
         story reads: an unreadable or escaping relationship simply links nowhere here."""
+        return [target for _, target in self.typed_links(part)]
+
+    def typed_links(self, part: str) -> list[tuple[str, str]]:
+        """(relationship type, target part) for each package part ``part`` relates to, read as
+        leniently as ``linked_parts``."""
         if part in self.part_rels:
-            return [target for _, target, external in self.part_rels[part].values() if not external]
+            return [(kind, target) for kind, target, external in self.part_rels[part].values() if not external]
         path = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
         if path not in self.names:
             return []
@@ -2577,13 +3143,38 @@ class Reader:
             rels = self.xml(path)
         except DocumentError:
             return []
-        targets = []
+        links = []
         for rel in rels:
             if rel.get("TargetMode") != "External":
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(part), rel.get("Target", ""))).lstrip("/")
                 if not target.startswith("../"):
-                    targets.append(target)
-        return targets
+                    links.append((rel.get("Type", "").rsplit("/", 1)[-1], target))
+        return links
+
+    def quiet_parts(self, main_rels: Relationships) -> set[str]:
+        """Parts that hold no document content beyond the always-quiet ``QUIET_PARTS``: those
+        ``word/document.xml`` relates to as Word 2010 styles or people, a glossary document's
+        own support parts, and empty Word bibliography stores with their item properties."""
+        quiet = {target for kind, target, external in main_rels.values()
+                 if kind in QUIET_RELATIONSHIPS and not external}
+        glossaries = {target for kind, target, external in main_rels.values()
+                      if kind == "glossaryDocument" and not external}
+        for glossary in glossaries | ({"word/glossary/document.xml"} & self.names):
+            quiet.update(target for kind, target in self.typed_links(glossary) if kind in GLOSSARY_SUPPORT)
+        quiet.update(name for name in self.names if name.startswith("word/glossary/theme/")
+                     or (posixpath.dirname(name) == "word/glossary"
+                         and posixpath.splitext(posixpath.basename(name))[0] in GLOSSARY_SUPPORT))
+        quiet -= glossaries
+        for name in sorted(self.names):
+            if posixpath.dirname(name) == "customXml" and re.fullmatch(r"item\d+\.xml", posixpath.basename(name)):
+                try:
+                    root = self.xml(name)
+                except DocumentError:
+                    continue  # an unreadable store may hold sources, so it still warns
+                if root.tag == f"{{{BIBLIOGRAPHY}}}Sources" and root.find(f"{{{BIBLIOGRAPHY}}}Source") is None:
+                    quiet.add(name)
+                    quiet.update(target for kind, target in self.typed_links(name) if kind == "customXmlProps")
+        return quiet
 
     def reachable(self, starts: Iterable[str], skip: set[str]) -> set[str]:
         """Every part reachable through relationships from ``starts``, not passing through ``skip``."""
@@ -2655,9 +3246,9 @@ class Reader:
                 for note in note_trees[part]:
                     if attr(note, "type") not in NOTE_SEPARATORS:
                         self.notes.setdefault((kind[:-1], number_id(attr(note, "id"))), note)
+        self.part_roots = {"word/document.xml": main, **note_trees}
         prose = [self.render_part("word/document.xml", body)]
         if plan:
-            self.warn(HEADER_FOOTER_NOTE)
             # The first section's headers open the prose; the last section's footers close the body.
             prose = ["\x00s0\x00" if plan[0] else "", *prose, f"\x00s{len(plan) - 1}\x00" if plan[-1] else ""]
         # Each note's text as rendered, read where notes were always read so metadata keeps its
@@ -2672,7 +3263,7 @@ class Reader:
             supported.add(part)
             tree = note_trees[part] if part in note_trees else self.xml(part)
             if kind == "comments":
-                self.audit(tree)
+                self.audit(tree, rendered=False)
                 for comment in tree:
                     entry: dict[str, str | int | bool | None] = {
                         "kind": "comment", "author": attr(comment, "author"),
@@ -2690,14 +3281,34 @@ class Reader:
                         note_texts[note] = singular, self.render_part(part, note)
                     finally:
                         self.in_note = False
-        # Header and footer blocks, read in prose order once the body and notes are read.
+        # Header and footer blocks, read in prose order once the body and notes are read. Each part
+        # is rendered once; a non-empty part shows once, where it first appears. An empty part (no
+        # prose, nothing recorded) shows no block where the part it replaces is missing or empty
+        # too, since the pages look the same with no reference at all; one that blanks out an
+        # inherited part with content keeps its (empty) block (including when a later section reuses
+        # an earlier empty part to clear a running header). A replaced part that was never read
+        # (not shown before) counts as having content.
         sections: list[str] = []
+        empty: dict[str, bool] = {}
+        shown_parts: set[str] = set()
         for boundary in plan:
             rendered: list[str] = []
-            for label, part in boundary:
-                text = self.render_part(part, self.xml(part), label)
+            for label, part, inherited in boundary:
+                if part not in empty:
+                    before = self.recorded()
+                    text = self.render_part(part, self.xml(part), label)
+                    empty[part] = not text and self.recorded() == before
+                    if not empty[part]:
+                        shown_parts.add(part)
+                        marker = label[0].upper() + label[1:]
+                        rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+                        continue
+                elif part in shown_parts:
+                    continue
+                if inherited is None or empty.get(inherited, False):
+                    continue
                 marker = label[0].upper() + label[1:]
-                rendered.append("\n\n".join((f"[{marker}]", text or "(empty)", f"[/{marker}]")))
+                rendered.append("\n\n".join((f"[{marker}]", "(empty)", f"[/{marker}]")))
             sections.append("\n\n".join(rendered))
         # A comment's position among all comments, by the paraId that w15:commentEx refers to.
         # Raw comment IDs and paraIds change when Word re-saves, so neither is recorded.
@@ -2720,16 +3331,21 @@ class Reader:
                 self.warn(UNANCHORED_COMMENT_NOTE)
         supported.update(self.media)
         supported.update(self.chart_hashes)
+        supported.update(self.control_parts)
+        supported.update(self.unclaimed_previews())
         # Parts only a header or footer Word does not show relates to (its images, charts, …)
         # are left out with it, so they neither warn nor name their parts.
-        unshown = set(header_footer_parts) - {part for boundary in plan for _, part in boundary}
+        unshown = set(header_footer_parts) - {part for boundary in plan for _, part, _ in boundary}
         if unshown:
             kept = self.reachable(["word/document.xml"], unshown)
             supported.update(self.reachable(unshown, set()) - kept)
+        if any(sections) or unshown:
+            self.warn(HEADER_FOOTER_NOTE)
+        quiet = self.quiet_parts(main_rels)
         for name in sorted(self.names):
             if name in supported or name.endswith("/") or name.endswith(".rels") or name == "[Content_Types].xml" or name.startswith("docProps/"):
                 continue
-            if name in {"word/settings.xml", "word/webSettings.xml", "word/fontTable.xml"} or name.startswith("word/theme/"):
+            if name in QUIET_PARTS or name in quiet or name.startswith("word/theme/"):
                 continue
             self.warn(f"Unrendered package part: {name}; changes to its content are not compared.")
         # A note no shown reference uses (a later note with the same ID never is) still shows,
@@ -2760,7 +3376,13 @@ class Reader:
         if self.formatting:
             # Likewise only when present, so documents using none of these properties keep theirs.
             metadata["formatting"] = self.formatting
-        text = SECTION_PLACEHOLDER.sub(lambda match: sections[int(match[1])], "\n\n".join(p for p in prose if p))
+        joined = "\n\n".join(p for p in prose if p)
+        # A boundary whose blocks are all left out goes with the separator before it (after it,
+        # at the start), as if it had never had a placeholder.
+        text = SECTION_BOUNDARY.sub(
+            lambda match: (match[1] or "") + sections[int(match[2])] if sections[int(match[2])] else "", joined)
+        if (first := SECTION_PLACEHOLDER.match(joined)) and not sections[int(first[1])]:
+            text = text.removeprefix("\n\n")
         text = NOTE_PLACEHOLDER.sub(lambda match: blocks[int(match[1])], text)
         return Extraction(text.rstrip() + "\n", metadata)
 

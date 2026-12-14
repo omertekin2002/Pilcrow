@@ -424,13 +424,20 @@ class ReviewAllTests(unittest.TestCase):
         before = self.state()
         result = self.pilcrow("review", "--rev", "HEAD~1", "--rev", "HEAD", "--all", code=2)
         self.assertEqual(self.state(), before)
-        self.assertIn(b"error: HEAD:a.docx: cannot read DOCX", result.stderr)
-        self.assertTrue(result.stdout.startswith(b"Review: HEAD~1:b.docx \xe2\x86\x92 HEAD:b.docx\n"), result.stdout)
-        self.assertIn(b"+After.", result.stdout)
-        self.assertNotIn(b"a.docx", result.stdout)
+        (line,) = result.stderr.decode("utf-8").splitlines()
+        self.assertTrue(line.startswith("error: HEAD:a.docx: cannot read DOCX"), line)
+        # The report names it before b.docx, in path order, with the label and reason of the error.
+        printed = result.stdout.decode("utf-8")
+        entry = f"Could not be read: {line.removeprefix('error: ')}\n"
+        self.assertTrue(printed.startswith(f"{entry}\nReview: HEAD~1:b.docx → HEAD:b.docx\n"), printed)
+        self.assertIn("+After.", printed)
+        self.assertEqual(printed.count("a.docx"), 1)
         # The work-tree side of a document is read from the file.
         result = self.pilcrow("review", "--rev", "HEAD~1", "--all", code=2)
-        self.assertIn(b"error: a.docx: cannot read DOCX", result.stderr)
+        (line,) = result.stderr.decode("utf-8").splitlines()
+        self.assertTrue(line.startswith("error: a.docx: cannot read DOCX"), line)
+        self.assertTrue(result.stdout.decode("utf-8").startswith(f"Could not be read: {line.removeprefix('error: ')}\n\n"
+                                                                 "Review: HEAD~1:b.docx → b.docx\n"), result.stdout)
 
     def link(self, path: str, target: str) -> None:
         source = self.repo / path

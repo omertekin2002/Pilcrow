@@ -13,6 +13,258 @@ covers them all.
 
 ## Unreleased
 
+### Added
+
+- `pilcrow review OLD_DIR NEW_DIR` reviews every DOCX that differs between two
+  folders, such as two backups or two copies of a shared folder, with no Git. It
+  prints the same report, `Added:`/`Removed:` lines, rename pairing and exit codes
+  as `review --rev … --all`, naming each document by its folder as you typed it
+  (`old/sub/a.docx → new/sub/a.docx`). Only documents whose bytes differ are read;
+  Word lock files, `.pilcrow/`, `.git/` and the other excluded folders are left
+  out, and symlinks are skipped with a note. `--format markdown`, `--word-diff`
+  and `--no-renames` work as with `--all`. It is read-only, like every form of
+  `review` ([#186](https://github.com/omertekin2002/Pilcrow/issues/186)).
+- `pilcrow review --format html` prints the report as one self-contained HTML
+  page that someone without a terminal can open in a browser or receive by email:
+  `pilcrow review --format html old/ new/ > review.html`. It works for two files,
+  `--rev`, `--rev … --all` and two folders, where every document goes on one page,
+  and says what the Markdown report says, with the same exit codes and stderr.
+  Removed, added and changed lines keep their `-`/`+`/`~` markers, `--word-diff`
+  marks become struck-through and underlined text, and the page follows light or
+  dark mode and fits a phone screen. All document text is escaped, and the page
+  has no scripts, loads nothing, and forbids both with a Content-Security-Policy.
+  Companions do not change
+  ([#188](https://github.com/omertekin2002/Pilcrow/issues/188)).
+- `pilcrow review --format html --conflict PATH` and `--format html --conflict --all`
+  print a conflict report as the same self-contained page, so a co-author can open
+  "what did each of us change before this merge conflicted" in a browser:
+  `pilcrow review --conflict --all --format html > conflict.html`. The page shows
+  the stages and operation, the prose lines both sides changed, the review
+  metadata both sides changed, and each side's report, as the Markdown report
+  does, with the same exit codes and stderr. `--conflict --all` puts every
+  conflicted document on one page in path order, and still prints a page when
+  nothing is conflicted or nothing could be reviewed. Text and Markdown output do
+  not change ([#190](https://github.com/omertekin2002/Pilcrow/issues/190)).
+
+### Changed
+
+- `review --rev … --all`, `review OLD_DIR NEW_DIR` and `review --conflict --all`
+  now name every document they could not read or review in the report itself, at
+  its place in path order, as well as in the `error:` line on stderr:
+  `Could not be read: old/sub/bad.docx: cannot read DOCX: …`, one line per side
+  that failed (`Could not be reviewed: …` for a conflicted document). Markdown
+  gives it a `## Could not be read:` heading with the reason under it, and an
+  HTML page an entry of its own, both escaped like document text. Before, such a
+  document was left out of the report, so a page saved with `> review.html` and
+  opened or mailed by someone who never saw the terminal did not mention it, and
+  an HTML page where every document failed said only that none could be read.
+  The exit code (2) and stderr do not change, and reports in which every
+  document can be read are byte-identical
+  ([#194](https://github.com/omertekin2002/Pilcrow/issues/194)).
+- A superscript citation right after a sentence's full stop, as AMA, Vancouver,
+  Nature and numeric Zotero or EndNote styles place it (`…a 12% effect.⁴ Later
+  trials…`), now stays with that sentence, which ends after it, like a footnote
+  reference. A paragraph cited this way gets one prose line per sentence, so a
+  one-word edit shows as one changed sentence in `git diff` and `pilcrow review`
+  instead of the whole paragraph. The citation stays plain text (`a 12%
+  effect.4`). Superscript letters, a superscript after whitespace or before the
+  full stop, and abbreviations such as `et al.⁴` are unchanged
+  ([#164](https://github.com/omertekin2002/Pilcrow/issues/164)).
+- In German, Turkish and the other languages that write ordinal numbers with a
+  full stop (Danish, Norwegian, Finnish, Icelandic, Faroese, Czech, Slovak,
+  Polish, Hungarian, Croatian, Serbian, Bosnian, Slovenian, Estonian and Latvian),
+  an ordinal's full stop no longer ends its sentence: `Yargıtay 17. Hukuk Dairesi`,
+  `16. maddesinin 13. fıkrası`, `am 3. Oktober` and `II. Dünya Savaşı` stay on one
+  prose line instead of splitting after the number. The language is the `w:lang`
+  Word records for the run holding the full stop (direct formatting, styles or
+  document defaults); English text is unchanged, so `The score was 17. Then we
+  left.` is still two lines. Four-digit numbers such as years still end a sentence
+  ([#167](https://github.com/omertekin2002/Pilcrow/issues/167)).
+- In Turkish text, the address and legal abbreviations Turkish documents use most
+  (`Mah.`, `Cad.`, `Sok.`, `Sk.`, `Apt.`, `Bulv.`, `Sit.`, `Mrk.`, `Av.`, `Sn.`,
+  `Tic.`, `Ltd.`, `Doç.` and others, in any case) no longer end their sentence, and
+  neither does `md.` before a number (`HMK md. 114`). An address such as `SELİMİYE
+  MAH. HAREM İSKELE CAD. HÜLYA APT. NO:3` and a name such as `Sayın Av. Osman
+  Yılmaz` stay one prose line, so an edit to a street name shows as one changed
+  address, and a table row of addresses stays one `| … |` line. The rule applies only
+  where the `w:lang` Word records for the run holding the full stop is Turkish (`tr`);
+  English, untagged and other languages' text is unchanged. `Şti.`, `A.Ş.` and
+  ordinary words still end a sentence
+  ([#182](https://github.com/omertekin2002/Pilcrow/issues/182)).
+- Coverage warnings no longer list package parts that hold no document content,
+  which Word writes into nearly every document: Word 2010's copy of the styles
+  (`word/stylesWithEffects.xml`), comment authors' co-authoring identities
+  (`word/people.xml`), a glossary's own settings, fonts, styles and theme, and an
+  empty bibliography store (a `customXml` item whose `b:Sources` holds no
+  `b:Source`) with its item properties. The warnings that matter, such as a
+  glossary document, a filled bibliography, other `customXml` data, macros or
+  ActiveX controls, are no longer buried; they still warn as before. What is
+  compared is unchanged
+  ([#170](https://github.com/omertekin2002/Pilcrow/issues/170)).
+
+### Fixed
+
+- Re-saving a Word document in LibreOffice without edits no longer changes its
+  companions through two common rewrites. An empty header or footer part (one that
+  shows no text and holds no image, field, text box or other content) no longer
+  shows an `(empty)` block where no reference would show anything either: in the
+  first section, or where the part it replaces is missing or empty too. So the
+  empty first-page header LibreOffice writes for Different First Page reads like
+  Word's missing one. An empty part that blanks out an inherited header or footer
+  with text still shows `(empty)`. And a field's fingerprint now ignores the
+  `\* MERGEFORMAT` (or `\* MERGEFORMATINET`) switch, which Word adds to fields
+  inserted through Insert ▸ Field and LibreOffice drops; it only keeps the result's
+  manual formatting when the field updates. Other format switches still count
+  ([#172](https://github.com/omertekin2002/Pilcrow/issues/172)).
+- Re-saving a Word document in LibreOffice without edits no longer reports list
+  changes. LibreOffice renumbers the numbering definitions and splits one list's
+  items across two `w:num`s that share one `w:abstractNum`, the first keeping its
+  `startOverride` and the second without one, which Word numbers as one list. In
+  `.meta.json`, a list is now Word's numbering instance instead of the raw
+  `numId`: items of `w:num`s on one abstract numbering continue one list, and a
+  `w:num` with a `startOverride` or a replacement level starts a new one where it
+  is first used, as Word restarts the count there. An item whose level shows a
+  different format from its list's starts a new list too, so no visible change is
+  hidden. Word's Restart and Continue numbering, start values, bullet ↔ number
+  changes, level text and moves between lists or levels still make companions
+  stale. In a sample of 60 Word documents re-saved by LibreOffice, 57 now review
+  clean, up from 35
+  ([#174](https://github.com/omertekin2002/Pilcrow/issues/174)).
+- A shape that holds no text now shows in prose as `[Shape: <alt text>]`, or
+  `[Shape]` without alt text, instead of `[Unsupported drawing]`,
+  `[Unsupported pict]` or `[Unsupported AlternateContent]` and the warnings its
+  markup gave (`Unsupported drawing`, `Unsupported Word construct drawing`, and an
+  `Unsupported XML construct …` warning for each kind of element in it). This
+  covers the empty rectangle Word pastes for an image it could not fetch (its alt
+  text is the image URL), arrows and connectors, plain rectangles, ovals and lines,
+  and Word's horizontal line. One coverage warning says their kind, size, position
+  and formatting are not compared. A horizontal line reads `[Shape]` too, so a
+  LibreOffice save without edits, which turns it into a DrawingML rectangle and
+  writes the shape's markup differently, no longer changes the prose or the
+  warnings. Groups, canvases, WordArt, ink, ActiveX controls and shapes mixed with
+  a picture, chart or text box keep their placeholder, and a shape in a comment,
+  whose text is read without it, keeps its warnings
+  ([#176](https://github.com/omertekin2002/Pilcrow/issues/176)).
+- An ActiveX form control, as Word keeps each field of a web form pasted into a
+  document, now shows in prose as `[Form control]` instead of
+  `[Unsupported object]`, and its state is fingerprinted in `.meta.json`
+  `objects` as a `form control` entry with its class ID. Before, changing a
+  pasted checkbox or text field's value left `pilcrow check` fresh and
+  `pilcrow review` silent, because nothing compared the part Word keeps the
+  value in; now it makes `check` stale and `review` reports
+  `~ form control 3 (word/document.xml) changed`. The control's kind, value,
+  size and preview picture are not shown or compared, and renumbered parts with
+  identical bytes change nothing. One coverage warning replaces the
+  `Unsupported object` warning, the warnings for the control's own markup and
+  the two `Unrendered package part` warnings per control (its `activeX` part and
+  binary part), and its preview picture no longer warns as an unrendered part
+  ([#178](https://github.com/omertekin2002/Pilcrow/issues/178)).
+- A `w:sym` in an ordinary text font now reads as the character its code names.
+  Some documents hold whole passages written one `w:sym` per character in a normal
+  font (`<w:sym w:font="Times New Roman" w:char="0065"/>` for `e`), which is how
+  text pasted from some legal databases arrives. Word shows the words; Pilcrow
+  showed one `[Unsupported sym]` per character, so a quoted regulation read as a
+  line of placeholders and an edit to it made `check` stale without showing what
+  changed. Such a symbol is now text, like the same character in a `w:t`: it joins
+  the words around it in prose, tracked-change text, comment text and anchors and
+  `[Math: …]`, with no warning and no `symbol` entry in `objects`. The document's
+  font table decides which fonts are symbol fonts (`w:charset` `02`), with
+  Symbol, Wingdings, Webdings, Marlett, MT Extra and Zapf Dingbats as symbol
+  fonts when it does not say. The Symbol font's mapping is unchanged, and other
+  symbol fonts, Private Use Area codes in any font (such as `F000`), control
+  characters and malformed codes keep their placeholder
+  ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
+- Re-saving a Word document with legacy checkbox or dropdown form fields in
+  LibreOffice without edits no longer makes `pilcrow check` stale or
+  `pilcrow review` report removed and added fields. LibreOffice names every
+  unnamed form field (`Bookmark`, `Bookmark Copy 1`, …) and renames duplicates
+  (`Onay7 Copy 1`), which Word allows, for example in a copied field. A form
+  field's name is invisible to readers, so `.meta.json` no longer records it:
+  a checkbox's `form` is `{"type", "checked"}` and a dropdown's
+  `{"type", "entries", "selected"}`. Review words a form field by its command
+  alone (`~ field 1 (FORMCHECKBOX) in word/document.xml: unchecked → checked`).
+  Renaming a form field alone is no longer a change; ticking a box, choosing
+  another entry or changing a dropdown's entries still is, and the prose is
+  unchanged ([#184](https://github.com/omertekin2002/Pilcrow/issues/184)).
+- An empty `<w:pict/>` (no child elements), which Word shows as nothing, now shows
+  nothing in prose instead of `[Unsupported pict]` and two warnings. A LibreOffice
+  save drops it, so such a save without edits no longer changes the prose or the
+  warnings. A `w:pict` with any content reads as before
+  ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
+- A table row that starts or ends part-way across the table, as Word writes a row
+  shorter than the table (`w:gridBefore`/`w:gridAfter`, common in forms, schedules
+  and tables pasted from the web), now shows an `(empty)` cell for each skipped grid
+  column before or after its own cells, in a `| … |` line or a `[Row]` block. Before,
+  its cells read as if they began in the first column, so `Ankara` sat under `Name`
+  instead of `Date`, and a LibreOffice save without edits, which writes a plain empty
+  cell for each skipped column, changed every such row, made `check` stale and made
+  `review` report changed rows. Now the two give identical companions. Only the row's
+  own positive whole-number value counts; each count is capped at the table's grid
+  column count (63 without a grid), and a document shows at most 100,000 such cells
+  ([#192](https://github.com/omertekin2002/Pilcrow/issues/192)).
+
+### Upgrading
+
+- Documents with a superscript citation right after a full stop (direct
+  formatting, a character or paragraph style, or a citation field's result): each
+  cited sentence now gets its own prose line, so their `.prose.md` goes stale once.
+  Metadata is unchanged.
+- Documents whose resolved language is an ordinal-dot language (`de`, `tr`, `da`,
+  `nb`, `nn`, `no`, `fi`, `is`, `fo`, `cs`, `sk`, `pl`, `hu`, `hr`, `sr`, `bs`, `sl`,
+  `et`, `lv`) and which hold an ordinal such as `17.` or `II.` before a capitalised
+  word: those sentences rejoin into one prose line, so their `.prose.md` goes stale
+  once. Metadata is unchanged.
+- Turkish-language documents (resolved language `tr`) with an address or legal
+  abbreviation such as `Mah.`, `Cad.`, `Sok.`, `Apt.` or `Av.` before a capital
+  letter or digit, or `md.` before a number: those lines rejoin, so their
+  `.prose.md` goes stale once. That is most Turkish documents with an address or a
+  lawyer's name. Metadata is unchanged.
+- Word-saved documents with `stylesWithEffects.xml`, an empty bibliography store,
+  `people.xml` or a glossary, which covers most documents Word saves: their
+  `.meta.json` `warnings` list loses those `Unrendered package part` entries, so
+  their companions go stale once. Prose is unchanged. Other documents produce
+  byte-identical companions.
+- Documents with a field whose instruction has a `\* MERGEFORMAT` or
+  `\* MERGEFORMATINET` switch, which covers many Word documents with fields
+  (page numbers, cross-references, dates): that field's `sha256` in `.meta.json`
+  changes, so their companions go stale once. Prose is unchanged.
+- Documents with an empty header or footer block that no longer shows (see
+  Fixed): their `.prose.md` loses that `(empty)` block and goes stale once.
+- Documents where two or more used `w:num`s share one `w:abstractNum`, which
+  covers many Word documents with a restarted or continued list: items Word counts
+  in one list now share one entry, so their `.meta.json` `lists` and `list_runs`
+  can change and the companions go stale once. Prose is unchanged. Documents where
+  no two used `w:num`s share an abstract numbering produce byte-identical
+  companions.
+- Documents with a shape that holds no text: its placeholder becomes a `[Shape]`
+  line, and the `.meta.json` `warnings` list loses its `Unsupported …` entries and
+  gains the shape coverage warning, so their companions go stale once. Other
+  documents produce byte-identical companions.
+- Documents with ActiveX form controls, such as web forms pasted into Word: each
+  control's placeholder becomes a `[Form control]` line, `.meta.json` gains a
+  `form control` entry per control in `objects`, and the `warnings` list loses
+  the controls' `Unsupported …` and `Unrendered package part` entries and gains
+  the form control coverage warning, so their companions go stale once. Other
+  documents produce byte-identical companions.
+- Documents with a `w:sym` in an ordinary text font (one whose code is not in the
+  Private Use Area): its placeholder becomes its character in `.prose.md`, and
+  `.meta.json` loses its `symbol` entry in `objects` (and the `Unsupported sym`
+  warning when no other placeholder symbol is left), so their companions go stale
+  once.
+- Documents with an empty `<w:pict/>`: its `[Unsupported pict]` placeholder leaves
+  `.prose.md`, and `.meta.json` loses its two warnings when no other placeholder
+  picture is left, so their companions go stale once. Other documents produce
+  byte-identical companions.
+- Documents with legacy checkbox or dropdown form fields (`FORMCHECKBOX`,
+  `FORMDROPDOWN`): each field's `form` in `.meta.json` loses its `name`, and the
+  form field coverage warning now says names are not compared, so their
+  companions go stale once. Prose is unchanged. Other documents produce
+  byte-identical companions.
+- Documents whose tables have rows that start or end part-way across the table
+  (`w:gridBefore`/`w:gridAfter`): those rows gain an `(empty)` cell per skipped grid
+  column, so their `.prose.md` goes stale once. Metadata is unchanged. Other
+  documents produce byte-identical companions.
+
 ## v0.1.16 — 2026-12-10
 
 No user-facing changes.
