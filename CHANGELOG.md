@@ -178,6 +178,17 @@ covers them all.
   save drops it, so such a save without edits no longer changes the prose or the
   warnings. A `w:pict` with any content reads as before
   ([#180](https://github.com/omertekin2002/Pilcrow/issues/180)).
+- A table row that starts or ends part-way across the table, as Word writes a row
+  shorter than the table (`w:gridBefore`/`w:gridAfter`, common in forms, schedules
+  and tables pasted from the web), now shows an `(empty)` cell for each skipped grid
+  column before or after its own cells, in a `| … |` line or a `[Row]` block. Before,
+  its cells read as if they began in the first column, so `Ankara` sat under `Name`
+  instead of `Date`, and a LibreOffice save without edits, which writes a plain empty
+  cell for each skipped column, changed every such row, made `check` stale and made
+  `review` report changed rows. Now the two give identical companions. Only the row's
+  own positive whole-number value counts; each count is capped at the table's grid
+  column count (63 without a grid), and a document shows at most 100,000 such cells
+  ([#192](https://github.com/omertekin2002/Pilcrow/issues/192)).
 
 ### Upgrading
 
@@ -236,6 +247,10 @@ covers them all.
   form field coverage warning now says names are not compared, so their
   companions go stale once. Prose is unchanged. Other documents produce
   byte-identical companions.
+- Documents whose tables have rows that start or end part-way across the table
+  (`w:gridBefore`/`w:gridAfter`): those rows gain an `(empty)` cell per skipped grid
+  column, so their `.prose.md` goes stale once. Metadata is unchanged. Other
+  documents produce byte-identical companions.
 
 ## v0.1.16 — 2026-12-10
 
