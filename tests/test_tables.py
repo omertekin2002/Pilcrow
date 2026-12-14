@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 try:
@@ -435,6 +437,137 @@ class ReviewTests(unittest.TestCase):
         inserted = [*SCHEDULE[:2], ("Item A2", "1.5", "150"), *SCHEDULE[2:]]
         self.assertEqual(changed(inserted), ["+| Item A2 | 1.5 | 150 |"])
         self.assertEqual(changed([r for r in SCHEDULE if r[0] != "Item E"]), ["-| Item E | 14 | 104 |"])
+
+
+def skipping_row(*cells: str, before: str | None = None, after: str | None = None, extra: str = "") -> str:
+    """A w:tr whose w:trPr skips ``before`` grid columns before its cells and ``after`` after them,
+    as Word writes a row that starts or ends part-way across the table; plain strings are
+    one-paragraph cells."""
+    props = extra
+    if before is not None:
+        props += f'<w:gridBefore w:val="{before}"/>'
+    if after is not None:
+        props += f'<w:gridAfter w:val="{after}"/>'
+    return f"<w:tr><w:trPr>{props}</w:trPr>" + row(*cells)[len("<w:tr>"):]
+
+
+# One empty cell as a LibreOffice save writes it for a skipped grid column: no gridSpan or vMerge.
+SAVED_EMPTY = ('<w:tc><w:tcPr><w:tcW w:w="2160" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:pStyle w:val="TableContents"/>'
+               '<w:rPr></w:rPr></w:pPr><w:r><w:rPr></w:rPr></w:r></w:p></w:tc>')
+
+
+def saved_row(*cells: str, before: int = 0, after: int = 0) -> str:
+    """The LibreOffice re-save of skipping_row: an empty w:trPr and an explicit empty w:tc per skipped column."""
+    return "<w:tr><w:trPr></w:trPr>" + SAVED_EMPTY * before + row(*cells)[len("<w:tr>"):-len("</w:tr>")] + SAVED_EMPTY * after + "</w:tr>"
+
+
+GRID = "<w:tblGrid>" + '<w:gridCol w:w="2160"/>' * 4 + "</w:tblGrid>"
+
+
+def gridded(*rows: str, grid: str = GRID) -> str:
+    return f'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr>{grid}' + "".join(rows) + "</w:tbl>"
+
+
+HEADINGS = row("Name", "Date", "Place", "Note")
+
+
+class SkippedGridColumnTests(unittest.TestCase):
+    """A row that starts or ends part-way across the table (w:gridBefore, w:gridAfter) shows an
+    (empty) cell per skipped grid column, as its LibreOffice re-save does (issue #192)."""
+
+    def outputs(self, body: str) -> dict[str, bytes]:
+        from pilcrow.extract import extract
+
+        with tempfile.TemporaryDirectory(prefix="pilcrow-tables-") as temp:
+            path = Path(temp) / "doc.docx"
+            make_docx(path, body)
+            return extract(path).outputs()
+
+    def assert_same_as_saved(self, word: str, saved: str) -> None:
+        self.assertEqual(self.outputs(word), self.outputs(saved))
+
+    def test_flat_rows_show_their_skipped_columns(self) -> None:
+        word = gridded(HEADINGS, skipping_row("Ankara", "2020", "x", before="1"),
+                       skipping_row("Only", before="2", after="1"), skipping_row("A", "B", after="2"))
+        self.assertEqual(prose_of(word), "[Table]\n\n| Name | Date | Place | Note |\n| (empty) | Ankara | 2020 | x |\n"
+                                         "| (empty) | (empty) | Only | (empty) |\n| A | B | (empty) | (empty) |\n\n[/Table]\n")
+
+    def test_flat_rows_match_their_libreoffice_save(self) -> None:
+        cases = [(skipping_row("Ankara", "2020", "x", before="1"), saved_row("Ankara", "2020", "x", before=1)),
+                 (skipping_row("Only", before="2", after="1"), saved_row("Only", before=2, after=1)),
+                 (skipping_row("A", "B", after="2"), saved_row("A", "B", after=2))]
+        for word, saved in cases:
+            with self.subTest(saved=saved):
+                self.assert_same_as_saved(gridded(HEADINGS, word), gridded(HEADINGS, saved))
+        self.assert_same_as_saved(gridded(HEADINGS, *(w for w, _ in cases)), gridded(HEADINGS, *(s for _, s in cases)))
+
+    def test_block_rows_show_their_skipped_columns(self) -> None:
+        two = cell(paragraph("One") + paragraph("Two"))
+        word = gridded(HEADINGS, skipping_row(two, "x", before="1", after="1"))
+        self.assertEqual(prose_of(word), "[Table]\n\n| Name | Date | Place | Note |\n\n[Row]\n\n[Cell]\n\n(empty)\n\n"
+                                         "[Cell]\n\nOne\n\nTwo\n\n[Cell]\n\nx\n\n[Cell]\n\n(empty)\n\n[/Row]\n\n[/Table]\n")
+        self.assert_same_as_saved(word, gridded(HEADINGS, saved_row(two, "x", before=1, after=1)))
+
+    def test_merged_cells_keep_their_prefixes(self) -> None:
+        word = gridded(HEADINGS, skipping_row(cell(text="Wide", span="2"), before="1", after="1"))
+        self.assertEqual(prose_of(word), "[Table]\n\n| Name | Date | Place | Note |\n| (empty) | [span=2] Wide | (empty) |\n\n[/Table]\n")
+
+    def test_a_tracked_row_formatting_change_is_ignored(self) -> None:
+        change = '<w:trPrChange w:id="5" w:author="Rev"><w:trPr><w:gridBefore w:val="2"/></w:trPr></w:trPrChange>'
+        plain = prose_of(gridded(HEADINGS, row("A", "B")))
+        self.assertEqual(prose_of(gridded(HEADINGS, skipping_row("A", "B", extra=change))), plain)
+        # The row's own value still counts beside the change.
+        self.assertIn("| (empty) | A | B |\n", prose_of(gridded(HEADINGS, skipping_row("A", "B", before="1", extra=change))))
+
+    def test_invalid_values_are_ignored(self) -> None:
+        plain = self.outputs(gridded(HEADINGS, row("A", "B")))
+        for value in ("0", "-1", "abc", "", "1.5", "+1", "\u0661", " 1"):
+            with self.subTest(value=value):
+                self.assertEqual(self.outputs(gridded(HEADINGS, skipping_row("A", "B", before=value, after=value))), plain)
+        missing = '<w:gridBefore/><w:gridAfter/>'
+        self.assertEqual(self.outputs(gridded(HEADINGS, skipping_row("A", "B", extra=missing))), plain)
+
+    def test_leading_zeros_count(self) -> None:
+        self.assertIn("| (empty) | A |\n", prose_of(gridded(HEADINGS, skipping_row("A", before="01"))))
+
+    def test_huge_values_are_capped_at_the_grid(self) -> None:
+        for value in ("1000000", "9" * 5000):
+            with self.subTest(digits=len(value)):
+                prose = prose_of(gridded(HEADINGS, skipping_row("A", before=value, after=value)))
+                self.assertIn("| " + "(empty) | " * 4 + "A | " + "(empty) | " * 3 + "(empty) |\n", prose)
+
+    def test_without_a_grid_the_cap_is_63_columns(self) -> None:
+        from pilcrow.extract import MAX_SKIPPED_GRID_COLUMNS
+
+        self.assertEqual(MAX_SKIPPED_GRID_COLUMNS, 63)
+        prose = prose_of(table(skipping_row("A", before="1000000")))
+        self.assertEqual(prose, "[Table]\n\n| " + "(empty) | " * 63 + "A |\n\n[/Table]\n")
+        self.assertEqual(prose_of(gridded(skipping_row("A", before="70"), grid="<w:tblGrid/>")), prose)
+
+    def test_a_document_shows_at_most_max_skipped_grid_cells(self) -> None:
+        from pilcrow import extract as module
+
+        with unittest.mock.patch.object(module, "MAX_SKIPPED_GRID_CELLS", 5):
+            body = gridded(skipping_row("A", before="2", after="1"), skipping_row("B", before="3", after="2"),
+                           skipping_row("C", before="1"))
+            with tempfile.TemporaryDirectory(prefix="pilcrow-tables-") as temp:
+                path = Path(temp) / "doc.docx"
+                make_docx(path, body)
+                result = module.extract(path)
+        self.assertEqual(result.prose, "[Table]\n\n| (empty) | (empty) | A | (empty) |\n| (empty) | (empty) | B |\n"
+                                       "| C |\n\n[/Table]\n")
+        self.assertIn(module.SKIPPED_GRID_WARNING, result.metadata["warnings"])
+        meta = json.loads(self.outputs(gridded(skipping_row("A", before="1")))[".meta.json"])
+        self.assertNotIn(module.SKIPPED_GRID_WARNING, meta["warnings"])
+
+    def test_a_row_without_cells_keeps_its_markers(self) -> None:
+        self.assertEqual(prose_of(gridded('<w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr></w:tr>', row("A"))),
+                         "[Table]\n\n[Row]\n\n[/Row]\n\n| A |\n\n[/Table]\n")
+
+    def test_a_tracked_row_insertion_shows_its_skipped_columns(self) -> None:
+        inserted = ('<w:tr><w:trPr><w:gridBefore w:val="1"/><w:ins w:id="80" w:author="Rev"/></w:trPr>'
+                    + row("A")[len("<w:tr>"):])
+        self.assertIn("| (empty) | A |\n", prose_of(gridded(HEADINGS, inserted)))
 
 
 class PairingTests(unittest.TestCase):

@@ -155,6 +155,15 @@ CHART_NOTE = ("Chart titles, axis titles, series names and text categories are s
 CHART_AXES = frozenset(f"{{{CHART_NS}}}{name}" for name in ("catAx", "valAx", "dateAx", "serAx"))
 # Category lines shown per chart; the rest are counted in one "(N more)" line.
 MAX_CHART_CATEGORIES = 200
+# A table row that starts or ends part-way across the table (w:gridBefore, w:gridAfter in its
+# w:trPr) shows an (empty) cell per skipped grid column, as a LibreOffice save writes one. Each
+# count is capped at the table's w:tblGrid column count, or at Word's 63-column limit without a
+# grid, and a document shows at most MAX_SKIPPED_GRID_CELLS such cells, so hostile values cannot
+# blow up prose.
+MAX_SKIPPED_GRID_COLUMNS = 63
+MAX_SKIPPED_GRID_CELLS = 100_000
+SKIPPED_GRID_WARNING = ("Some table rows skip more grid columns (w:gridBefore, w:gridAfter) than prose shows "
+                        "as (empty) cells; inspect the DOCX.")
 LIST_NOTE = ("List boundaries and indentation are retained; bullet and number formats are recorded in "
              "metadata, but counter values and bullet glyphs are not reconstructed.")
 UNKNOWN_LIST_NOTE = ("Some list numbering formats could not be resolved (no numbering part, an unknown "
@@ -858,6 +867,20 @@ def row_line(cells: list[tuple[str | None, str | None, str]]) -> str:
     return "| " + " | ".join(shown) + " |"
 
 
+def skipped_columns(props: Element | None, name: str, cap: int) -> int:
+    """A row's own w:gridBefore or w:gridAfter count (``name``) from its w:trPr, at most ``cap``.
+
+    Only a direct child counts, never the old value inside a w:trPrChange, and only a positive
+    integer value: a missing, zero, negative or non-integer one counts as 0."""
+    node = None if props is None else props.find(f"w:{name}", NS)
+    value = "" if node is None else attr(node, "val")
+    if not (value.isascii() and value.isdigit()):
+        return 0
+    digits = value.lstrip("0")
+    # More than nine digits is over any cap; int() of a very long string is slow or refused.
+    return cap if len(digits) > 9 else min(cap, int(digits or "0"))
+
+
 def row_marks(row: Element) -> list[Element]:
     """A table row's tracked insertion or deletion (w:ins, w:del in w:trPr): prose shows an
     inserted row and leaves a deleted one out, recording the tracked changes inside either."""
@@ -1165,6 +1188,8 @@ class Reader:
         # List items and explicit line breaks rendered so far, so a table cell holding one keeps
         # its row in block form even if normalization drops the break.
         self.block_items = 0
+        # (empty) cells shown so far for skipped grid columns, bounded by MAX_SKIPPED_GRID_CELLS.
+        self.skipped_grid_cells = 0
         # Image references in traversal order, and hashed part (media, or the part a chart,
         # diagram, embedded object or imported chunk points to) -> (sha256, size).
         self.images: list[dict[str, Any]] = []
@@ -2820,8 +2845,16 @@ class Reader:
         cell with several sentences or paragraphs, a line break, a list item, or a nested
         table, note, text box, chart or diagram block) keeps explicit [Row], [Cell] and [/Row]
         markers, as Markdown pipes cannot hold multi-line cells unambiguously.
+
+        A row that starts or ends part-way across the table (w:gridBefore, w:gridAfter) gets an
+        (empty) cell per skipped grid column before or after its own cells, exactly as the plain
+        empty w:tc a LibreOffice save writes for each, so the save changes nothing and each cell
+        stays under its column (see skipped_columns and MAX_SKIPPED_GRID_CELLS).
         """
         self.features["tables"] += 1
+        grid = node.find("w:tblGrid", NS)
+        columns = 0 if grid is None else len(grid.findall("w:gridCol", NS))
+        cap = columns or MAX_SKIPPED_GRID_COLUMNS
         blocks = ["[Table]"]
         # The current run of flat row lines, joined once when a block row or the table ends.
         flat_rows: list[str] = []
@@ -2843,6 +2876,17 @@ class Reader:
                 flat = (flat and self.block_items == items and "\n" not in text and "\x00" not in text
                         and all(value is None or value.isprintable() for value in values))
                 cells.append((*values, text))
+            if cells:
+                props = row.find("w:trPr", NS)
+                before, after = (skipped_columns(props, name, cap) for name in ("gridBefore", "gridAfter"))
+                budget = MAX_SKIPPED_GRID_CELLS - self.skipped_grid_cells
+                if before + after > budget:
+                    self.warn(SKIPPED_GRID_WARNING)
+                    before = min(before, budget)
+                    after = min(after, budget - before)
+                self.skipped_grid_cells += before + after
+                empty: tuple[str | None, str | None, str] = (None, None, "(empty)")
+                cells = [empty] * before + cells + [empty] * after
             if flat and cells:
                 flat_rows.append(row_line(cells))
                 continue
